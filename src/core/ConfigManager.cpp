@@ -716,6 +716,7 @@ void ConfigManager::repairFileTypeExtensions() {
     }
 
     if (modified) {
+        invalidateSyntaxExtensionsCache();
         saveConfig();
     }
 }
@@ -1082,6 +1083,7 @@ void ConfigManager::upsertFileTypeRule(const FileTypeRule& rule) {
     for (auto& existing : m_fileTypes) {
         if (existing.langId.compare(rule.langId, Qt::CaseInsensitive) == 0) {
             existing = rule;
+            invalidateSyntaxExtensionsCache();
             saveConfig();
             emit fileTypesChanged();
             return;

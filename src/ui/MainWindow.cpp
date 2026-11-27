@@ -11,8 +11,10 @@
 #include "MarkdownRenderer.h"
 #include "PromptHistoryDock.h"
 #include "ProjectPromptResultDialog.h"
+#include "SkillSelectionComboBox.h"
 #include "../core/ConfigManager.h"
 #include "../core/ProjectManager.h"
+#include "../core/SkillRegistry.h"
 #include "../editor/EditorTabWidget.h"
 #include "../ai/AiProvider.h"
 #include "../ai/AiTaskQueue.h"
@@ -194,6 +196,7 @@ public:
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent),
     m_projectMgr(new ProjectManager(this)),
+    m_skillRegistry(new SkillRegistry(this)),
     m_aiProvider(new AiProvider(this)),
     m_taskQueue(new AiTaskQueue(m_aiProvider, this)),
     m_summaryWorker(new SummaryWorker(m_projectMgr, m_taskQueue, this)),
@@ -713,6 +716,15 @@ void MainWindow::setupMenus() {
 }
 
 void MainWindow::setupConnections() {
+    connect(m_skillRegistry, &SkillRegistry::skillsChanged, this, [this]() {
+        m_tabWidget->setAvailableSkills(m_skillRegistry->skills());
+    });
+    m_tabWidget->setAvailableSkills(m_skillRegistry->skills());
+    connect(m_projectMgr, &ProjectManager::projectLoaded, m_skillRegistry, &SkillRegistry::setProjectRootPath);
+    connect(m_projectMgr, &ProjectManager::projectClosed, this, [this]() {
+        m_skillRegistry->setProjectRootPath({});
+    });
+
     connect(m_projectModeCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
         if (index < 0 || !m_projectMgr->hasOpenProject()) return;
         const auto mode = static_cast<ProjectMode>(m_projectModeCombo->itemData(index).toInt());
@@ -798,8 +810,7 @@ void MainWindow::setupConnections() {
                 m_inspectorDock->resetLiveSummary(oldRelPath, false);
                 const QString oldAbsPath = m_projectMgr->toAbsolutePath(oldRelPath);
                 if (auto* ed = m_tabWidget->findEditorByPath(oldAbsPath)) {
-                    ed->loadFile(newAbsPath);
-                    m_tabWidget->refreshEditorModeBar(ed);
+                    m_tabWidget->handleFileRenamed(ed, newAbsPath);
                     if (m_tabWidget->currentEditor() == ed) {
                         m_inspectorDock->setActiveFile(newAbsPath);
                     }
@@ -1061,6 +1072,7 @@ void MainWindow::onQuickProfileSelected(int index) {
 
 void MainWindow::startLlmConnectionCheck(bool allowLocalStartupRetries) {
     m_llmConnectRetryTimer.stop();
+    m_llmProbeRequestId = 0;
 
     // Пока соединение не подтверждено, очередь не должна молотить вхолостую
     m_taskQueue->setLlmConnected(false);
@@ -1104,10 +1116,12 @@ void MainWindow::probeLlmConnectionNow() {
     }
 
     setLlmConnectionState(LlmConnectionState::Connecting, "LLM: Connecting...");
-    m_aiProvider->fetchAvailableModels(cfg);
+    m_llmProbeRequestId = m_aiProvider->fetchAvailableModels(cfg);
 }
 
-void MainWindow::onModelsFetchedForStatus(const QStringList& models) {
+void MainWindow::onModelsFetchedForStatus(quint64 requestId, const QStringList& models) {
+    if (requestId != m_llmProbeRequestId) return;
+
     if (!models.isEmpty()) {
         m_llmConnectRetryTimer.stop();
         m_llmConnectRetriesLeft = 0;
@@ -1169,6 +1183,7 @@ void MainWindow::onLocalLlmProcessStateChanged() {
     if (tState == LocalLlmProcessManager::TransitionState::Starting ||
         tState == LocalLlmProcessManager::TransitionState::Restarting) {
         m_llmConnectRetryTimer.stop();
+        m_llmProbeRequestId = 0;
         m_taskQueue->setLlmConnected(false);
         m_llmConnectRetriesLeft = 60;
         setLlmConnectionState(LlmConnectionState::Connecting, "LLM: Starting Local Process...");
@@ -1177,6 +1192,7 @@ void MainWindow::onLocalLlmProcessStateChanged() {
 
     if (tState == LocalLlmProcessManager::TransitionState::Stopping) {
         m_llmConnectRetryTimer.stop();
+        m_llmProbeRequestId = 0;
         m_llmConnectRetriesLeft = 0;
         m_taskQueue->setLlmConnected(false);
         setLlmConnectionState(LlmConnectionState::Disconnected, "LLM: Stopping...");
@@ -1191,6 +1207,7 @@ void MainWindow::onLocalLlmProcessStateChanged() {
             }
         } else {
             m_llmConnectRetryTimer.stop();
+            m_llmProbeRequestId = 0;
             m_llmConnectRetriesLeft = 0;
             m_taskQueue->setLlmConnected(false);
             setLlmConnectionState(LlmConnectionState::Disconnected, "LLM: Disconnected");
@@ -1336,7 +1353,7 @@ void MainWindow::rebuildSingleFileSummary(const QString& filePath,
     if (checkLimits) {
         QString relPath = m_projectMgr->toRelativePath(filePath);
         QString ownerSub = m_projectMgr->owningProjectRelPathForFile(filePath);
-        QString sysPrompt = m_projectMgr->projectSystemPrompt(ownerSub);
+        QString sysPrompt = m_projectMgr->buildInheritedInstructionContext(ownerSub);
         QString userPrompt = ConfigManager::instance().promptTemplate("FileSummary", m_projectMgr->projectMode())
                              + QString("\n\nFile: %1\n\n%2").arg(relPath, QString::fromUtf8(content));
         if (!verifyAndAdjustContextLimits("Rebuild File Summary (" + relPath + ")",
@@ -1421,7 +1438,7 @@ int MainWindow::enqueueBatchFilesWithProgress(const QStringList& files,
     if (!largestPath.isEmpty()) {
         const QString relPath = m_projectMgr->toRelativePath(largestPath);
         const QString ownerSub = m_projectMgr->owningProjectRelPathForFile(relPath);
-        const QString sysPrompt = m_projectMgr->projectSystemPrompt(ownerSub);
+        const QString sysPrompt = m_projectMgr->buildInheritedInstructionContext(ownerSub);
         const QString userPrompt = ConfigManager::instance().promptTemplate("FileSummary", m_projectMgr->projectMode())
                                    + QString("\n\nFile: %1\n\n%2").arg(relPath, QString::fromUtf8(largestContent));
         if (!verifyAndAdjustContextLimits(
@@ -1734,7 +1751,7 @@ void MainWindow::onRebuildProjectSummary(const QString& subprojectRel) {
     int maxTokens = cfg.maxOutputSummaryTokens;
     int ctxWindow = cfg.contextWindow;
 
-    QString sysPrompt = m_projectMgr->projectSystemPrompt(cleanSubRel);
+    QString sysPrompt = m_projectMgr->buildInheritedInstructionContext(cleanSubRel);
     QString userPrompt = ConfigManager::instance().promptTemplate("ProjectSummary", m_projectMgr->projectMode()) + "\n\n" + digest;
     QString title = cleanSubRel.isEmpty()
                         ? QStringLiteral("Rebuild Project Summary")
@@ -1766,6 +1783,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
         return;
     }
 
+    m_skillRegistry->refresh();
     const bool documentMode = (m_projectMgr->projectMode() == ProjectMode::Documents);
     QDialog dlg(this);
     dlg.setWindowTitle(documentMode ? "AI Custom Prompt for Document Collection" : "AI Custom Prompt for Project");
@@ -1802,6 +1820,13 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
     ctxCombo->setCurrentIndex(qBound(0, static_cast<int>(beh.projectCustomPromptContextMode), 2));
     ctxRow->addWidget(ctxCombo, 1);
     lay->addLayout(ctxRow);
+
+    auto* skillsRow = new QHBoxLayout();
+    skillsRow->addWidget(new QLabel("Skills (optional):", &dlg));
+    auto* skillCombo = new SkillSelectionComboBox(&dlg);
+    skillCombo->setSkills(m_skillRegistry->skills());
+    skillsRow->addWidget(skillCombo, 1);
+    lay->addLayout(skillsRow);
 
     auto* split = new QSplitter(Qt::Vertical, &dlg);
     split->setChildrenCollapsible(false);
@@ -1855,7 +1880,17 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
     lay->addWidget(btns);
 
     const auto openBuffers = collectOpenEditorBuffers();
-    const QString sysPrompt = m_projectMgr->projectSystemPrompt();
+    const QString baseSysPrompt = m_projectMgr->buildInheritedInstructionContext();
+    QString sysPrompt;
+    auto updateSystemPrompt = [&]() {
+        sysPrompt = baseSysPrompt;
+        const QString skillsContext = m_skillRegistry->buildContext(skillCombo->selectedSkillNames());
+        if (!skillsContext.isEmpty()) {
+            if (!sysPrompt.isEmpty()) sysPrompt += "\n\n";
+            sysPrompt += skillsContext;
+        }
+    };
+    updateSystemPrompt();
     const QString mdSuffix = ConfigManager::instance().promptTemplate("ProjectCustomPrompt", m_projectMgr->projectMode());
     const int projSummaryChars = m_projectMgr->projectSummary().length();
 
@@ -1919,6 +1954,10 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
 
     connect(ctxCombo, &QComboBox::currentIndexChanged, &dlg, [&](int) { updateLiveContextEstimate(); });
     connect(fileSelector, &ProjectFileSelectorWidget::selectionChanged, &dlg, [&](int) { updateLiveContextEstimate(); });
+    connect(skillCombo, &SkillSelectionComboBox::selectionChanged, &dlg, [&]() {
+        updateSystemPrompt();
+        updateLiveContextEstimate();
+    });
     connect(promptEdit, &QPlainTextEdit::textChanged, &dlg, updateLiveContextEstimate);
     updateLiveContextEstimate();
 
@@ -2241,11 +2280,18 @@ void MainWindow::onProjectTreeContextMenu(const QPoint& pos) {
                         .arg(subRel),
                     QMessageBox::Yes | QMessageBox::No,
                     QMessageBox::No);
-                if (ans == QMessageBox::Yes && m_projectMgr->removeSubproject(clickedPath)) {
-                    m_inspectorDock->inspectProjectScope(subRel);
-                    m_projectTree->viewport()->update();
-                    statusBar()->showMessage(
-                        QString("Merged .aide from '%1' into parent project (virtual subproject preserved).").arg(subRel), 4000);
+                if (ans == QMessageBox::Yes) {
+                    if (m_projectMgr->removeSubproject(clickedPath)) {
+                        m_inspectorDock->inspectProjectScope(subRel);
+                        m_projectTree->viewport()->update();
+                        statusBar()->showMessage(
+                            QString("Merged .aide from '%1' into parent project (virtual subproject preserved).").arg(subRel), 4000);
+                    } else {
+                        QMessageBox::warning(
+                            this,
+                            "Merge Subproject Failed",
+                            "Could not save the parent project or remove the standalone .aide file. The original project structure was restored.");
+                    }
                 }
             });
         }
@@ -2409,6 +2455,8 @@ void MainWindow::applyProjectExplorerFilter() {
 void MainWindow::openProjectAtPath(const QString& dirPath) {
     if (dirPath.isEmpty() || !QDir(dirPath).exists()) return;
 
+    m_summaryWorker->cancelProjectWork();
+
     QProgressDialog progress(
         QString("Scanning project directory:\n%1").arg(QDir::toNativeSeparators(dirPath)),
         "Cancel",
@@ -2430,12 +2478,22 @@ void MainWindow::openProjectAtPath(const QString& dirPath) {
         return !progress.wasCanceled();
     };
 
-    const bool opened = m_projectMgr->openProjectFolder(dirPath, progressCb);
+    QString openError;
+    const bool opened = m_projectMgr->openProjectFolder(dirPath, progressCb, &openError);
+    m_summaryWorker->resumeProjectWork();
     progress.close();
 
     if (!opened) {
         updateCentralViewState();
-        statusBar()->showMessage("Opening project cancelled.", 4000);
+        if (!openError.isEmpty()) {
+            QMessageBox::warning(
+                this,
+                "Open Project Failed",
+                "The project could not be opened. Its .aide file was left unchanged.\n\n" + openError);
+            statusBar()->showMessage("Could not open project.", 4000);
+        } else {
+            statusBar()->showMessage("Opening project cancelled.", 4000);
+        }
         return;
     }
 
@@ -2480,8 +2538,8 @@ void MainWindow::onOpenFolder() {
 }
 
 void MainWindow::onCloseAllProjects() {
-    m_taskQueue->cancelAllBackgroundTasks();
     if (!m_tabWidget->closeAllDocuments()) return;
+    m_summaryWorker->cancelProjectWork();
     m_projectMgr->closeProject();
     m_tabWidget->setProjectRootPath({});
     m_projectPathLabel->setText("-");
@@ -2577,9 +2635,15 @@ QString MainWindow::actionKeyForEnum(AiEditAction action) {
 void MainWindow::onEditorAiAction(CodeEditor* editor,
                                   AiEditAction action,
                                   const QString& selectedText,
-                                  const QString& customInstruction) {
+                                  const QString& customInstruction,
+                                  const QStringList& selectedSkillNames) {
     if (!editor) return;
     QString sysCtx = m_projectMgr->buildEffectiveSystemContext(editor->filePath());
+    const QString skillsContext = m_skillRegistry->buildContext(selectedSkillNames);
+    if (!skillsContext.isEmpty()) {
+        if (!sysCtx.isEmpty()) sysCtx += "\n\n";
+        sysCtx += skillsContext;
+    }
     QString customSuffix = ConfigManager::instance().promptTemplate("CustomPrompt", m_projectMgr->projectMode());
     QString instruction = (action == AiEditAction::CustomPrompt)
                               ? (customSuffix.isEmpty() ? customInstruction : (customInstruction + "\n" + customSuffix))
@@ -2800,10 +2864,6 @@ void MainWindow::onAiPreferences() {
             }
         }
     } else {
-        const auto& cfgMgr = ConfigManager::instance();
-        if (cfgMgr.aiBehavior().autoStartLocalExecutable) {
-            LocalLlmProcessManager::instance().syncWithProfile(cfgMgr.aiConfig(), true);
-        }
         if (m_llmConnState != LlmConnectionState::Connected) {
             startLlmConnectionCheck(true);
         }

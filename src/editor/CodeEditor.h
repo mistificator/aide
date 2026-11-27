@@ -5,6 +5,7 @@
 #include <QVector>
 #include "../syntax/ColorScheme.h"
 #include "../core/ConfigManager.h"
+#include "../core/SkillRegistry.h"
 
 class QWidget;
 class QLabel;
@@ -27,6 +28,7 @@ public:
     bool loadFile(const QString& filePath);
     bool saveFile();
     bool saveFileAs(const QString& newFilePath);
+    void setFilePathAfterRename(const QString& newFilePath);
     void replaceContentUnsaved(const QString& newContent);
 
     QString filePath() const { return m_filePath; }
@@ -39,6 +41,7 @@ public:
 
     void setProjectMode(ProjectMode mode) { m_projectMode = mode; }
     ProjectMode projectMode() const { return m_projectMode; }
+    void setAvailableSkills(const QVector<SkillDefinition>& skills) { m_availableSkills = skills; }
 
     void triggerAiAction(AiEditAction action);
     void triggerCustomPromptWithText(const QString& initialPromptText);
@@ -66,7 +69,7 @@ public:
     int lineNumberAreaWidth() const;
 
 signals:
-    void aiActionRequested(CodeEditor* editor, AiEditAction action, const QString& selectedText, const QString& customInstruction);
+    void aiActionRequested(CodeEditor* editor, AiEditAction action, const QString& selectedText, const QString& customInstruction, const QStringList& selectedSkillNames);
     void aiContinueRequested(CodeEditor* editor, const QString& followUpInstruction, bool seamlessAppend);
     void cancelAiRequested(CodeEditor* editor);
     void diffRequested(CodeEditor* editor);
@@ -91,6 +94,7 @@ private:
     LexicalHighlighter* m_highlighter = nullptr;
     ColorScheme m_scheme;
     ProjectMode m_projectMode = ProjectMode::Code;
+    QVector<SkillDefinition> m_availableSkills;
 
     QWidget* m_busyBanner = nullptr;
     QLabel* m_busyLabel = nullptr;

@@ -97,6 +97,10 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/main.cpp
     src/core/ConfigManager.h
     src/core/ConfigManager.cpp
+    src/core/AgentInstructions.h
+    src/core/AgentInstructions.cpp
+    src/core/SkillRegistry.h
+    src/core/SkillRegistry.cpp
     src/core/ProjectManager.h
     src/core/ProjectManager.cpp
     src/core/SystemProxyManager.h
@@ -141,6 +145,8 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/ui/PromptHistoryDock.cpp
     src/ui/ProjectPromptResultDialog.h
     src/ui/ProjectPromptResultDialog.cpp
+    src/ui/SkillSelectionComboBox.h
+    src/ui/SkillSelectionComboBox.cpp
 
     ${AIDE_PLATFORM_SOURCES}
 

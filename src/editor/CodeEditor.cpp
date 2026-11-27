@@ -2,6 +2,7 @@
 #include "CodeEditor.h"
 #include "../syntax/LexicalHighlighter.h"
 #include "../core/ConfigManager.h"
+#include "../ui/SkillSelectionComboBox.h"
 #include <QPainter>
 #include <QTextBlock>
 #include <QFile>
@@ -27,7 +28,9 @@ bool showWrappedPromptDialog(QWidget* parent,
                              const QString& windowTitle,
                              const QString& labelText,
                              const QString& initialText,
-                             QString* outText) {
+                             QString* outText,
+                             const QVector<SkillDefinition>& availableSkills = {},
+                             QStringList* outSelectedSkillNames = nullptr) {
     QDialog dlg(parent);
     dlg.setWindowTitle(windowTitle);
     dlg.resize(620, 320);
@@ -39,6 +42,16 @@ bool showWrappedPromptDialog(QWidget* parent,
     auto* lbl = new QLabel(labelText, &dlg);
     lbl->setWordWrap(true);
     lay->addWidget(lbl);
+
+    SkillSelectionComboBox* skillsCombo = nullptr;
+    if (!availableSkills.isEmpty()) {
+        auto* skillsRow = new QHBoxLayout();
+        skillsRow->addWidget(new QLabel("Skills (optional):", &dlg));
+        skillsCombo = new SkillSelectionComboBox(&dlg);
+        skillsCombo->setSkills(availableSkills);
+        skillsRow->addWidget(skillsCombo, 1);
+        lay->addLayout(skillsRow);
+    }
 
     auto* edit = new QPlainTextEdit(&dlg);
     edit->setPlainText(initialText);
@@ -67,6 +80,9 @@ bool showWrappedPromptDialog(QWidget* parent,
 
     if (outText) {
         *outText = edit->toPlainText().trimmed();
+    }
+    if (outSelectedSkillNames) {
+        *outSelectedSkillNames = skillsCombo ? skillsCombo->selectedSkillNames() : QStringList();
     }
     return true;
 }
@@ -208,6 +224,12 @@ bool CodeEditor::saveFileAs(const QString& newFilePath) {
     m_highlighter->setLanguageByFilePath(newFilePath);
     emit fileSaved(m_filePath, raw);
     return true;
+}
+
+void CodeEditor::setFilePathAfterRename(const QString& newFilePath) {
+    if (newFilePath.isEmpty()) return;
+    m_filePath = newFilePath;
+    m_highlighter->setLanguageByFilePath(newFilePath);
 }
 
 void CodeEditor::replaceContentUnsaved(const QString& newContent) {
@@ -383,7 +405,7 @@ void CodeEditor::triggerAiAction(AiEditAction action) {
     if (targetText.trimmed().isEmpty() && action != AiEditAction::CompleteCode)
         return;
 
-    emit aiActionRequested(this, action, targetText, {});
+    emit aiActionRequested(this, action, targetText, {}, {});
 }
 
 void CodeEditor::triggerCustomPromptWithText(const QString& initialPromptText) {
@@ -399,11 +421,14 @@ void CodeEditor::triggerCustomPromptWithText(const QString& initialPromptText) {
                                   : QStringLiteral("Enter instructions for the LLM (will be applied to current document):");
 
     QString customInst;
+    QStringList selectedSkillNames;
     if (!showWrappedPromptDialog(this,
                                  "AI Custom Prompt (Document)",
                                  labelText,
                                  initialPromptText,
-                                 &customInst) ||
+                                 &customInst,
+                                 m_availableSkills,
+                                 &selectedSkillNames) ||
         customInst.isEmpty()) {
         return;
     }
@@ -412,7 +437,7 @@ void CodeEditor::triggerCustomPromptWithText(const QString& initialPromptText) {
     ConfigManager::instance().setLastCustomPrompt(customInst);
 
     QString targetText = hasSel ? c.selectedText().replace(QChar(0x2029), '\n') : toPlainText();
-    emit aiActionRequested(this, AiEditAction::CustomPrompt, targetText, customInst);
+    emit aiActionRequested(this, AiEditAction::CustomPrompt, targetText, customInst, selectedSkillNames);
 }
 
 void CodeEditor::triggerContinueAiGeneration() {

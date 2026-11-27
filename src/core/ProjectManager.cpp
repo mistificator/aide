@@ -1,5 +1,6 @@
 // src/core/ProjectManager.cpp
 #include "ProjectManager.h"
+#include "AgentInstructions.h"
 #include <QDir>
 #include <QFile>
 #include <QSaveFile>
@@ -106,11 +107,18 @@ ProjectManager::ProjectManager(QObject* parent)
     m_watchDebounceTimer.setInterval(650);
     connect(&m_watchDebounceTimer, &QTimer::timeout, this, [this]() {
         if (hasOpenProject() && !m_reconciling && m_batchDepth == 0) {
-            reconcileProjectStructure(nullptr, false);
+            reconcileProjectStructure(nullptr, true);
         }
     });
     connect(m_fsWatcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString&) {
         if (hasOpenProject() && !m_reconciling && m_batchDepth == 0) {
+            m_watchDebounceTimer.start();
+        }
+    });
+    connect(m_fsWatcher, &QFileSystemWatcher::fileChanged, this, [this](const QString& path) {
+        if (hasOpenProject() && !m_reconciling && m_batchDepth == 0 &&
+            QFileInfo(path).fileName().compare(QStringLiteral("AGENTS.md"), Qt::CaseInsensitive) == 0) {
+            emit projectContextChanged();
             m_watchDebounceTimer.start();
         }
     });
@@ -434,7 +442,8 @@ void ProjectManager::reassignAllFilesToNearestOwners() {
 bool ProjectManager::loadNodeFromDisk(const QString& subRel,
                                       const QString& aidePath,
                                       QMap<QString, FileContextData>& outLoadedFiles,
-                                      QMap<QString, ProjectNodeData>& outLoadedVirtualNodes) {
+                                      QMap<QString, ProjectNodeData>& outLoadedVirtualNodes,
+                                      QString* outError) {
     ProjectNodeData node;
     node.subprojectRel = subRel;
     node.aideFilePath = aidePath;
@@ -443,8 +452,47 @@ bool ProjectManager::loadNodeFromDisk(const QString& subRel,
     node.updatedAt = QDateTime::currentDateTimeUtc();
 
     QFile f(aidePath);
-    if (f.exists() && f.open(QIODevice::ReadOnly)) {
-        const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
+    if (f.exists()) {
+        if (!f.open(QIODevice::ReadOnly)) {
+            if (outError) {
+                *outError = QString("Cannot read %1: %2")
+                                .arg(QDir::toNativeSeparators(aidePath), f.errorString());
+            }
+            return false;
+        }
+
+        const QByteArray raw = f.readAll();
+        if (f.error() != QFileDevice::NoError) {
+            if (outError) {
+                *outError = QString("Cannot read %1: %2")
+                                .arg(QDir::toNativeSeparators(aidePath), f.errorString());
+            }
+            return false;
+        }
+
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(raw, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+            if (outError) {
+                const QString reason = parseError.error == QJsonParseError::NoError
+                                           ? QStringLiteral("the root JSON value is not an object")
+                                           : parseError.errorString();
+                *outError = QString("Invalid project file %1: %2")
+                                .arg(QDir::toNativeSeparators(aidePath), reason);
+            }
+            return false;
+        }
+
+        const QJsonObject root = document.object();
+        if ((root.contains("files") && !root["files"].isObject()) ||
+            (root.contains("virtual_subprojects") && !root["virtual_subprojects"].isObject())) {
+            if (outError) {
+                *outError = QString("Invalid project file %1: 'files' and 'virtual_subprojects' must be JSON objects.")
+                                .arg(QDir::toNativeSeparators(aidePath));
+            }
+            return false;
+        }
+
         node.projectName = root["project_name"].toString(node.projectName);
         node.systemPrompt = root["project_system_prompt"].toString();
         node.summary = root["project_summary"].toString();
@@ -631,24 +679,44 @@ void ProjectManager::rebuildWatcherPaths() {
     if (!oldDirs.isEmpty()) {
         m_fsWatcher->removePaths(oldDirs);
     }
+    const QStringList oldFiles = m_fsWatcher->files();
+    if (!oldFiles.isEmpty()) {
+        m_fsWatcher->removePaths(oldFiles);
+    }
     if (!hasOpenProject()) return;
 
     QStringList dirsToWatch;
-    dirsToWatch.append(m_rootPath);
-    for (auto it = m_nodes.constBegin(); it != m_nodes.constEnd(); ++it) {
-        if (dirsToWatch.size() >= 60) break;
-        if (it.value().aideFilePath.isEmpty()) continue;
-        QString absDir = projectDirPathForRel(it.key());
-        if (!absDir.isEmpty() && QDir(absDir).exists() && !dirsToWatch.contains(absDir)) {
-            dirsToWatch.append(absDir);
+    QStringList filesToWatch;
+    const FastIgnoreMatcher matcher = FastIgnoreMatcher::fromConfig();
+    auto collectDirs = [&](auto& self, const QString& absDirPath) -> void {
+        QDir dir(absDirPath);
+        if (!dir.exists()) return;
+        dirsToWatch.append(QDir::cleanPath(absDirPath));
+        const QString agentsPath = dir.filePath(QStringLiteral("AGENTS.md"));
+        if (QFileInfo::exists(agentsPath)) filesToWatch.append(agentsPath);
+
+        const QFileInfoList subDirs = dir.entryInfoList(
+            QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden,
+            QDir::NoSort);
+        for (const QFileInfo& subDir : subDirs) {
+            if (subDir.isSymLink() || matcher.isDirIgnored(subDir.fileName())) continue;
+            self(self, subDir.absoluteFilePath());
         }
-    }
+    };
+    collectDirs(collectDirs, m_rootPath);
+
     if (!dirsToWatch.isEmpty()) {
         m_fsWatcher->addPaths(dirsToWatch);
     }
+    if (!filesToWatch.isEmpty()) {
+        m_fsWatcher->addPaths(filesToWatch);
+    }
 }
 
-bool ProjectManager::openProjectFolder(const QString& folderPath, const ProgressCallback& progressCb) {
+bool ProjectManager::openProjectFolder(const QString& folderPath,
+                                       const ProgressCallback& progressCb,
+                                       QString* outError) {
+    if (outError) outError->clear();
     QDir dir(folderPath);
     if (!dir.exists()) return false;
 
@@ -657,6 +725,13 @@ bool ProjectManager::openProjectFolder(const QString& folderPath, const Progress
     const auto prevNodes = m_nodes;
     const auto prevFiles = m_files;
     const auto prevAllFiles = m_allProjectFiles;
+    auto restorePreviousProject = [&]() {
+        m_rootPath = prevRoot;
+        m_nodes = prevNodes;
+        m_files = prevFiles;
+        m_allProjectFiles = prevAllFiles;
+        m_reconciling = false;
+    };
 
     m_reconciling = true;
     m_rootPath = cleanRoot;
@@ -743,11 +818,7 @@ bool ProjectManager::openProjectFolder(const QString& folderPath, const Progress
     scanSubprojects(scanSubprojects, cleanRoot, QString());
 
     if (cancelled) {
-        m_rootPath = prevRoot;
-        m_nodes = prevNodes;
-        m_files = prevFiles;
-        m_allProjectFiles = prevAllFiles;
-        m_reconciling = false;
+        restorePreviousProject();
         return false;
     }
 
@@ -759,7 +830,10 @@ bool ProjectManager::openProjectFolder(const QString& folderPath, const Progress
     QMap<QString, FileContextData> loadedFiles;
     QMap<QString, ProjectNodeData> loadedVirtualNodes;
     for (auto it = discoveredAideByRel.constBegin(); it != discoveredAideByRel.constEnd(); ++it) {
-        loadNodeFromDisk(it.key(), it.value(), loadedFiles, loadedVirtualNodes);
+        if (!loadNodeFromDisk(it.key(), it.value(), loadedFiles, loadedVirtualNodes, outError)) {
+            restorePreviousProject();
+            return false;
+        }
     }
 
     for (auto it = loadedVirtualNodes.constBegin(); it != loadedVirtualNodes.constEnd(); ++it) {
@@ -796,6 +870,16 @@ void ProjectManager::reconcileProjectStructure(const ProgressCallback& progressC
     if (!hasOpenProject() || m_reconciling) return;
     m_reconciling = true;
 
+    const auto previousNodes = m_nodes;
+    const auto previousFiles = m_files;
+    const auto previousAllFiles = m_allProjectFiles;
+    auto restorePreviousState = [&]() {
+        m_nodes = previousNodes;
+        m_files = previousFiles;
+        m_allProjectFiles = previousAllFiles;
+        m_reconciling = false;
+    };
+
     const FastIgnoreMatcher matcher = FastIgnoreMatcher::fromConfig();
 
     bool subsModified = false;
@@ -823,10 +907,15 @@ void ProjectManager::reconcileProjectStructure(const ProgressCallback& progressC
         int foundFiles = 0;
         QMap<QString, ProjectNodeData> extraVirtual;
         QStringList scannedFiles;
+        bool cancelled = false;
         auto scanDirs = [&](auto& self, const QString& absDir, const QString& relPrefix) -> void {
+            if (cancelled) return;
             ++processedDirs;
-            if (progressCb && (processedDirs % 20) == 0) {
-                if (!progressCb(processedDirs, foundFiles, relPrefix)) return;
+            if (progressCb && (processedDirs == 1 || (processedDirs % 20) == 0)) {
+                if (!progressCb(processedDirs, foundFiles, relPrefix)) {
+                    cancelled = true;
+                    return;
+                }
             }
             if (!relPrefix.isEmpty()) {
                 const QString aide = findExistingAideFileInDir(absDir);
@@ -840,6 +929,7 @@ void ProjectManager::reconcileProjectStructure(const ProgressCallback& progressC
                 QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot | QDir::Hidden,
                 QDir::NoSort);
             for (const QFileInfo& efi : entries) {
+                if (cancelled) return;
                 if (efi.isDir()) {
                     if (efi.isSymLink() || matcher.isDirIgnored(efi.fileName())) continue;
                     const QString childRel = relPrefix.isEmpty() ? efi.fileName() : (relPrefix + '/' + efi.fileName());
@@ -847,10 +937,15 @@ void ProjectManager::reconcileProjectStructure(const ProgressCallback& progressC
                 } else if (efi.suffix().compare(QStringLiteral("aide"), Qt::CaseInsensitive) != 0) {
                     const QString fileRel = relPrefix.isEmpty() ? efi.fileName() : (relPrefix + '/' + efi.fileName());
                     scannedFiles.append(fileRel);
+                    ++foundFiles;
                 }
             }
         };
         scanDirs(scanDirs, m_rootPath, QString());
+        if (cancelled) {
+            restorePreviousState();
+            return;
+        }
         std::sort(scannedFiles.begin(), scannedFiles.end(), [](const QString& a, const QString& b) {
             return a.compare(b, Qt::CaseInsensitive) < 0;
         });
@@ -879,6 +974,8 @@ void ProjectManager::reconcileProjectStructure(const ProgressCallback& progressC
 
     if (subsModified) {
         reassignAllFilesToNearestOwners();
+    }
+    if (subsModified || fullDiskScan) {
         rebuildWatcherPaths();
     }
 
@@ -952,15 +1049,30 @@ bool ProjectManager::removeSubproject(const QString& dirPath) {
     const QString aidePath = node.aideFilePath;
     if (aidePath.isEmpty()) return false;
 
+    const auto previousNodes = m_nodes;
+    const auto previousFiles = m_files;
+    const auto previousAllFiles = m_allProjectFiles;
+    auto restorePreviousState = [&]() {
+        m_nodes = previousNodes;
+        m_files = previousFiles;
+        m_allProjectFiles = previousAllFiles;
+        saveProjectFile();
+        rebuildWatcherPaths();
+    };
+
     node.aideFilePath.clear();
     node.updatedAt = QDateTime::currentDateTimeUtc();
-
-    if (QFile::exists(aidePath)) {
-        QFile::remove(aidePath);
+    reassignAllFilesToNearestOwners();
+    if (!saveProjectFile()) {
+        restorePreviousState();
+        return false;
     }
 
-    reassignAllFilesToNearestOwners();
-    saveProjectFile();
+    if (QFile::exists(aidePath) && !QFile::remove(aidePath)) {
+        restorePreviousState();
+        return false;
+    }
+
     rebuildWatcherPaths();
 
     emit subprojectsChanged();
@@ -971,6 +1083,45 @@ bool ProjectManager::removeSubproject(const QString& dirPath) {
 QString ProjectManager::projectSystemPrompt(const QString& subprojectRel) const {
     const QString norm = normalizeScopeRel(subprojectRel);
     return m_nodes.value(norm).systemPrompt;
+}
+
+QString ProjectManager::inheritedProjectSystemPrompt(const QString& subprojectRel) const {
+    const QString rootPrompt = projectSystemPrompt().trimmed();
+    QStringList prompts;
+    if (!rootPrompt.isEmpty()) {
+        prompts.append(rootPrompt);
+    }
+
+    QStringList subprojectPrompts;
+    QString currentRel = normalizeScopeRel(subprojectRel);
+    while (!currentRel.isEmpty()) {
+        const QString subPrompt = projectSystemPrompt(currentRel).trimmed();
+        if (!subPrompt.isEmpty() && subPrompt != rootPrompt) {
+            subprojectPrompts.prepend(QString("Subproject (%1) instructions:\n%2").arg(currentRel, subPrompt));
+        }
+        currentRel = parentSubprojectRel(currentRel);
+    }
+    prompts.append(subprojectPrompts);
+
+    return prompts.join("\n\n");
+}
+
+QString ProjectManager::buildInheritedInstructionContext(const QString& subprojectRel,
+                                                         const QString& targetPath) const {
+    QStringList sections;
+    const QString instructionTarget = !targetPath.trimmed().isEmpty()
+                                          ? targetPath
+                                          : (hasOpenProject()
+                                                 ? projectDirPathForRel(normalizeScopeRel(subprojectRel))
+                                                 : QString());
+    const QString agentsContext = AgentInstructions::buildContext(m_rootPath, instructionTarget);
+    if (!agentsContext.isEmpty()) sections.append(agentsContext);
+
+    const QString aideInstructions = inheritedProjectSystemPrompt(subprojectRel).trimmed();
+    if (!aideInstructions.isEmpty()) {
+        sections.append("=== AIDE PROJECT INSTRUCTIONS (.aide) ===\n" + aideInstructions);
+    }
+    return sections.join("\n\n");
 }
 
 void ProjectManager::setProjectSystemPrompt(const QString& prompt, const QString& subprojectRel) {
@@ -1673,16 +1824,18 @@ QString ProjectManager::buildAggregatedFilesDigest(const QString& subprojectRel)
 }
 
 QString ProjectManager::buildEffectiveSystemContext(const QString& filePath) const {
-    if (!hasOpenProject()) return {};
+    const bool hasFile = !filePath.trimmed().isEmpty();
+    const QString ownerScope = hasOpenProject() && hasFile
+                                   ? owningProjectRelPathForFile(filePath)
+                                   : QString();
+    QStringList sections;
+
+    const QString instructions = buildInheritedInstructionContext(ownerScope, hasFile ? filePath : QString());
+    if (!instructions.isEmpty()) sections.append(instructions);
+    if (!hasOpenProject()) return sections.join("\n\n");
 
     const auto beh = ConfigManager::instance().aiBehavior();
     const bool documentMode = (projectMode() == ProjectMode::Documents);
-    QStringList sections;
-
-    const QString rootPrompt = projectSystemPrompt().trimmed();
-    if (!rootPrompt.isEmpty()) {
-        sections << "=== ROOT PROJECT SYSTEM INSTRUCTIONS ===\n" + rootPrompt;
-    }
 
     if (beh.includeProjectSummaryInPrompt) {
         const QString rootSum = projectSummary().trimmed();
@@ -1693,16 +1846,14 @@ QString ProjectManager::buildEffectiveSystemContext(const QString& filePath) con
         }
     }
 
-    if (filePath.trimmed().isEmpty()) {
-        // Для общепроектного запроса включаем системные инструкции и саммари всех подпроектов
+    if (!hasFile) {
+        const QString rootPrompt = projectSystemPrompt().trimmed();
         const QStringList subprojects = subprojectRelPaths();
         for (const QString& subRel : subprojects) {
             if (subRel.trimmed().isEmpty()) continue;
-
             const QString subPrompt = projectSystemPrompt(subRel).trimmed();
             if (!subPrompt.isEmpty() && subPrompt != rootPrompt) {
-                sections << QString("=== SUBPROJECT INSTRUCTIONS (%1) ===\n%2")
-                .arg(subRel, subPrompt);
+                sections << QString("=== SUBPROJECT INSTRUCTIONS (%1) ===\n%2").arg(subRel, subPrompt);
             }
             if (beh.includeProjectSummaryInPrompt) {
                 const QString subSum = projectSummary(subRel).trimmed();
@@ -1717,19 +1868,19 @@ QString ProjectManager::buildEffectiveSystemContext(const QString& filePath) con
         return sections.join("\n\n");
     }
 
-    // Для конкретного файла — цепочка подпроектов от корня к владельцу файла
-    const QString ownerSub = owningProjectRelPathForFile(filePath);
-    if (!ownerSub.isEmpty()) {
-        const QString subPrompt = projectSystemPrompt(ownerSub).trimmed();
-        if (!subPrompt.isEmpty() && subPrompt != rootPrompt) {
-            sections << QString("=== SUBPROJECT INSTRUCTIONS (%1) ===\n%2").arg(ownerSub, subPrompt);
-        }
+    QStringList ownerChain;
+    QString currentSub = ownerScope;
+    while (!currentSub.isEmpty()) {
+        ownerChain.prepend(currentSub);
+        currentSub = parentSubprojectRel(currentSub);
+    }
+    for (const QString& subRel : ownerChain) {
         if (beh.includeProjectSummaryInPrompt) {
-            const QString subSum = projectSummary(ownerSub).trimmed();
+            const QString subSum = projectSummary(subRel).trimmed();
             if (!subSum.isEmpty()) {
                 sections << QString(documentMode
                                         ? "=== SECTION OVERVIEW (%1) ===\n%2"
-                                        : "=== SUBPROJECT SUMMARY (%1) ===\n%2").arg(ownerSub, subSum);
+                                        : "=== SUBPROJECT SUMMARY (%1) ===\n%2").arg(subRel, subSum);
             }
         }
     }

@@ -65,6 +65,7 @@ public:
     void cancelTaskById(const QString& taskId);
     void cancelFileSummaryTask(const QString& relFilePath);
     void cancelAllBackgroundTasks();
+    void cancelAllProjectTasks();
     void cancelAllTasks();
 
     bool isIdle() const { return !m_isProcessing && m_highQueue.isEmpty() && m_lowQueue.isEmpty(); }

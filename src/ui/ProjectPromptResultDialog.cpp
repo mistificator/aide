@@ -411,7 +411,7 @@ void ProjectPromptResultDialog::refreshProjectFilesIndex() {
         const QFileInfoList subDirs = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden,
                                                         QDir::Name | QDir::IgnoreCase);
         for (const QFileInfo& subFi : subDirs) {
-            if (cfgMgr.isDirectoryIgnoredForSummary(subFi.fileName())) continue;
+            if (subFi.isSymLink() || cfgMgr.isDirectoryIgnoredForSummary(subFi.fileName())) continue;
             self(self, subFi.absoluteFilePath());
         }
         const QFileInfoList files = dir.entryInfoList(QDir::Files | QDir::NoDotAndDotDot,
@@ -842,7 +842,7 @@ QVector<ExtractedCodeSnippet> ProjectPromptResultDialog::extractSnippets(const Q
 
                 QString detectedPath = fenceHintPath;
                 if (detectedPath.isEmpty()) {
-                    static const QRegularExpression rxHr(R"(^(?:-\s*){3,}$|^(?:\*\s*){3,}$\vert{}^(?:_\s*){3,}$)");
+                    static const QRegularExpression rxHr(R"(^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$)");
                     static const QRegularExpression rxLabelLine(
                         R"(^(?:[#]+|\*{1,2}|[-+]\s+\*{0,2})?\s*(?:File(?:\s*name)?|Path|Файл)\s*[:\-])",
                         QRegularExpression::CaseInsensitiveOption);
@@ -915,7 +915,7 @@ void ProjectPromptResultDialog::parseCodeSnippetsFromMarkdown() {
         for (int i = 0; i < newSnippets.size(); ++i) {
             if (newSnippets[i].title != m_snippets[i].title ||
                 newSnippets[i].matchedProjectFilePath != m_snippets[i].matchedProjectFilePath ||
-                newSnippets[i].code.length() != m_snippets[i].code.length() ||
+                newSnippets[i].code != m_snippets[i].code ||
                 newSnippets[i].language != m_snippets[i].language) {
                 identical = false;
                 break;

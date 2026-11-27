@@ -26,6 +26,7 @@ class AiTaskQueueDock;
 class AiProvider;
 class AiTaskQueue;
 class SummaryWorker;
+class SkillRegistry;
 class ThemeAndSyntaxDownloader;
 class PromptHistoryDock;
 class ProjectPromptResultDialog;
@@ -70,7 +71,7 @@ private slots:
     void onProjectSearchPrev();
 
     void onActiveEditorChanged(CodeEditor* editor);
-    void onEditorAiAction(CodeEditor* editor, AiEditAction action, const QString& selectedText, const QString& customInstruction);
+    void onEditorAiAction(CodeEditor* editor, AiEditAction action, const QString& selectedText, const QString& customInstruction, const QStringList& selectedSkillNames);
     void onEditorAiContinue(CodeEditor* editor, const QString& followUpInstruction, bool seamlessAppend);
     void onTaskStreamChunk(const AiTask& task, const QString& chunk);
     void onTaskCompleted(const AiTask& task, const QString& resultText);
@@ -78,7 +79,7 @@ private slots:
     void onTaskCancelled(const AiTask& task);
 
     void onQuickProfileSelected(int index);
-    void onModelsFetchedForStatus(const QStringList& models);
+    void onModelsFetchedForStatus(quint64 requestId, const QStringList& models);
     void onLocalLlmProcessStateChanged();
 
     void populateRecentProjectsMenu();
@@ -126,6 +127,7 @@ private:
     static QString actionKeyForEnum(AiEditAction action);
 
     ProjectManager* m_projectMgr = nullptr;
+    SkillRegistry* m_skillRegistry = nullptr;
     AiProvider* m_aiProvider = nullptr;
     AiTaskQueue* m_taskQueue = nullptr;
     SummaryWorker* m_summaryWorker = nullptr;
@@ -184,5 +186,6 @@ private:
     QTimer m_llmConnectRetryTimer;
     LlmConnectionState m_llmConnState = LlmConnectionState::Disconnected;
     int m_llmConnectRetriesLeft = 0;
+    quint64 m_llmProbeRequestId = 0;
     bool m_updatingProfileCombos = false;
 };

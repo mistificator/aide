@@ -338,19 +338,32 @@ bool LocalLlmProcessManager::terminateExternalProcessPid(qint64 pid) {
 bool LocalLlmProcessManager::isExecutableRunning(const QString& execPath,
                                                  qint64* outPid,
                                                  bool* outIsExternal) const {
-    if (isManagedRunning()) {
-        if (outPid) *outPid = m_process->processId();
-        if (outIsExternal) *outIsExternal = false;
-        return true;
+    if (outPid) *outPid = 0;
+    if (outIsExternal) *outIsExternal = false;
+
+    const QString normTarget = normalizeExecPath(execPath);
+    if (normTarget.isEmpty()) return false;
+
+    const bool managedRunning = isManagedRunning();
+    if (managedRunning) {
+        const QString normLaunched = normalizeExecPath(m_launchedExecPath);
+#ifdef Q_OS_WIN
+        const bool sameExecutable = normLaunched.compare(normTarget, Qt::CaseInsensitive) == 0;
+#else
+        const bool sameExecutable = normLaunched == normTarget;
+#endif
+        if (sameExecutable) {
+            if (outPid) *outPid = m_process->processId();
+            return true;
+        }
     }
-    const qint64 extPid = findExternalProcessPid(execPath, 0);
+
+    const qint64 extPid = findExternalProcessPid(normTarget, managedRunning ? managedPid() : 0);
     if (extPid > 0) {
         if (outPid) *outPid = extPid;
         if (outIsExternal) *outIsExternal = true;
         return true;
     }
-    if (outPid) *outPid = 0;
-    if (outIsExternal) *outIsExternal = false;
     return false;
 }
 
@@ -986,7 +999,8 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     });
     connect(btns, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
-    connect(m_provider, &AiProvider::modelsFetched, this, [this](const QStringList& models) {
+    connect(m_provider, &AiProvider::modelsFetched, this, [this](quint64 requestId, const QStringList& models) {
+        if (requestId != m_modelsRequestId) return;
         m_fetchBtn->setEnabled(true);
         if (models.isEmpty()) {
             auto& procMgr = LocalLlmProcessManager::instance();
@@ -1013,6 +1027,8 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
 }
 
 void AiPreferencesDialog::loadProfileIntoUi(const AiConnectionConfig& cfg) {
+    m_modelsRequestId = 0;
+    m_fetchBtn->setEnabled(true);
     m_updatingProfileUi = true;
     m_backendCombo->setCurrentIndex(static_cast<int>(cfg.backend));
     m_endpointEdit->setText(cfg.endpointUrl);
@@ -1200,13 +1216,23 @@ void AiPreferencesDialog::updateLocalExecProcessUi() {
     qint64 pid = 0;
     bool isExternal = false;
     const bool running = procMgr.isExecutableRunning(execPath, &pid, &isExternal);
+    const bool managedRunning = procMgr.isManagedRunning();
+    const bool otherManagedRunning = managedRunning && (!running || isExternal);
     const bool configChanged = procMgr.isRunningConfigModified(execPath, cliArgs);
 
-    m_startLocalExecBtn->setEnabled(!running && execExists);
-    m_stopLocalExecBtn->setEnabled(running);
-    m_restartLocalExecBtn->setEnabled(running && execExists);
+    m_startLocalExecBtn->setEnabled(!running && !managedRunning && execExists);
+    m_stopLocalExecBtn->setEnabled(running || managedRunning);
+    m_restartLocalExecBtn->setEnabled((running || managedRunning) && execExists);
 
-    if (running) {
+    if (otherManagedRunning) {
+        m_restartLocalExecBtn->setText("Restart (Switch Executable)");
+        m_localExecStatusLabel->setStyleSheet("color: #ffb86c; font-weight: bold;");
+        m_localExecStatusLabel->setText(
+            QString("Another local LLM process is running (PID: %1): %2\n"
+                    "Click 'Stop' to stop it or 'Restart' to switch to the selected executable.")
+                .arg(procMgr.managedPid())
+                .arg(QDir::toNativeSeparators(procMgr.launchedExecutablePath())));
+    } else if (running) {
         if (configChanged) {
             m_restartLocalExecBtn->setText("Restart (Apply Changes)");
             m_localExecStatusLabel->setStyleSheet("color: #ffb86c; font-weight: bold;");
@@ -1286,11 +1312,6 @@ void AiPreferencesDialog::onProfileSelectionChanged(int index) {
     saveUiIntoCurrentProfile();
     m_currentProfileIndex = index;
     loadProfileIntoUi(m_profiles[index]);
-
-    // Если включён автозапуск — закрываем прошлый процесс и запускаем процесс выбранного профиля
-    if (m_autoStartLocalExecCheck && m_autoStartLocalExecCheck->isChecked()) {
-        LocalLlmProcessManager::instance().syncWithProfile(m_profiles[index], true);
-    }
 }
 
 void AiPreferencesDialog::onNewProfileClicked() {
@@ -1359,7 +1380,7 @@ void AiPreferencesDialog::onFetchModelsClicked() {
     m_fetchBtn->setEnabled(false);
     m_statusLabel->setStyleSheet("color: #f1fa8c;");
     m_statusLabel->setText("Connecting to endpoint...");
-    m_provider->fetchAvailableModels(resultConfig());
+    m_modelsRequestId = m_provider->fetchAvailableModels(resultConfig());
 }
 
 void AiPreferencesDialog::onSyncSyntaxExtensionsClicked() {

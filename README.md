@@ -48,7 +48,14 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
 * **Recursive Summary Generator**: Interactive file-tree dialog (`AI -> Project -> Generate Summaries (Recursive)...`) with presets for missing summaries or full regeneration, respecting allowed extensions, exact filenames (`CMakeLists.txt`, `Makefile`, `Dockerfile`), and ignored directory wildcards.
 * **Export Project Summaries as Wiki (Markdown)**: Exports all root, subproject, and file AI summaries into a navigable directory tree of Markdown files (`README.md` per scope with breadcrumbs and links to individual `<filename>.md` pages).
 
-### 4. Interactive Markdown & Extended Code View
+### 4. Hierarchical AGENTS.md Instructions & Selectable Skills
+* **Automatic `AGENTS.md` Context**: AIDE reads the user-level `~/.aide/AGENTS.md`, the project-root `AGENTS.md`, and nested `AGENTS.md` files along the active file's directory path. The applicable instruction chain is included in document AI actions, project custom prompts, and file/project summary generation. Instructions from unrelated sibling directories are not included.
+* **Live Instruction Preview**: The **AI Context Inspector -> Effective Context** tab displays the assembled instructions. Project `AGENTS.md` files are watched for changes, and every new AI request reads the current instruction chain.
+* **Reusable Agent Skills**: User skills are loaded from `~/.aide/skills/<name>/SKILL.md`; project skills are loaded from `<project>/.agents/skills/<name>/SKILL.md`. A project skill overrides a user skill with the same name.
+* **Explicit Multi-Selection with Checkboxes**: Document and project custom prompts provide a **Skills (optional)** combo box with checkboxes. Only the full instructions of explicitly selected skills are added to the request. No slash commands or other command syntax is added to prompts, and follow-up requests preserve the original system context.
+* **Simple Skill Format**: Each skill requires YAML frontmatter with single-line `name` and `description` fields, followed by Markdown instructions. The `name` must match its containing directory. Invalid or incomplete skills are skipped.
+
+### 5. Interactive Markdown & Extended Code View
 * **Built-In Markdown & LaTeX Renderer**: Renders headings, tables, blockquotes, lists, fenced code blocks, and inline/display LaTeX mathematical expressions (`$...$`, `$$...$$`, `\[...\]`, Greek symbols, fractions, superscripts/subscripts, matrices, and operators).
 * **Three Display Modes** (available for any `.md` editor tab via `Ctrl+Shift+M` and in the **Project Custom Prompt** result window):
   1. **View Raw Markdown**: Editable raw Markdown source with syntax highlighting.
@@ -59,7 +66,7 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
      * **Open as New Tab**
      * **Save File / Fragment As...** or **Save All Detected Files...**
 
-### 5. Docks, Token Guard & Dynamic KDE Syntax Highlighting
+### 6. Docks, Token Guard & Dynamic KDE Syntax Highlighting
 * **AI Context Inspector Dock**: Inspect and edit the active **Document** summary and instructions, switch between the root project and any **Subproject** scope (with in-place Markdown editing and `Continue` generation), and preview the assembled **Effective Context** with character and token estimates.
 * **AI Prompt History Dock**: Stores custom prompts deduplicated by `SHA-256` hash. Supports instant search, pinning to top, reordering, editing, and one-click reuse in Document or Project custom prompts.
 * **AI Task Queue Dock**: Real-time monitor for the two-tier FIFO scheduler (`High Priority` user actions vs `Low Priority` background summaries). Displays batch progress, elapsed time, TTFT, generation throughput (`tok/s`), `Thinking` status, and per-task cancellation.
@@ -116,11 +123,11 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
 
 | Directory | Primary Classes | Responsibilities |
 | :--- | :--- | :--- |
-| `src/core/` | `ConfigManager`, `ProjectManager` | Manages `~/.aide/config.json` and `prompts.json`, connection profiles, prompt history, root and nested `.aide` files, virtual subprojects, `SHA-256` verification, and Wiki export. |
+| `src/core/` | `ConfigManager`, `ProjectManager`, `AgentInstructions`, `SkillRegistry` | Manages global configuration, hierarchical `AGENTS.md` instructions, user/project skill discovery, connection profiles, prompt history, root and nested `.aide` files, virtual subprojects, `SHA-256` verification, and Wiki export. |
 | `src/editor/` | `CodeEditor`, `EditorTabWidget` | Line number gutter, per-tab AI lock banner, streaming `joinPreviousEditBlock()` edits, Raw/Rendered/Extended Markdown tab modes, and OS Explorer/Terminal launchers. |
 | `src/ai/` | `AiProvider`, `AiTaskQueue`, `SummaryWorker` | Asynchronous NDJSON/SSE streaming, `<think>` tag separation, connection-gated two-tier FIFO queue, and bottom-up file/subproject/project summary scheduling. |
 | `src/syntax/` | `LexicalHighlighter`, `ColorScheme`, `ThemeAndSyntaxDownloader` | KDE Kate XML syntax parsing, MIME/extension mapping, Dracula/Monokai/GitHub-Light themes, and Windows dark title bar / Fusion proxy styling. |
-| `src/ui/` | `MainWindow`, `ContextInspectorDock`, `AiPreferencesDialog`, `LocalLlmProcessManager`, `ProjectPromptResultDialog`, `DiffViewerDialog`, `RecursiveSummaryDialog`, `PromptHistoryDock`, `AiTaskQueueDock`, `AiDebugConsoleDock`, `EditorPreferencesDialog`, `MarkdownRenderer`, `AppIcon` | Full GUI layout, local LLM process lifecycle, Markdown/LaTeX rendering, code block extraction, two-pane diffing, and preference dialogs. |
+| `src/ui/` | `MainWindow`, `ContextInspectorDock`, `SkillSelectionComboBox`, `AiPreferencesDialog`, `LocalLlmProcessManager`, `ProjectPromptResultDialog`, `DiffViewerDialog`, `RecursiveSummaryDialog`, `PromptHistoryDock`, `AiTaskQueueDock`, `AiDebugConsoleDock`, `EditorPreferencesDialog`, `MarkdownRenderer`, `AppIcon` | Full GUI layout, checkbox-based skill selection, local LLM process lifecycle, Markdown/LaTeX rendering, code block extraction, two-pane diffing, and preference dialogs. |
 | `src/tools/` | `IconGenerator` | Build-time utility that procedurally renders `aide.ico`, `aide.svg`, and action SVG icons. |
 
 ---
@@ -206,8 +213,12 @@ Open **AI -> Preferences...** to configure connection profiles and local model e
 ### Global User Configuration (`~/.aide/`)
 ```text
 ~/.aide/
+├── AGENTS.md            # Optional user-level instructions applied to AI requests
 ├── config.json          # Profiles, local executable paths/CLI args, behavior rules, prompt history, UI state
 ├── prompts.json         # Customizable prompt templates for all editor and project AI actions
+├── skills/              # Optional user-level agent skills
+│   └── <name>/
+│       └── SKILL.md
 ├── syntax/              # Downloaded KDE Kate XML syntax definitions (cpp.xml, python.xml, rust.xml, etc.)
 └── themes/              # Color scheme JSON files (dracula.json, monokai.json, github-light.json)
 ```
@@ -244,6 +255,34 @@ Stored in the root of an opened project folder (and optionally in subfolders mar
     }
   }
 }
+```
+
+### Portable Project Instructions and Skills
+
+```text
+<project>/
+├── AGENTS.md                     # Instructions for the entire project
+├── src/
+│   └── AGENTS.md                 # Additional instructions for files under src/
+└── .agents/
+    └── skills/
+        └── <name>/
+            └── SKILL.md          # Project skill available through the Skills combo box
+```
+
+A minimal skill file looks like this:
+
+```markdown
+---
+name: architecture-review
+description: Review project architecture and module boundaries.
+---
+
+# Architecture Review
+
+1. Inspect the relevant modules and their dependencies.
+2. Identify architectural regressions and undocumented assumptions.
+3. Report findings with concrete file references.
 ```
 
 ---

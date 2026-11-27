@@ -13,7 +13,7 @@ class AiProvider : public QObject {
 public:
     explicit AiProvider(QObject* parent = nullptr);
 
-    void fetchAvailableModels(const AiConnectionConfig& cfg);
+    quint64 fetchAvailableModels(const AiConnectionConfig& cfg);
     void sendRequest(const QString& taskId,
                      const QString& systemPrompt,
                      const QString& userPrompt,
@@ -24,7 +24,7 @@ public:
     void abortActiveRequest();
 
 signals:
-    void modelsFetched(const QStringList& models);
+    void modelsFetched(quint64 requestId, const QStringList& models);
     void thinkingStateChanged(const QString& taskId, bool isThinking);
     void streamChunkReceived(const QString& taskId, const QString& tokenChunk);
     void progressUpdated(const QString& taskId,
@@ -61,6 +61,7 @@ private:
 
     QNetworkAccessManager m_netManager;
     QPointer<QNetworkReply> m_currentReply;
+    quint64 m_nextModelsRequestId = 0;
     QTimer m_timeoutTimer;
     int m_activeTimeoutMs = 120000;
     QString m_activeTaskId, m_accumulatedResponse;

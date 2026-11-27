@@ -16,6 +16,8 @@ class SummaryWorker : public QObject {
     Q_OBJECT
 public:
     SummaryWorker(ProjectManager* projMgr, AiTaskQueue* queue, QObject* parent = nullptr);
+    void cancelProjectWork();
+    void resumeProjectWork();
 
 public slots:
     void checkAndScheduleFileSummary(const QString& filePath, const QByteArray& content);
@@ -74,4 +76,5 @@ private:
     AiTaskQueue* m_taskQueue = nullptr;
     QTimer m_projectRebuildTimer;
     QMap<QString, DeferredScopeLimits> m_deferredProjectScopes;
+    bool m_projectWorkSuspended = false;
 };

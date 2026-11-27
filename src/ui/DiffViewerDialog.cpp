@@ -11,7 +11,163 @@
 #include <QScrollBar>
 #include <QTextBlock>
 #include <QFontDatabase>
-#include <vector>
+#include <QVector>
+#include <algorithm>
+
+namespace {
+constexpr int kMaxDetailedLines = 10000;
+constexpr int kMaxEditDistance = 2000;
+
+enum class DiffOpType { Equal, Removed, Added };
+struct DiffOp {
+    DiffOpType type;
+    int index;
+};
+
+void appendEqualRange(QVector<DiffOp>& ops, int oldStart, int count) {
+    for (int i = 0; i < count; ++i) {
+        ops.append({DiffOpType::Equal, oldStart + i});
+    }
+}
+
+void appendCoarseMiddle(QVector<DiffOp>& ops,
+                        int oldStart,
+                        int oldEnd,
+                        int newStart,
+                        int newEnd) {
+    for (int i = oldStart; i < oldEnd; ++i) {
+        ops.append({DiffOpType::Removed, i});
+    }
+    for (int i = newStart; i < newEnd; ++i) {
+        ops.append({DiffOpType::Added, i});
+    }
+}
+
+QVector<DiffOp> computeDiffOperations(const QStringList& oldLines,
+                                      const QStringList& newLines,
+                                      bool& limited) {
+    limited = false;
+    const int oldCount = static_cast<int>(oldLines.size());
+    const int newCount = static_cast<int>(newLines.size());
+
+    int prefix = 0;
+    while (prefix < oldCount && prefix < newCount && oldLines[prefix] == newLines[prefix]) {
+        ++prefix;
+    }
+
+    int oldEnd = oldCount;
+    int newEnd = newCount;
+    while (oldEnd > prefix && newEnd > prefix && oldLines[oldEnd - 1] == newLines[newEnd - 1]) {
+        --oldEnd;
+        --newEnd;
+    }
+
+    QVector<DiffOp> ops;
+    ops.reserve(oldCount + newCount);
+    appendEqualRange(ops, 0, prefix);
+
+    if (oldCount > kMaxDetailedLines || newCount > kMaxDetailedLines) {
+        limited = true;
+        appendCoarseMiddle(ops, prefix, oldEnd, prefix, newEnd);
+        appendEqualRange(ops, oldEnd, oldCount - oldEnd);
+        return ops;
+    }
+
+    const int n = oldEnd - prefix;
+    const int m = newEnd - prefix;
+    const int maxSize = n + m;
+    const int offset = maxSize + 1;
+    QVector<int> frontier(2 * maxSize + 3, 0);
+    QVector<QVector<int>> trace;
+    trace.reserve(qMin(maxSize, kMaxEditDistance) + 1);
+
+    int foundDistance = -1;
+    for (int distance = 0; distance <= maxSize && distance <= kMaxEditDistance; ++distance) {
+        QVector<int> previous(distance == 0 ? 0 : 2 * distance - 1);
+        for (int i = 0; i < previous.size(); ++i) {
+            const int k = i - (distance - 1);
+            previous[i] = frontier[offset + k];
+        }
+        trace.append(previous);
+
+        for (int k = -distance; k <= distance; k += 2) {
+            int x;
+            if (k == -distance || (k != distance && frontier[offset + k - 1] < frontier[offset + k + 1])) {
+                x = frontier[offset + k + 1];
+            } else {
+                x = frontier[offset + k - 1] + 1;
+            }
+            int y = x - k;
+            while (x < n && y < m && oldLines[prefix + x] == newLines[prefix + y]) {
+                ++x;
+                ++y;
+            }
+            frontier[offset + k] = x;
+            if (x >= n && y >= m) {
+                foundDistance = distance;
+                break;
+            }
+        }
+        if (foundDistance >= 0) break;
+    }
+
+    if (foundDistance < 0) {
+        limited = true;
+        appendCoarseMiddle(ops, prefix, oldEnd, prefix, newEnd);
+        appendEqualRange(ops, oldEnd, oldCount - oldEnd);
+        return ops;
+    }
+
+    QVector<DiffOp> reversedMiddle;
+    reversedMiddle.reserve(n + m);
+    int x = n;
+    int y = m;
+    for (int distance = foundDistance; distance > 0; --distance) {
+        const QVector<int>& previous = trace[distance];
+        const int k = x - y;
+        int previousK;
+        if (k == -distance || (k != distance && previous[k - 1 + distance - 1] < previous[k + 1 + distance - 1])) {
+            previousK = k + 1;
+        } else {
+            previousK = k - 1;
+        }
+        const int previousX = previous[previousK + distance - 1];
+        const int previousY = previousX - previousK;
+
+        while (x > previousX && y > previousY) {
+            --x;
+            --y;
+            reversedMiddle.append({DiffOpType::Equal, prefix + x});
+        }
+        if (x == previousX) {
+            reversedMiddle.append({DiffOpType::Added, prefix + previousY});
+        } else {
+            reversedMiddle.append({DiffOpType::Removed, prefix + previousX});
+        }
+        x = previousX;
+        y = previousY;
+    }
+
+    while (x > 0 && y > 0) {
+        --x;
+        --y;
+        reversedMiddle.append({DiffOpType::Equal, prefix + x});
+    }
+    while (x > 0) {
+        --x;
+        reversedMiddle.append({DiffOpType::Removed, prefix + x});
+    }
+    while (y > 0) {
+        --y;
+        reversedMiddle.append({DiffOpType::Added, prefix + y});
+    }
+
+    std::reverse(reversedMiddle.begin(), reversedMiddle.end());
+    ops.append(reversedMiddle);
+    appendEqualRange(ops, oldEnd, oldCount - oldEnd);
+    return ops;
+}
+} // namespace
 
 DiffViewerDialog::DiffViewerDialog(const QString& fileTitle,
                                    const QString& oldText,
@@ -71,32 +227,35 @@ DiffViewerDialog::DiffViewerDialog(const QString& fileTitle,
 void DiffViewerDialog::computeAndRenderDiff(const QString& oldText, const QString& newText) {
     const QStringList oldLines = oldText.split('\n');
     const QStringList newLines = newText.split('\n');
-    const int n = oldLines.size();
-    const int m = newLines.size();
-
-    std::vector<std::vector<int>> dp(n + 1, std::vector<int>(m + 1, 0));
-    for (int i = n - 1; i >= 0; --i) {
-        for (int j = m - 1; j >= 0; --j) {
-            if (oldLines[i] == newLines[j]) dp[i][j] = 1 + dp[i + 1][j + 1];
-            else dp[i][j] = std::max(dp[i + 1][j], dp[i][j + 1]);
-        }
+    bool limited = false;
+    const QVector<DiffOp> ops = computeDiffOperations(oldLines, newLines, limited);
+    if (limited) {
+        auto* note = new QLabel(
+            QString("Detailed matching is limited to %1 lines per side and an edit distance of %2. "
+                    "Unchanged edges are preserved; the remaining section is shown as a coarse replacement.")
+                .arg(kMaxDetailedLines)
+                .arg(kMaxEditDistance),
+            this);
+        note->setWordWrap(true);
+        note->setStyleSheet(QStringLiteral("color: #ffb86c; padding: 4px;"));
+        static_cast<QVBoxLayout*>(layout())->insertWidget(1, note);
     }
 
     QStringList leftOut, rightOut;
     QList<int> removedRows, addedRows;
-    int i = 0, j = 0, rowIdx = 0;
+    int rowIdx = 0;
     int oldLineNo = 1, newLineNo = 1;
 
-    while (i < n || j < m) {
-        if (i < n && j < m && oldLines[i] == newLines[j]) {
-            leftOut.append(QString("%1   %2").arg(oldLineNo++, 4).arg(oldLines[i++]));
-            rightOut.append(QString("%1   %2").arg(newLineNo++, 4).arg(newLines[j++]));
-        } else if (j < m && (i == n || dp[i][j + 1] >= dp[i + 1][j])) {
+    for (const DiffOp& op : ops) {
+        if (op.type == DiffOpType::Equal) {
+            leftOut.append(QString("%1   %2").arg(oldLineNo++, 4).arg(oldLines[op.index]));
+            rightOut.append(QString("%1   %2").arg(newLineNo++, 4).arg(oldLines[op.index]));
+        } else if (op.type == DiffOpType::Added) {
             leftOut.append(QString("       "));
-            rightOut.append(QString("%1 + %2").arg(newLineNo++, 4).arg(newLines[j++]));
+            rightOut.append(QString("%1 + %2").arg(newLineNo++, 4).arg(newLines[op.index]));
             addedRows.append(rowIdx);
         } else {
-            leftOut.append(QString("%1 - %2").arg(oldLineNo++, 4).arg(oldLines[i++]));
+            leftOut.append(QString("%1 - %2").arg(oldLineNo++, 4).arg(oldLines[op.index]));
             rightOut.append(QString("       "));
             removedRows.append(rowIdx);
         }

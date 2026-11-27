@@ -33,7 +33,9 @@ public:
 
     explicit ProjectManager(QObject* parent = nullptr);
 
-    bool openProjectFolder(const QString& folderPath, const ProgressCallback& progressCb = nullptr);
+    bool openProjectFolder(const QString& folderPath,
+                           const ProgressCallback& progressCb = nullptr,
+                           QString* outError = nullptr);
     void closeProject();
     bool saveProjectFile();
 
@@ -63,6 +65,9 @@ public:
     void reconcileProjectStructure(const ProgressCallback& progressCb = nullptr, bool fullDiskScan = false);
 
     QString projectSystemPrompt(const QString& subprojectRel = {}) const;
+    QString inheritedProjectSystemPrompt(const QString& subprojectRel = {}) const;
+    QString buildInheritedInstructionContext(const QString& subprojectRel = {},
+                                             const QString& targetPath = {}) const;
     void setProjectSystemPrompt(const QString& prompt, const QString& subprojectRel = {});
 
     ProjectMode projectMode() const;
@@ -145,7 +150,8 @@ private:
     bool loadNodeFromDisk(const QString& subRel,
                           const QString& aidePath,
                           QMap<QString, FileContextData>& outLoadedFiles,
-                          QMap<QString, ProjectNodeData>& outLoadedVirtualNodes);
+                          QMap<QString, ProjectNodeData>& outLoadedVirtualNodes,
+                          QString* outError = nullptr);
     bool saveNodeToDisk(const ProjectNodeData& storageNode) const;
     void rebuildWatcherPaths();
     void reassignAllFilesToNearestOwners();

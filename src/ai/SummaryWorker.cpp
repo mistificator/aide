@@ -47,6 +47,16 @@ SummaryWorker::SummaryWorker(ProjectManager* projMgr, AiTaskQueue* queue, QObjec
     updateTimerInterval();
 }
 
+void SummaryWorker::cancelProjectWork() {
+    m_projectWorkSuspended = true;
+    m_deferredProjectScopes.clear();
+    if (m_taskQueue) m_taskQueue->cancelAllProjectTasks();
+}
+
+void SummaryWorker::resumeProjectWork() {
+    m_projectWorkSuspended = false;
+}
+
 QString SummaryWorker::makeProjectSummaryTaskKey(const QString& subprojectRel) {
     const QString clean = subprojectRel.trimmed();
     if (clean.isEmpty()) {
@@ -64,19 +74,7 @@ QString SummaryWorker::extractSubprojectRelFromTaskKey(const QString& taskFilePa
 }
 
 QString SummaryWorker::buildSystemPromptForNode(const QString& subprojectRel) const {
-    if (!m_projectMgr) return {};
-    QStringList parts;
-    const QString rootSys = m_projectMgr->projectSystemPrompt().trimmed();
-    if (!rootSys.isEmpty()) {
-        parts << rootSys;
-    }
-    if (!subprojectRel.isEmpty()) {
-        const QString subSys = m_projectMgr->projectSystemPrompt(subprojectRel).trimmed();
-        if (!subSys.isEmpty() && subSys != rootSys) {
-            parts << QString("Subproject (%1) instructions:\n%2").arg(subprojectRel, subSys);
-        }
-    }
-    return parts.join("\n\n");
+    return m_projectMgr ? m_projectMgr->buildInheritedInstructionContext(subprojectRel) : QString();
 }
 
 QString SummaryWorker::promptTemplate(const QString& actionKey) const {
@@ -136,7 +134,7 @@ bool SummaryWorker::areDependenciesReadyForScope(const QString& subRel) const {
 
 void SummaryWorker::checkAndScheduleFileSummary(const QString& filePath, const QByteArray& content) {
     if (filePath.isEmpty() || content.trimmed().isEmpty()) return;
-    if (!m_projectMgr || !m_projectMgr->hasOpenProject()) return;
+    if (m_projectWorkSuspended || !m_projectMgr || !m_projectMgr->hasOpenProject()) return;
 
     if (ConfigManager::instance().aiBehavior().autoSummaryMode == AutoSummaryMode::None) {
         return;
@@ -175,7 +173,7 @@ void SummaryWorker::forceRebuildFileSummary(const QString& filePath,
                                             const QByteArray& content,
                                             int maxOutputTokensOverride,
                                             int contextWindowOverride) {
-    if (filePath.isEmpty() || content.trimmed().isEmpty() || !m_projectMgr) return;
+    if (m_projectWorkSuspended || filePath.isEmpty() || content.trimmed().isEmpty() || !m_projectMgr) return;
 
     const auto& cfg = ConfigManager::instance().aiConfig();
     const QString relPath = m_projectMgr->toRelativePath(filePath);
@@ -204,7 +202,7 @@ void SummaryWorker::forceRebuildFileSummary(const QString& filePath,
 int SummaryWorker::scheduleFileSummariesBatch(const QVector<BatchFileSummaryItem>& items,
                                               int maxOutputTokensOverride,
                                               int contextWindowOverride) {
-    if (items.isEmpty() || !m_projectMgr || !m_taskQueue) return 0;
+    if (m_projectWorkSuspended || items.isEmpty() || !m_projectMgr || !m_taskQueue) return 0;
 
     const auto& cfg = ConfigManager::instance().aiConfig();
     const QString llmModel = cfg.llmIdentifier();
@@ -254,7 +252,7 @@ void SummaryWorker::continueFileSummary(const QString& filePath,
                                         const QString& followUpInstruction,
                                         int maxOutputTokensOverride,
                                         int contextWindowOverride) {
-    if (filePath.isEmpty() || content.trimmed().isEmpty() || !m_projectMgr) return;
+    if (m_projectWorkSuspended || filePath.isEmpty() || content.trimmed().isEmpty() || !m_projectMgr) return;
 
     const auto& cfg = ConfigManager::instance().aiConfig();
     const QString relPath = m_projectMgr->toRelativePath(filePath);
@@ -302,7 +300,7 @@ void SummaryWorker::continueFileSummary(const QString& filePath,
 void SummaryWorker::enqueueProjectSummaryNow(const QString& subRel,
                                              int maxOutputTokensOverride,
                                              int contextWindowOverride) {
-    if (!m_projectMgr || !m_projectMgr->hasOpenProject()) return;
+    if (m_projectWorkSuspended || !m_projectMgr || !m_projectMgr->hasOpenProject()) return;
     const QString digest = m_projectMgr->buildAggregatedFilesDigest(subRel);
     if (digest.trimmed().isEmpty()) return;
 
@@ -324,7 +322,7 @@ void SummaryWorker::enqueueProjectSummaryNow(const QString& subRel,
 }
 
 void SummaryWorker::scheduleReadyDeferredProjectSummaries() {
-    if (m_deferredProjectScopes.isEmpty() || !m_projectMgr || !m_taskQueue) return;
+    if (m_projectWorkSuspended || m_deferredProjectScopes.isEmpty() || !m_projectMgr || !m_taskQueue) return;
 
     QStringList keys = m_deferredProjectScopes.keys();
     std::sort(keys.begin(), keys.end(), [](const QString& a, const QString& b) {
@@ -345,7 +343,7 @@ void SummaryWorker::scheduleReadyDeferredProjectSummaries() {
 void SummaryWorker::forceRebuildProjectSummary(int maxOutputTokensOverride,
                                                int contextWindowOverride,
                                                const QString& projectDirOrRel) {
-    if (!m_projectMgr || !m_projectMgr->hasOpenProject()) return;
+    if (m_projectWorkSuspended || !m_projectMgr || !m_projectMgr->hasOpenProject()) return;
 
     QString subRel;
     if (!projectDirOrRel.trimmed().isEmpty()) {
@@ -397,7 +395,7 @@ void SummaryWorker::continueProjectSummary(const QString& followUpInstruction,
                                            int maxOutputTokensOverride,
                                            int contextWindowOverride,
                                            const QString& projectDirOrRel) {
-    if (!m_projectMgr || !m_projectMgr->hasOpenProject()) return;
+    if (m_projectWorkSuspended || !m_projectMgr || !m_projectMgr->hasOpenProject()) return;
 
     QString subRel;
     if (!projectDirOrRel.trimmed().isEmpty()) {
@@ -443,7 +441,7 @@ void SummaryWorker::continueProjectSummary(const QString& followUpInstruction,
 }
 
 void SummaryWorker::scheduleNextDirtyProjectSummaryIfIdle() {
-    if (!m_projectMgr || !m_projectMgr->hasOpenProject() || !m_taskQueue) return;
+    if (m_projectWorkSuspended || !m_projectMgr || !m_projectMgr->hasOpenProject() || !m_taskQueue) return;
 
     if (!m_deferredProjectScopes.isEmpty()) {
         scheduleReadyDeferredProjectSummaries();

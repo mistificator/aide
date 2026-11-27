@@ -333,6 +333,45 @@ void AiTaskQueue::cancelAllBackgroundTasks() {
     emitStatus();
 }
 
+void AiTaskQueue::cancelAllProjectTasks() {
+    auto isProjectTask = [](const AiTask& task) {
+        return task.targetType == TaskTargetType::FileSummary ||
+               task.targetType == TaskTargetType::ProjectSummary ||
+               task.targetType == TaskTargetType::ProjectCustomPrompt;
+    };
+
+    QVector<AiTask> cancelled;
+    for (int i = m_highQueue.size() - 1; i >= 0; --i) {
+        if (isProjectTask(m_highQueue[i])) {
+            cancelled.append(m_highQueue.takeAt(i));
+        }
+    }
+    for (int i = m_lowQueue.size() - 1; i >= 0; --i) {
+        if (isProjectTask(m_lowQueue[i])) {
+            cancelled.append(m_lowQueue.takeAt(i));
+        }
+    }
+    for (const AiTask& task : cancelled) {
+        if (task.targetEditor) task.targetEditor->setAiBusy(false);
+        emit taskCancelled(task);
+    }
+
+    if (m_isProcessing && isProjectTask(m_currentTask)) {
+        AiTask cancelledTask = m_currentTask;
+        m_provider->abortActiveRequest();
+        m_isProcessing = false;
+        if (cancelledTask.targetEditor) cancelledTask.targetEditor->setAiBusy(false);
+        emit taskCancelled(cancelledTask);
+        finalizeBatchTimerIfIdle();
+        emitStatus();
+        QTimer::singleShot(0, this, &AiTaskQueue::processNext);
+        return;
+    }
+
+    finalizeBatchTimerIfIdle();
+    emitStatus();
+}
+
 void AiTaskQueue::cancelAllTasks() {
     QQueue<AiTask> takenHigh;
     QQueue<AiTask> takenLow;
@@ -402,7 +441,11 @@ void AiTaskQueue::processNext() {
     if (m_currentTask.targetEditor) {
         m_currentTask.targetEditor->setAiBusy(true, "Generating...");
         if (m_currentTask.targetType == TaskTargetType::ModifyEditorCode) {
-            m_currentTask.targetEditor->beginAiStreamEdit();
+            if (m_currentTask.appendToPreviousOutput) {
+                m_currentTask.targetEditor->beginAiStreamContinueEdit();
+            } else {
+                m_currentTask.targetEditor->beginAiStreamEdit();
+            }
         }
     }
 

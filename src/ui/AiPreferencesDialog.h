@@ -134,6 +134,7 @@ private:
     QComboBox* m_modelCombo = nullptr;
     QPushButton* m_fetchBtn = nullptr;
     QLabel* m_statusLabel = nullptr;
+    quint64 m_modelsRequestId = 0;
 
     // Секция локального исполняемого файла нейросети
     QCheckBox* m_useLocalExecCheck = nullptr;

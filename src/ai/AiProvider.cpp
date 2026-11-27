@@ -248,7 +248,6 @@ void AiProvider::processStreamToken(const QString& tokenChunk, bool isExplicitRe
                     m_thinkingChars += strayClose;
                     ++m_thinkingChunks;
                     m_thinkParseBuffer.remove(0, strayClose + closeStr.length());
-                    m_accumulatedResponse.clear();
                     m_stripLeadingWhitespaceAfterThink = true;
                     setThinkingState(false);
                     emitLiveProgress();
@@ -337,7 +336,8 @@ void AiProvider::onTimeoutTriggered() {
     emit requestTimedOut(timedOutTaskId);
 }
 
-void AiProvider::fetchAvailableModels(const AiConnectionConfig& cfg) {
+quint64 AiProvider::fetchAvailableModels(const AiConnectionConfig& cfg) {
+    const quint64 requestId = ++m_nextModelsRequestId;
     QString base = cfg.endpointUrl.trimmed();
     while (base.endsWith('/')) base.chop(1);
 
@@ -361,7 +361,7 @@ void AiProvider::fetchAvailableModels(const AiConnectionConfig& cfg) {
     emit debugLog("REQUEST", "GET " + url.toString(), {});
 
     QNetworkReply* reply = m_netManager.get(req);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, fetchTimer]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, fetchTimer, requestId]() {
         QStringList models;
         QByteArray raw = reply->readAll();
         qint64 ms = fetchTimer.elapsed();
@@ -384,8 +384,9 @@ void AiProvider::fetchAvailableModels(const AiConnectionConfig& cfg) {
                           QString::fromUtf8(raw));
         }
         reply->deleteLater();
-        emit modelsFetched(models);
+        emit modelsFetched(requestId, models);
     });
+    return requestId;
 }
 
 void AiProvider::sendRequest(const QString& taskId,
