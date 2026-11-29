@@ -43,27 +43,27 @@ QVector<AiConnectionConfig> ConfigManager::defaultAiProfiles() {
     ollamaLocal.backend = AiBackendType::Ollama;
     ollamaLocal.endpointUrl = "http://127.0.0.1:11434";
     ollamaLocal.modelName = "qwen2.5-coder:7b";
-    ollamaLocal.maxOutputCodeTokens = 65536;
+    ollamaLocal.maxOutputCodeTokens = 8192;
     ollamaLocal.maxOutputSummaryTokens = 1024;
-    ollamaLocal.contextWindow = 131072;
+    ollamaLocal.contextWindow = 32768;
 
     AiConnectionConfig koboldLocal;
     koboldLocal.profileName = "KoboldCpp (Offline)";
     koboldLocal.backend = AiBackendType::OpenAiCompatible;
     koboldLocal.endpointUrl = "http://localhost:5001/v1/";
     koboldLocal.modelName = "";
-    koboldLocal.maxOutputCodeTokens = 65536;
+    koboldLocal.maxOutputCodeTokens = 8192;
     koboldLocal.maxOutputSummaryTokens = 1024;
-    koboldLocal.contextWindow = 131072;
+    koboldLocal.contextWindow = 32768;
 
     AiConnectionConfig ollamaOnline;
     ollamaOnline.profileName = "Ollama.com (Online)";
     ollamaOnline.backend = AiBackendType::Ollama;
     ollamaOnline.endpointUrl = "https://ollama.com";
     ollamaOnline.modelName = "qwen2.5-coder:7b";
-    ollamaOnline.maxOutputCodeTokens = 65536;
+    ollamaOnline.maxOutputCodeTokens = 8192;
     ollamaOnline.maxOutputSummaryTokens = 1024;
-    ollamaOnline.contextWindow = 131072;
+    ollamaOnline.contextWindow = 32768;
 
     return {ollamaLocal, koboldLocal, ollamaOnline};
 }
@@ -340,6 +340,7 @@ QJsonObject ConfigManager::serializeAiConfig(const AiConnectionConfig& cfg) {
         {"maxOutputCodeTokens", cfg.maxOutputCodeTokens},
         {"maxOutputSummaryTokens", cfg.maxOutputSummaryTokens},
         {"contextWindow", cfg.contextWindow},
+        {"contextWindowSource", cfg.contextWindowSource},
         {"timeoutSec", cfg.timeoutSec},
         {"projectSummaryIntervalMin", cfg.projectSummaryIntervalMin},
         {"useLocalExecutable", cfg.useLocalExecutable},
@@ -357,10 +358,12 @@ AiConnectionConfig ConfigManager::deserializeAiConfig(const QJsonObject& ai, con
     cfg.modelName = ai["modelName"].toString("qwen2.5-coder:7b");
     cfg.temperature = ai["temperature"].toDouble(0.2);
     cfg.topP = ai["topP"].toDouble(0.9);
-    int legacyMaxTokens = ai["maxOutputTokens"].toInt(65536);
+    int legacyMaxTokens = ai["maxOutputTokens"].toInt(8192);
     cfg.maxOutputCodeTokens = ai["maxOutputCodeTokens"].toInt(legacyMaxTokens);
     cfg.maxOutputSummaryTokens = ai["maxOutputSummaryTokens"].toInt(1024);
-    cfg.contextWindow = ai["contextWindow"].toInt(131072);
+    cfg.contextWindow = ai["contextWindow"].toInt(32768);
+    cfg.contextWindowSource = ai["contextWindowSource"].toString(
+        cfg.contextWindow == 32768 ? QStringLiteral("preset") : QStringLiteral("manual"));
     cfg.timeoutSec = ai["timeoutSec"].toInt(120);
     cfg.projectSummaryIntervalMin = ai["projectSummaryIntervalMin"].toInt(5);
 
@@ -438,7 +441,7 @@ void ConfigManager::loadConfig() {
             m_aiBehavior.includeDocumentSummaryInPrompt = beh["includeDocumentSummaryInPrompt"].toBool(true);
             m_aiBehavior.includeProjectSummaryInPrompt = beh["includeProjectSummaryInPrompt"].toBool(true);
             int projCtxVal = beh["projectCustomPromptContextMode"].toInt(
-                static_cast<int>(ProjectCustomPromptContextMode::BothSummaryAndSourcesMarkdown));
+                static_cast<int>(ProjectCustomPromptContextMode::ProjectSummaryOnly));
             m_aiBehavior.projectCustomPromptContextMode =
                 static_cast<ProjectCustomPromptContextMode>(qBound(0, projCtxVal, 2));
             m_aiBehavior.responseLocale = beh["responseLocale"].toString("default").trimmed();

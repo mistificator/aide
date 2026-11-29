@@ -62,7 +62,7 @@ public:
     void beginAiStreamEdit();
     void beginAiStreamContinueEdit();
     void appendAiStreamChunk(const QString& chunk);
-    void finishAiStreamEdit();
+    void finishAiStreamEdit(const QString& resultText);
     void cancelAndRollbackAiEdit();
 
     void lineNumberAreaPaintEvent(QPaintEvent* event);

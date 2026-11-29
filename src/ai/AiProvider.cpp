@@ -4,6 +4,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QMap>
 #include <QRegularExpression>
 #include <QUrl>
 
@@ -19,6 +20,31 @@ constexpr ThinkTagPair kThinkTagPairs[] = {
     {"<thought>", "</thought>"},
     {"<|begin_of_thought|>", "<|end_of_thought|>"}
 };
+
+int contextLengthFromObject(const QJsonObject& object) {
+    static const QStringList directKeys = {
+        QStringLiteral("context_length"), QStringLiteral("max_context_length"),
+        QStringLiteral("max_model_len"), QStringLiteral("n_ctx_train"),
+        QStringLiteral("max_position_embeddings")
+    };
+    for (const QString& key : directKeys) {
+        const int value = object.value(key).toInt(0);
+        if (value >= 256) return value;
+    }
+    for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+        if (it.key().endsWith(QStringLiteral(".context_length"), Qt::CaseInsensitive)) {
+            const int value = it.value().toInt(0);
+            if (value >= 256) return value;
+        }
+    }
+    for (const QString& key : {QStringLiteral("model_info"), QStringLiteral("meta"), QStringLiteral("details")}) {
+        if (object.value(key).isObject()) {
+            const int value = contextLengthFromObject(object.value(key).toObject());
+            if (value >= 256) return value;
+        }
+    }
+    return 0;
+}
 } // namespace
 
 AiProvider::AiProvider(QObject* parent) : QObject(parent) {
@@ -93,6 +119,35 @@ void AiProvider::extractApiUsageAndTimings(const QJsonObject& obj) {
         if (t.contains("predicted_n")) m_apiCompletionTokens = t["predicted_n"].toInt(m_apiCompletionTokens);
         if (t.contains("predicted_per_second")) m_apiTokensPerSec = t["predicted_per_second"].toDouble(m_apiTokensPerSec);
     }
+}
+
+void AiProvider::extractFinishState(const QJsonObject& obj) {
+    QString reason = obj["done_reason"].toString();
+    if (obj.contains("choices") && obj["choices"].isArray()) {
+        const auto choices = obj["choices"].toArray();
+        if (!choices.isEmpty()) {
+            const QString choiceReason = choices.first().toObject()["finish_reason"].toString();
+            if (!choiceReason.isEmpty()) reason = choiceReason;
+        }
+    }
+    if (reason.isEmpty()) return;
+    m_finishReason = reason;
+    const QString normalized = reason.toLower();
+    m_responseTruncated = normalized == QStringLiteral("length") ||
+                          normalized == QStringLiteral("max_tokens") ||
+                          normalized == QStringLiteral("max_length") ||
+                          normalized.contains(QStringLiteral("context"));
+}
+
+QString AiProvider::responseErrorText(const QByteArray& rawResponse) const {
+    const auto root = QJsonDocument::fromJson(rawResponse).object();
+    const auto error = root["error"];
+    if (error.isObject()) {
+        const QString message = error.toObject()["message"].toString();
+        if (!message.isEmpty()) return message;
+    }
+    if (error.isString() && !error.toString().isEmpty()) return error.toString();
+    return {};
 }
 
 QString AiProvider::formatRequestStatsSummary(const QString& statusLabel) const {
@@ -361,22 +416,35 @@ quint64 AiProvider::fetchAvailableModels(const AiConnectionConfig& cfg) {
     emit debugLog("REQUEST", "GET " + url.toString(), {});
 
     QNetworkReply* reply = m_netManager.get(req);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, fetchTimer, requestId]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, fetchTimer, requestId, cfg, base]() {
         QStringList models;
+        QMap<QString, int> detectedContexts;
         QByteArray raw = reply->readAll();
         qint64 ms = fetchTimer.elapsed();
         if (reply->error() == QNetworkReply::NoError) {
             emit debugLog("RESPONSE", QString("Models Fetched OK (%1 ms)").arg(ms), QString::fromUtf8(raw));
             auto obj = QJsonDocument::fromJson(raw).object();
             if (obj.contains("models") && obj["models"].isArray()) {
-                for (const auto& v : obj["models"].toArray())
-                    models.append(v.toObject()["name"].toString());
+                for (const auto& v : obj["models"].toArray()) {
+                    const auto modelObject = v.toObject();
+                    const QString name = modelObject["name"].toString();
+                    if (!name.isEmpty()) models.append(name);
+                    const int context = contextLengthFromObject(modelObject);
+                    if (context > 0) detectedContexts.insert(name, context);
+                }
             } else if (obj.contains("data") && obj["data"].isArray()) {
-                for (const auto& v : obj["data"].toArray())
-                    models.append(v.toObject()["id"].toString());
+                for (const auto& v : obj["data"].toArray()) {
+                    const auto modelObject = v.toObject();
+                    const QString name = modelObject["id"].toString();
+                    if (!name.isEmpty()) models.append(name);
+                    const int context = contextLengthFromObject(modelObject);
+                    if (context > 0) detectedContexts.insert(name, context);
+                }
             } else if (obj.contains("result")) {
                 QString m = obj["result"].toString();
                 if (!m.isEmpty()) models.append(m);
+                const int context = contextLengthFromObject(obj);
+                if (context > 0) detectedContexts.insert(m, context);
             }
         } else {
             emit debugLog("ERROR",
@@ -384,7 +452,35 @@ quint64 AiProvider::fetchAvailableModels(const AiConnectionConfig& cfg) {
                           QString::fromUtf8(raw));
         }
         reply->deleteLater();
+
+        const QString activeModel = cfg.modelName.trimmed().isEmpty()
+                                        ? models.value(0)
+                                        : cfg.modelName.trimmed();
         emit modelsFetched(requestId, models);
+        if (detectedContexts.contains(activeModel)) {
+            emit modelContextDetected(requestId, activeModel, detectedContexts.value(activeModel));
+        } else if (cfg.backend == AiBackendType::Ollama && !activeModel.isEmpty() && !models.isEmpty()) {
+            QNetworkRequest showReq(QUrl(base + QStringLiteral("/api/show")));
+            showReq.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+            showReq.setTransferTimeout(10000);
+            if (!cfg.apiKey.isEmpty()) {
+                showReq.setRawHeader("Authorization", ("Bearer " + cfg.apiKey).toUtf8());
+            }
+            const QByteArray body = QJsonDocument(QJsonObject{{QStringLiteral("model"), activeModel}})
+                                        .toJson(QJsonDocument::Compact);
+            QNetworkReply* showReply = m_netManager.post(showReq, body);
+            connect(showReply, &QNetworkReply::finished, this, [this, showReply, requestId, activeModel]() {
+                const QByteArray response = showReply->readAll();
+                if (showReply->error() == QNetworkReply::NoError) {
+                    const int context = contextLengthFromObject(QJsonDocument::fromJson(response).object());
+                    if (context > 0) emit modelContextDetected(requestId, activeModel, context);
+                } else {
+                    emit debugLog("CONTEXT", "Model context metadata is unavailable; keeping preset/manual value",
+                                  showReply->errorString());
+                }
+                showReply->deleteLater();
+            });
+        }
     });
     return requestId;
 }
@@ -405,6 +501,8 @@ void AiProvider::sendRequest(const QString& taskId,
     m_aborted = false;
     m_streamBuffer.clear();
     m_accumulatedResponse.clear();
+    m_finishReason.clear();
+    m_responseTruncated = false;
 
     m_isThinking = false;
     m_inThinkTag = false;
@@ -568,6 +666,7 @@ void AiProvider::parseOllamaStreamChunk(const QByteArray& rawData) {
 
         auto obj = QJsonDocument::fromJson(line).object();
         extractApiUsageAndTimings(obj);
+        extractFinishState(obj);
 
         QString thinkTok = obj.contains("message")
                                ? obj["message"].toObject()["thinking"].toString()
@@ -598,6 +697,7 @@ void AiProvider::parseSseStreamChunk(const QByteArray& rawData) {
 
         auto obj = QJsonDocument::fromJson(payload).object();
         extractApiUsageAndTimings(obj);
+        extractFinishState(obj);
 
         QString thinkTok;
         QString tok;
@@ -664,10 +764,13 @@ void AiProvider::onReplyFinished() {
     QString taskId = m_activeTaskId;
 
     if (reply->error() != QNetworkReply::NoError) {
-        QString errStr = reply->errorString();
+        const QByteArray errorRaw = reply->readAll();
+        const QString detailedError = responseErrorText(errorRaw.isEmpty() ? m_streamBuffer : errorRaw);
+        QString errStr = detailedError.isEmpty() ? reply->errorString()
+                                                 : reply->errorString() + ": " + detailedError;
         emit debugLog("ERROR",
                       formatRequestStatsSummary("failed: " + errStr),
-                      formatRequestStatsDetails() + "\n" + QString::fromUtf8(m_streamBuffer));
+                      formatRequestStatsDetails() + "\n" + QString::fromUtf8(errorRaw.isEmpty() ? m_streamBuffer : errorRaw));
         setThinkingState(false);
         m_activeTaskId.clear();
         reply->deleteLater();
@@ -681,6 +784,7 @@ void AiProvider::onReplyFinished() {
         m_streamBuffer.append(remaining);
         auto obj = QJsonDocument::fromJson(m_streamBuffer).object();
         extractApiUsageAndTimings(obj);
+        extractFinishState(obj);
         m_accumulatedResponse = extractNonStreamText(m_activeBackend, obj);
         m_outputChunks = qMax(1, (m_accumulatedResponse.length() + 3) / 4);
         emit debugLog("RESPONSE",
@@ -703,6 +807,19 @@ void AiProvider::onReplyFinished() {
     }
 
     emit debugLog("STATS", formatRequestStatsSummary("completed"), formatRequestStatsDetails());
+
+    if (m_responseTruncated) {
+        const QString reason = m_finishReason.isEmpty() ? QStringLiteral("length") : m_finishReason;
+        emit debugLog("ERROR", "Generation was truncated (" + reason + "); partial output was not applied.", {});
+        setThinkingState(false);
+        m_activeTaskId.clear();
+        reply->deleteLater();
+        emit requestError(taskId,
+                          QString("Generation stopped because the output/context limit was reached (%1). "
+                                  "Partial output was discarded; retry with a smaller task or a larger output reserve.")
+                              .arg(reason));
+        return;
+    }
 
     setThinkingState(false);
     m_activeTaskId.clear();

@@ -1,0 +1,204 @@
+#include "AgentTaskWizard.h"
+#include "SkillSelectionComboBox.h"
+#include "../core/SkillRegistry.h"
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSpinBox>
+#include <QVBoxLayout>
+
+AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
+                                 const QString& activeFileRel,
+                                 const QStringList& selectedSkills,
+                                 const QVector<SkillDefinition>& skills,
+                                 QWidget* parent)
+    : QDialog(parent), m_activeFileRel(activeFileRel) {
+    setWindowTitle(QStringLiteral("Agent Task Wizard"));
+    resize(850, 850);
+    auto* outerLayout = new QVBoxLayout(this);
+    auto* intro = new QLabel(
+        QStringLiteral("Choose a workflow, fill only the relevant fields, review the generated task, then start. "
+                       "Read-only and plan-only modes technically disable patches. Edits affect unsaved buffers only after diff approval."),
+        this);
+    intro->setWordWrap(true);
+    outerLayout->addWidget(intro);
+
+    auto* scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    auto* page = new QWidget(scroll);
+    auto* layout = new QVBoxLayout(page);
+    scroll->setWidget(page);
+    outerLayout->addWidget(scroll, 1);
+
+    auto* templateRow = new QHBoxLayout();
+    m_templateCombo = new QComboBox(page);
+    for (const auto& taskTemplate : AgentTaskTemplates::all()) {
+        m_templateCombo->addItem(taskTemplate.displayName, taskTemplate.id);
+    }
+    templateRow->addWidget(m_templateCombo, 1);
+    layout->addLayout(templateRow);
+    m_templateDescription = new QLabel(page);
+    m_templateDescription->setWordWrap(true);
+    layout->addWidget(m_templateDescription);
+
+    auto* taskGroup = new QGroupBox(QStringLiteral("Task Definition"), page);
+    auto* taskLayout = new QVBoxLayout(taskGroup);
+    m_goalEdit = new QPlainTextEdit(initialGoal, taskGroup);
+    m_goalEdit->setPlaceholderText(QStringLiteral("What should the agent achieve? Be specific about one focused outcome."));
+    m_goalEdit->setMaximumHeight(105);
+    taskLayout->addWidget(new QLabel(QStringLiteral("Goal / requested outcome:"), taskGroup));
+    taskLayout->addWidget(m_goalEdit);
+
+    auto* detailsForm = new QFormLayout();
+    m_expectedEdit = new QPlainTextEdit(taskGroup);
+    m_expectedEdit->setPlaceholderText(QStringLiteral("Optional: expected behavior or definition of done"));
+    m_expectedEdit->setMaximumHeight(65);
+    m_actualEdit = new QPlainTextEdit(taskGroup);
+    m_actualEdit->setPlaceholderText(QStringLiteral("For bugs: observed behavior, error or symptom"));
+    m_actualEdit->setMaximumHeight(65);
+    m_acceptanceEdit = new QPlainTextEdit(taskGroup);
+    m_acceptanceEdit->setPlaceholderText(QStringLiteral("Optional: concrete criteria the final result must satisfy"));
+    m_acceptanceEdit->setMaximumHeight(65);
+    m_constraintsEdit = new QPlainTextEdit(taskGroup);
+    m_constraintsEdit->setPlaceholderText(QStringLiteral("Optional: compatibility, style, forbidden changes or other hard constraints"));
+    m_constraintsEdit->setMaximumHeight(65);
+    detailsForm->addRow(QStringLiteral("Expected:"), m_expectedEdit);
+    detailsForm->addRow(QStringLiteral("Actual:"), m_actualEdit);
+    detailsForm->addRow(QStringLiteral("Acceptance:"), m_acceptanceEdit);
+    detailsForm->addRow(QStringLiteral("Constraints:"), m_constraintsEdit);
+    taskLayout->addLayout(detailsForm);
+    layout->addWidget(taskGroup);
+
+    auto* executionGroup = new QGroupBox(QStringLiteral("Execution Limits && Context"), page);
+    auto* executionForm = new QFormLayout(executionGroup);
+    auto* scopeRow = new QHBoxLayout();
+    m_scopeEdit = new QLineEdit(executionGroup);
+    m_scopeEdit->setPlaceholderText(QStringLiteral("Blank = whole project; examples: src/core or src/main.cpp"));
+    auto* activeFileButton = new QPushButton(QStringLiteral("Use Active File"), executionGroup);
+    activeFileButton->setEnabled(!activeFileRel.isEmpty());
+    activeFileButton->setToolTip(activeFileRel.isEmpty() ? QStringLiteral("No project file is active") : activeFileRel);
+    auto* rootButton = new QPushButton(QStringLiteral("Project Root"), executionGroup);
+    scopeRow->addWidget(m_scopeEdit, 1);
+    scopeRow->addWidget(activeFileButton);
+    scopeRow->addWidget(rootButton);
+    executionForm->addRow(QStringLiteral("Authorized scope:"), scopeRow);
+
+    m_modeCombo = new QComboBox(executionGroup);
+    m_modeCombo->addItem(QStringLiteral("Read only — inspect and answer"),
+                         static_cast<int>(AgentTaskAccessMode::ReadOnly));
+    m_modeCombo->addItem(QStringLiteral("Plan only — produce a plan or draft"),
+                         static_cast<int>(AgentTaskAccessMode::PlanOnly));
+    m_modeCombo->addItem(QStringLiteral("Edit with diff approval — unsaved buffers only"),
+                         static_cast<int>(AgentTaskAccessMode::EditWithDiffApproval));
+    executionForm->addRow(QStringLiteral("Access mode:"), m_modeCombo);
+    m_maxStepsSpin = new QSpinBox(executionGroup);
+    m_maxStepsSpin->setRange(4, 100);
+    executionForm->addRow(QStringLiteral("Maximum model steps:"), m_maxStepsSpin);
+    m_maxChangedFilesSpin = new QSpinBox(executionGroup);
+    m_maxChangedFilesSpin->setRange(1, 20);
+    executionForm->addRow(QStringLiteral("Maximum changed files:"), m_maxChangedFilesSpin);
+    m_skillCombo = new SkillSelectionComboBox(executionGroup);
+    m_skillCombo->setSkills(skills);
+    m_skillCombo->setSelectedSkillNames(selectedSkills);
+    executionForm->addRow(QStringLiteral("Optional skills:"), m_skillCombo);
+    layout->addWidget(executionGroup);
+
+    layout->addWidget(new QLabel(QStringLiteral("Generated task preview (sent as pinned goal and constraints):"), page));
+    m_previewEdit = new QPlainTextEdit(page);
+    m_previewEdit->setReadOnly(true);
+    m_previewEdit->setMinimumHeight(210);
+    layout->addWidget(m_previewEdit);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, this);
+    auto* startButton = buttons->addButton(QStringLiteral("Start Task"), QDialogButtonBox::AcceptRole);
+    startButton->setDefault(true);
+    outerLayout->addWidget(buttons);
+
+    connect(m_templateCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+        applyTemplateDefaults();
+        updatePreview();
+    });
+    for (auto* edit : {m_goalEdit, m_expectedEdit, m_actualEdit, m_acceptanceEdit, m_constraintsEdit}) {
+        connect(edit, &QPlainTextEdit::textChanged, this, &AgentTaskWizard::updatePreview);
+    }
+    connect(m_scopeEdit, &QLineEdit::textChanged, this, &AgentTaskWizard::updatePreview);
+    connect(m_modeCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+        m_maxChangedFilesSpin->setEnabled(
+            m_modeCombo->currentData().toInt() == static_cast<int>(AgentTaskAccessMode::EditWithDiffApproval));
+        updatePreview();
+    });
+    connect(m_maxChangedFilesSpin, &QSpinBox::valueChanged, this, &AgentTaskWizard::updatePreview);
+    connect(activeFileButton, &QPushButton::clicked, this, [this]() { m_scopeEdit->setText(m_activeFileRel); });
+    connect(rootButton, &QPushButton::clicked, this, [this]() { m_scopeEdit->clear(); });
+    connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
+        if (m_goalEdit->toPlainText().trimmed().isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("Agent Task Wizard"),
+                                 QStringLiteral("Enter a focused goal before starting."));
+            return;
+        }
+        const QString cleanScope = QDir::cleanPath(m_scopeEdit->text().trimmed()).replace('\\', '/');
+        if (QDir::isAbsolutePath(cleanScope) || cleanScope == QStringLiteral("..") ||
+            cleanScope.startsWith(QStringLiteral("../"))) {
+            QMessageBox::warning(this, QStringLiteral("Agent Task Wizard"),
+                                 QStringLiteral("Scope must be a project-relative file or directory without '..'."));
+            return;
+        }
+        accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    applyTemplateDefaults();
+    updatePreview();
+}
+
+AgentTaskRequest AgentTaskWizard::buildRequest() const {
+    AgentTaskRequest value;
+    value.taskType = m_templateCombo->currentData().toString();
+    value.goal = m_goalEdit->toPlainText().trimmed();
+    value.expectedResult = m_expectedEdit->toPlainText().trimmed();
+    value.actualResult = m_actualEdit->toPlainText().trimmed();
+    value.acceptanceCriteria = m_acceptanceEdit->toPlainText().trimmed();
+    value.constraints = m_constraintsEdit->toPlainText().trimmed();
+    value.scope = QDir::cleanPath(m_scopeEdit->text().trimmed()).replace('\\', '/');
+    if (value.scope == QStringLiteral(".")) value.scope.clear();
+    value.activeFileRel = m_activeFileRel;
+    value.selectedSkills = m_skillCombo->selectedSkillNames();
+    value.accessMode = static_cast<AgentTaskAccessMode>(m_modeCombo->currentData().toInt());
+    value.maxSteps = m_maxStepsSpin->value();
+    value.maxChangedFiles = value.accessMode == AgentTaskAccessMode::EditWithDiffApproval
+                                ? m_maxChangedFilesSpin->value()
+                                : 0;
+    return value;
+}
+
+AgentTaskRequest AgentTaskWizard::request() const {
+    AgentTaskRequest value = buildRequest();
+    value.goal = AgentTaskTemplates::buildGoal(value);
+    return value;
+}
+
+void AgentTaskWizard::applyTemplateDefaults() {
+    if (m_updatingDefaults) return;
+    m_updatingDefaults = true;
+    const AgentTaskTemplate taskTemplate = AgentTaskTemplates::byId(m_templateCombo->currentData().toString());
+    m_templateDescription->setText(taskTemplate.description);
+    const int modeIndex = m_modeCombo->findData(static_cast<int>(taskTemplate.defaultMode));
+    if (modeIndex >= 0) m_modeCombo->setCurrentIndex(modeIndex);
+    m_maxStepsSpin->setValue(taskTemplate.defaultMaxSteps);
+    m_maxChangedFilesSpin->setValue(qMax(1, taskTemplate.defaultMaxChangedFiles));
+    m_maxChangedFilesSpin->setEnabled(taskTemplate.defaultMode == AgentTaskAccessMode::EditWithDiffApproval);
+    m_updatingDefaults = false;
+}
+
+void AgentTaskWizard::updatePreview() {
+    if (m_updatingDefaults) return;
+    m_previewEdit->setPlainText(AgentTaskTemplates::buildGoal(buildRequest()));
+}

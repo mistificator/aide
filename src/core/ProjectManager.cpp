@@ -116,11 +116,20 @@ ProjectManager::ProjectManager(QObject* parent)
         }
     });
     connect(m_fsWatcher, &QFileSystemWatcher::fileChanged, this, [this](const QString& path) {
-        if (hasOpenProject() && !m_reconciling && m_batchDepth == 0 &&
-            QFileInfo(path).fileName().compare(QStringLiteral("AGENTS.md"), Qt::CaseInsensitive) == 0) {
+        if (!hasOpenProject() || m_reconciling || m_batchDepth != 0) return;
+        const bool agentsChanged = QFileInfo(path).fileName().compare(
+                                       QStringLiteral("AGENTS.md"), Qt::CaseInsensitive) == 0;
+        const QString rel = toRelativePath(path);
+        if (m_files.contains(rel)) {
+            const QString owner = owningProjectRelPathForFile(rel);
+            markProjectSummaryDirty(owner, true);
+            saveProjectFile();
+            emit fileContextChanged(rel);
             emit projectContextChanged();
-            m_watchDebounceTimer.start();
+        } else if (agentsChanged) {
+            emit projectContextChanged();
         }
+        m_watchDebounceTimer.start();
     });
 }
 
@@ -704,6 +713,11 @@ void ProjectManager::rebuildWatcherPaths() {
         }
     };
     collectDirs(collectDirs, m_rootPath);
+    for (auto it = m_files.constBegin(); it != m_files.constEnd(); ++it) {
+        const QString sourcePath = toAbsolutePath(it.key());
+        if (QFileInfo::exists(sourcePath)) filesToWatch.append(sourcePath);
+    }
+    filesToWatch.removeDuplicates();
 
     if (!dirsToWatch.isEmpty()) {
         m_fsWatcher->addPaths(dirsToWatch);

@@ -93,6 +93,8 @@ private slots:
     void onResetDefaultProfilesClicked();
     void onBackendChanged(int index);
     void onFetchModelsClicked();
+    void onApplyModelPresetClicked();
+    void onModelNameChanged(const QString& modelName);
     void onSyncSyntaxExtensionsClicked();
 
     void onUseLocalExecToggled(bool checked);
@@ -132,8 +134,12 @@ private:
     QLineEdit* m_endpointEdit = nullptr;
     QLineEdit* m_apiKeyEdit = nullptr;
     QComboBox* m_modelCombo = nullptr;
+    QComboBox* m_modelPresetCombo = nullptr;
+    QPushButton* m_applyModelPresetBtn = nullptr;
     QPushButton* m_fetchBtn = nullptr;
     QLabel* m_statusLabel = nullptr;
+    QLabel* m_contextSourceLabel = nullptr;
+    QString m_contextWindowSource = QStringLiteral("preset");
     quint64 m_modelsRequestId = 0;
 
     // Секция локального исполняемого файла нейросети

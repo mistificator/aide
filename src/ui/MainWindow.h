@@ -30,6 +30,9 @@ class SkillRegistry;
 class ThemeAndSyntaxDownloader;
 class PromptHistoryDock;
 class ProjectPromptResultDialog;
+class AgentDock;
+class AgentSession;
+class WorkspaceTools;
 struct AiTask;
 class QMenuCompat;
 
@@ -62,6 +65,8 @@ private slots:
     void onRebuildProjectSummary(const QString& subprojectRel = {});
     void onContinueProjectSummary(const QString& subprojectRel = {});
     void onProjectCustomPrompt(const QString& initialPromptText = {});
+    void onAgentStart(const QString& goal, const QStringList& selectedSkills);
+    void onAgentResume();
     void onProjectTreeContextMenu(const QPoint& pos);
     void onRenameProjectFile(const QString& filePath);
     void onDeleteProjectFile(const QString& filePath);
@@ -80,6 +85,7 @@ private slots:
 
     void onQuickProfileSelected(int index);
     void onModelsFetchedForStatus(quint64 requestId, const QStringList& models);
+    void onModelContextDetected(quint64 requestId, const QString& modelName, int contextWindow);
     void onLocalLlmProcessStateChanged();
 
     void populateRecentProjectsMenu();
@@ -97,6 +103,7 @@ private:
     void updateProjectModeUi();
     void applyProjectExplorerFilter();
     void revealProjectFileInTree(const QString& relFilePath);
+    void refreshAgentSessionUi();
 
     void refreshProfileSelectors();
     void startLlmConnectionCheck(bool allowLocalStartupRetries = false);
@@ -123,6 +130,7 @@ private:
                                       bool isSummaryTask,
                                       int& inOutMaxOutputTokens,
                                       int& inOutContextWindow);
+    bool prepareContinuationTask(AiTask& task);
     static int roundUpTokenStep(int needed, int maxCap);
     static QString actionKeyForEnum(AiEditAction action);
 
@@ -131,6 +139,8 @@ private:
     AiProvider* m_aiProvider = nullptr;
     AiTaskQueue* m_taskQueue = nullptr;
     SummaryWorker* m_summaryWorker = nullptr;
+    AgentSession* m_agentSession = nullptr;
+    WorkspaceTools* m_workspaceTools = nullptr;
     ThemeAndSyntaxDownloader* m_downloader = nullptr;
 
     QStackedWidget* m_centralStack = nullptr;
@@ -154,6 +164,7 @@ private:
 
     ContextInspectorDock* m_inspectorDock = nullptr;
     PromptHistoryDock* m_promptHistoryDock = nullptr;
+    AgentDock* m_agentDock = nullptr;
     AiDebugConsoleDock* m_debugConsoleDock = nullptr;
     AiTaskQueueDock* m_taskQueueDock = nullptr;
     QMap<QString, QPointer<ProjectPromptResultDialog>> m_projectPromptWindows;
@@ -161,6 +172,7 @@ private:
     QToolBar* m_aiToolBar = nullptr;
     QComboBox* m_toolbarProfileCombo = nullptr;
     QAction* m_actProjCustomPrompt = nullptr;
+    QAction* m_actAgentSession = nullptr;
     QAction* m_actProjSummaryRebuild = nullptr;
     QAction* m_actProjRecursiveSummary = nullptr;
     QAction* m_actProjExportWiki = nullptr;

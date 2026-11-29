@@ -25,6 +25,7 @@ public:
 
 signals:
     void modelsFetched(quint64 requestId, const QStringList& models);
+    void modelContextDetected(quint64 requestId, const QString& modelName, int contextWindow);
     void thinkingStateChanged(const QString& taskId, bool isThinking);
     void streamChunkReceived(const QString& taskId, const QString& tokenChunk);
     void progressUpdated(const QString& taskId,
@@ -57,6 +58,8 @@ private:
     static QString extractNonStreamText(AiBackendType backend, const QJsonObject& obj);
     static QString stripThinkingBlocks(const QString& text);
     void extractApiUsageAndTimings(const QJsonObject& obj);
+    void extractFinishState(const QJsonObject& obj);
+    QString responseErrorText(const QByteArray& rawResponse) const;
     void cleanupActiveReply();
 
     QNetworkAccessManager m_netManager;
@@ -68,6 +71,8 @@ private:
     AiBackendType m_activeBackend = AiBackendType::Ollama;
     bool m_isStreaming = false, m_aborted = false;
     QByteArray m_streamBuffer;
+    QString m_finishReason;
+    bool m_responseTruncated = false;
 
     // Состояние фильтрации размышлений (Thinking models)
     bool m_isThinking = false;

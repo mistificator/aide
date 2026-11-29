@@ -40,9 +40,10 @@ struct AiConnectionConfig {
     QString modelName = "qwen2.5-coder:7b";
     double temperature = 0.2;
     double topP = 0.9;
-    int maxOutputCodeTokens = 65536;
+    int maxOutputCodeTokens = 8192;
     int maxOutputSummaryTokens = 1024;
-    int contextWindow = 131072;
+    int contextWindow = 32768;
+    QString contextWindowSource = QStringLiteral("preset");
     int timeoutSec = 120;
     int projectSummaryIntervalMin = 5;
 
@@ -68,7 +69,7 @@ struct AiBehaviorConfig {
     bool summaryUseSyntaxExtensions = true;
     int promptHistoryLimit = 50;
     ProjectCustomPromptContextMode projectCustomPromptContextMode =
-        ProjectCustomPromptContextMode::BothSummaryAndSourcesMarkdown;
+        ProjectCustomPromptContextMode::ProjectSummaryOnly;
     QStringList summaryAllowedFilenames;
     QStringList summaryAllowedExtensions;
     QStringList summaryIgnoredDirs;

@@ -280,8 +280,7 @@ void CodeEditor::beginAiStreamContinueEdit() {
     } else {
         m_streamCursor.clearSelection();
     }
-    // Продолжаем присоединять к предыдущему блоку Undo
-    m_isFirstChunk = false;
+    m_isFirstChunk = true;
     m_headerResolved = false;
     m_userScrolledUpDuringStream = false;
     m_updatingStreamText = false;
@@ -344,43 +343,29 @@ void CodeEditor::appendAiStreamChunk(const QString& chunk) {
     }
 }
 
-void CodeEditor::finishAiStreamEdit() {
-    if (!m_headerResolved && !m_headerBuf.isEmpty()) m_tailBuf += m_headerBuf;
-    QString trimmed = m_tailBuf.trimmed();
-    if (trimmed.endsWith("```")) {
-        int fenceIdx = m_tailBuf.lastIndexOf("```");
-        m_tailBuf = m_tailBuf.left(fenceIdx);
-        if (m_tailBuf.endsWith('\n')) m_tailBuf.chop(1);
-    }
-    if (!m_tailBuf.isEmpty()) {
-        m_updatingStreamText = true;
-        QScrollBar* vbar = verticalScrollBar();
-        QScrollBar* hbar = horizontalScrollBar();
-        int savedV = vbar->value();
-        int savedH = hbar->value();
-
-        if (m_isFirstChunk) {
-            m_streamCursor.beginEditBlock();
-            m_streamCursor.removeSelectedText();
-            m_streamCursor.insertText(m_tailBuf);
-            m_streamCursor.endEditBlock();
-            m_isFirstChunk = false;
-        } else {
-            m_streamCursor.joinPreviousEditBlock();
-            m_streamCursor.insertText(m_tailBuf);
-            m_streamCursor.endEditBlock();
-        }
-
-        if (!m_userScrolledUpDuringStream) {
-            setTextCursor(m_streamCursor);
-            ensureCursorVisible();
-        } else {
-            vbar->setValue(savedV);
-            hbar->setValue(savedH);
-        }
-        m_updatingStreamText = false;
-    }
+void CodeEditor::finishAiStreamEdit(const QString& resultText) {
     m_tailBuf.clear();
+    m_headerBuf.clear();
+    m_headerResolved = false;
+
+    QString content = resultText;
+    if (content.startsWith("```")) {
+        const int firstNewline = content.indexOf('\n');
+        if (firstNewline >= 0) content.remove(0, firstNewline + 1);
+    }
+    const QString trimmed = content.trimmed();
+    if (trimmed.endsWith("```")) {
+        const int fence = content.lastIndexOf("```");
+        if (fence >= 0) content = content.left(fence);
+    }
+    if (!content.isEmpty() && !m_streamCursor.isNull()) {
+        m_streamCursor.beginEditBlock();
+        m_streamCursor.insertText(content);
+        m_streamCursor.endEditBlock();
+        m_isFirstChunk = false;
+        setTextCursor(m_streamCursor);
+        ensureCursorVisible();
+    }
     m_userScrolledUpDuringStream = false;
     setAiBusy(false);
 }

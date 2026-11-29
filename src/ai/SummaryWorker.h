@@ -60,6 +60,32 @@ private:
         int contextWindow = 0;
     };
 
+    struct SummaryJob {
+        QString key;
+        QString ownerSubRel;
+        QString sha256;
+        QString llmModel;
+        QString currentTaskId;
+        QString rollingSummary;
+        QVector<QString> chunks;
+        int nextChunk = 0;
+        int maxOutputTokens = 0;
+        int contextWindow = 0;
+        bool projectSummary = false;
+        TaskPriority priority = TaskPriority::Low_BackgroundSummary;
+    };
+
+    void startChunkedSummary(const QString& key,
+                             const QString& ownerSubRel,
+                             const QString& sha256,
+                             const QString& content,
+                             bool projectSummary,
+                             TaskPriority priority,
+                             int maxOutputTokens,
+                             int contextWindow);
+    void enqueueNextSummaryChunk(const QString& key);
+    void finishSummaryJob(const QString& key, const QString& finalSummary);
+    void cancelSummaryJob(const QString& key);
     void updateTimerInterval();
     void scheduleNextDirtyProjectSummaryIfIdle();
     void scheduleReadyDeferredProjectSummaries();
@@ -76,5 +102,7 @@ private:
     AiTaskQueue* m_taskQueue = nullptr;
     QTimer m_projectRebuildTimer;
     QMap<QString, DeferredScopeLimits> m_deferredProjectScopes;
+    QMap<QString, SummaryJob> m_summaryJobs;
+    QMap<QString, QString> m_summaryTaskJobs;
     bool m_projectWorkSuspended = false;
 };

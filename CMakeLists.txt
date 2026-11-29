@@ -97,6 +97,8 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/main.cpp
     src/core/ConfigManager.h
     src/core/ConfigManager.cpp
+    src/core/ModelPresets.h
+    src/core/ModelPresets.cpp
     src/core/AgentInstructions.h
     src/core/AgentInstructions.cpp
     src/core/SkillRegistry.h
@@ -117,10 +119,22 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/editor/EditorTabWidget.cpp
     src/ai/AiProvider.h
     src/ai/AiProvider.cpp
+    src/ai/ContextBroker.h
+    src/ai/ContextBroker.cpp
     src/ai/AiTaskQueue.h
     src/ai/AiTaskQueue.cpp
     src/ai/SummaryWorker.h
     src/ai/SummaryWorker.cpp
+    src/agent/WorkspaceTools.h
+    src/agent/WorkspaceTools.cpp
+    src/agent/AgentTaskTemplates.h
+    src/agent/AgentTaskTemplates.cpp
+    src/agent/AgentSession.h
+    src/agent/AgentSession.cpp
+    src/ui/AgentDock.h
+    src/ui/AgentDock.cpp
+    src/ui/AgentTaskWizard.h
+    src/ui/AgentTaskWizard.cpp
     src/ui/ContextInspectorDock.h
     src/ui/ContextInspectorDock.cpp
     src/ui/AiPreferencesDialog.h

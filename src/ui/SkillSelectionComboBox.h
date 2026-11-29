@@ -13,6 +13,7 @@ public:
     explicit SkillSelectionComboBox(QWidget* parent = nullptr);
 
     void setSkills(const QVector<SkillDefinition>& skills);
+    void setSelectedSkillNames(const QStringList& names);
     QStringList selectedSkillNames() const;
 
 signals:

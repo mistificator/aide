@@ -1,6 +1,7 @@
 // src/ai/AiTaskQueue.cpp
 #include "AiTaskQueue.h"
 #include "AiProvider.h"
+#include "ContextBroker.h"
 #include <QUuid>
 #include <QTimer>
 #include <QHash>
@@ -39,6 +40,9 @@ int AiTaskQueue::estimateExpectedTokens(const AiTask& task) {
     case TaskTargetType::ExplainToDialog:
     case TaskTargetType::ProjectCustomPrompt:
         est = 1024;
+        break;
+    case TaskTargetType::AgentStep:
+        est = 2048;
         break;
     case TaskTargetType::ModifyEditorCode:
         est = qBound(256, promptTok, 8192);
@@ -438,6 +442,26 @@ void AiTaskQueue::processNext() {
     m_currentTask.tokensPerSec = 0.0;
     emitStatus();
 
+    auto prepared = ContextBroker::prepare(m_currentTask.systemPrompt,
+                                           m_currentTask.conversationHistory,
+                                           m_currentTask.userPrompt,
+                                           m_currentTask.contextWindow,
+                                           m_currentTask.maxOutputTokens);
+    if (!prepared.fits) {
+        AiTask failed = m_currentTask;
+        m_isProcessing = false;
+        emit taskFailed(failed, prepared.error);
+        finalizeBatchTimerIfIdle();
+        emitStatus();
+        QTimer::singleShot(0, this, &AiTaskQueue::processNext);
+        return;
+    }
+    m_currentTask.systemPrompt = prepared.systemPrompt;
+    m_currentTask.conversationHistory = prepared.history;
+    m_currentTask.userPrompt = prepared.userPrompt;
+    m_currentTask.maxOutputTokens = prepared.maxOutputTokens;
+    m_currentTask.contextReport = prepared.report;
+
     if (m_currentTask.targetEditor) {
         m_currentTask.targetEditor->setAiBusy(true, "Generating...");
         if (m_currentTask.targetType == TaskTargetType::ModifyEditorCode) {
@@ -467,9 +491,6 @@ void AiTaskQueue::processNext() {
 
 void AiTaskQueue::onProviderChunk(const QString& taskId, const QString& chunk) {
     if (!m_isProcessing || m_currentTask.taskId != taskId) return;
-    if (m_currentTask.targetType == TaskTargetType::ModifyEditorCode && m_currentTask.targetEditor) {
-        m_currentTask.targetEditor->appendAiStreamChunk(chunk);
-    }
     emit taskStreamChunk(m_currentTask, chunk);
 }
 
@@ -504,7 +525,7 @@ void AiTaskQueue::onProviderFinished(const QString& taskId, const QString& fullT
 
     if (finished.targetEditor) {
         if (finished.targetType == TaskTargetType::ModifyEditorCode) {
-            finished.targetEditor->finishAiStreamEdit();
+            finished.targetEditor->finishAiStreamEdit(fullText);
         } else {
             finished.targetEditor->setAiBusy(false);
         }

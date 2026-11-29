@@ -14,7 +14,8 @@ public:
                      const QString& langId,
                      QWidget* parent = nullptr,
                      const QString& leftTitle = "BEFORE (Saved on Disk)",
-                     const QString& rightTitle = "AFTER (Current Unsaved Buffer)");
+                     const QString& rightTitle = "AFTER (Current Unsaved Buffer)",
+                     bool approvalMode = false);
 
 private:
     void computeAndRenderDiff(const QString& oldText, const QString& newText);

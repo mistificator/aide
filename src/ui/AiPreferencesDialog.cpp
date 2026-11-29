@@ -1,6 +1,7 @@
 // src/ui/AiPreferencesDialog.cpp
 #include "AiPreferencesDialog.h"
 #include "../ai/AiProvider.h"
+#include "../core/ModelPresets.h"
 #include <QTabWidget>
 #include <QFormLayout>
 #include <QVBoxLayout>
@@ -681,7 +682,21 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     modelRow->addWidget(m_modelCombo, 1);
     modelRow->addWidget(m_fetchBtn);
 
+    auto* presetRow = new QHBoxLayout();
+    m_modelPresetCombo = new QComboBox(connPage);
+    for (const auto& preset : ModelPresets::all()) {
+        m_modelPresetCombo->addItem(preset.displayName, preset.id);
+    }
+    m_applyModelPresetBtn = new QPushButton("Apply Model Preset", connPage);
+    m_applyModelPresetBtn->setToolTip(
+        "Apply conservative generation, context and output defaults. Fetch models afterwards to replace the context fallback when the provider exposes metadata.");
+    presetRow->addWidget(m_modelPresetCombo, 1);
+    presetRow->addWidget(m_applyModelPresetBtn);
+
     m_statusLabel = new QLabel(connPage);
+    m_statusLabel->setWordWrap(true);
+    m_contextSourceLabel = new QLabel(connPage);
+    m_contextSourceLabel->setWordWrap(true);
 
     m_tempSpin = new QDoubleSpinBox(connPage);
     m_tempSpin->setRange(0.0, 2.0);
@@ -718,12 +733,14 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     form->addRow("Endpoint URL:", m_endpointEdit);
     form->addRow("API Key:", m_apiKeyEdit);
     form->addRow("Model Name:", modelRow);
+    form->addRow("Model Preset:", presetRow);
     form->addRow("", m_statusLabel);
     form->addRow("Temperature:", m_tempSpin);
     form->addRow("Top-P:", m_topPSpin);
     form->addRow("Max Output Code Tokens:", m_maxCodeTokensSpin);
     form->addRow("Max Output Summary Tokens:", m_maxSummaryTokensSpin);
     form->addRow("Context Window:", m_ctxWindowSpin);
+    form->addRow("Context Source:", m_contextSourceLabel);
     form->addRow("Request Timeout:", m_timeoutSpin);
     form->addRow("Project Summary Rebuild:", m_summaryIntervalSpin);
     connLay->addLayout(form);
@@ -960,6 +977,14 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     connect(m_resetProfilesBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onResetDefaultProfilesClicked);
     connect(m_backendCombo, &QComboBox::currentIndexChanged, this, &AiPreferencesDialog::onBackendChanged);
     connect(m_fetchBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onFetchModelsClicked);
+    connect(m_applyModelPresetBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onApplyModelPresetClicked);
+    connect(m_modelCombo, &QComboBox::currentTextChanged, this, &AiPreferencesDialog::onModelNameChanged);
+    connect(m_ctxWindowSpin, &QSpinBox::valueChanged, this, [this](int) {
+        if (m_updatingProfileUi) return;
+        m_contextWindowSource = QStringLiteral("manual");
+        AiConnectionConfig cfg = resultConfig();
+        m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
+    });
     connect(syncSyntaxExtBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onSyncSyntaxExtensionsClicked);
 
     connect(m_useLocalExecCheck, &QCheckBox::toggled, this, &AiPreferencesDialog::onUseLocalExecToggled);
@@ -1023,6 +1048,23 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
         m_statusLabel->setText(QString("Connected! Found %1 model(s).").arg(models.size()));
     });
 
+    connect(m_provider, &AiProvider::modelContextDetected, this,
+            [this](quint64 requestId, const QString& modelName, int contextWindow) {
+                if (requestId != m_modelsRequestId || m_contextWindowSource == QStringLiteral("manual") ||
+                    modelName != m_modelCombo->currentText().trimmed()) {
+                    return;
+                }
+                m_updatingProfileUi = true;
+                m_ctxWindowSpin->setValue(qBound(1024, contextWindow, 1048576));
+                m_updatingProfileUi = false;
+                m_contextWindowSource = QStringLiteral("api");
+                const AiConnectionConfig cfg = resultConfig();
+                m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
+                m_statusLabel->setStyleSheet("color: #50fa7b;");
+                m_statusLabel->setText(QStringLiteral("Context window detected through provider API: %1 tokens.")
+                                           .arg(m_ctxWindowSpin->value()));
+            });
+
     updateLocalExecProcessUi();
 }
 
@@ -1034,6 +1076,11 @@ void AiPreferencesDialog::loadProfileIntoUi(const AiConnectionConfig& cfg) {
     m_endpointEdit->setText(cfg.endpointUrl);
     m_apiKeyEdit->setText(cfg.apiKey);
     m_modelCombo->setCurrentText(cfg.modelName);
+    m_contextWindowSource = cfg.contextWindowSource;
+    const ModelPreset detectedPreset = ModelPresets::forModel(cfg.modelName);
+    const int presetIndex = m_modelPresetCombo->findData(detectedPreset.id);
+    if (presetIndex >= 0) m_modelPresetCombo->setCurrentIndex(presetIndex);
+    m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
     m_tempSpin->setValue(cfg.temperature);
     m_topPSpin->setValue(cfg.topP);
     m_maxCodeTokensSpin->setValue(cfg.maxOutputCodeTokens);
@@ -1064,6 +1111,7 @@ void AiPreferencesDialog::saveUiIntoCurrentProfile() {
     dst.maxOutputCodeTokens = m_maxCodeTokensSpin->value();
     dst.maxOutputSummaryTokens = m_maxSummaryTokensSpin->value();
     dst.contextWindow = m_ctxWindowSpin->value();
+    dst.contextWindowSource = m_contextWindowSource;
     dst.timeoutSec = m_timeoutSpin->value();
     dst.projectSummaryIntervalMin = m_summaryIntervalSpin->value();
 
@@ -1383,6 +1431,32 @@ void AiPreferencesDialog::onFetchModelsClicked() {
     m_modelsRequestId = m_provider->fetchAvailableModels(resultConfig());
 }
 
+void AiPreferencesDialog::onApplyModelPresetClicked() {
+    const ModelPreset preset = ModelPresets::byId(m_modelPresetCombo->currentData().toString());
+    AiConnectionConfig cfg = resultConfig();
+    ModelPresets::apply(cfg, preset);
+    m_updatingProfileUi = true;
+    m_tempSpin->setValue(cfg.temperature);
+    m_topPSpin->setValue(cfg.topP);
+    m_maxCodeTokensSpin->setValue(cfg.maxOutputCodeTokens);
+    m_maxSummaryTokensSpin->setValue(cfg.maxOutputSummaryTokens);
+    m_ctxWindowSpin->setValue(cfg.contextWindow);
+    m_updatingProfileUi = false;
+    m_contextWindowSource = cfg.contextWindowSource;
+    m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
+    m_statusLabel->setStyleSheet("color: #8be9fd;");
+    m_statusLabel->setText(QStringLiteral("Applied %1. Use Test / Fetch Models to query context metadata.")
+                               .arg(preset.displayName));
+}
+
+void AiPreferencesDialog::onModelNameChanged(const QString& modelName) {
+    if (m_updatingProfileUi || modelName.trimmed().isEmpty()) return;
+    const ModelPreset preset = ModelPresets::forModel(modelName);
+    const int index = m_modelPresetCombo->findData(preset.id);
+    if (index >= 0) m_modelPresetCombo->setCurrentIndex(index);
+    onApplyModelPresetClicked();
+}
+
 void AiPreferencesDialog::onSyncSyntaxExtensionsClicked() {
     QStringList current = splitCommaSeparated(m_allowedExtensionsEdit->toPlainText());
     for (QString& e : current) {
@@ -1428,6 +1502,7 @@ AiConnectionConfig AiPreferencesDialog::resultConfig() const {
         m_maxCodeTokensSpin->value(),
         m_maxSummaryTokensSpin->value(),
         m_ctxWindowSpin->value(),
+        m_contextWindowSource,
         m_timeoutSpin->value(),
         m_summaryIntervalSpin->value(),
         m_useLocalExecCheck->isChecked(),

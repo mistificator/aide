@@ -19,6 +19,7 @@ enum class TaskTargetType {
     ModifyEditorCode,
     ExplainToDialog,
     ProjectCustomPrompt,
+    AgentStep,
     FileSummary,
     ProjectSummary
 };
@@ -39,6 +40,7 @@ struct AiTask {
     bool isContinuation = false;
     bool appendToPreviousOutput = false;
     QString previousOutput;
+    QString contextReport;
     bool stream = true;
 
     // Метрики выполнения в реальном времени

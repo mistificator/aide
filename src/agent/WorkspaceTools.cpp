@@ -1,0 +1,477 @@
+// src/agent/WorkspaceTools.cpp
+#include "WorkspaceTools.h"
+#include "../core/ProjectManager.h"
+#include "../editor/EditorTabWidget.h"
+#include "../ui/DiffViewerDialog.h"
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QPointer>
+#include <QRegularExpression>
+#include <QThreadPool>
+#include <algorithm>
+
+namespace {
+constexpr qint64 kMaxReadFileBytes = 8 * 1024 * 1024;
+constexpr qint64 kMaxSearchFileBytes = 2 * 1024 * 1024;
+constexpr qint64 kMaxSearchBytesPerCall = 48 * 1024 * 1024;
+constexpr int kMaxReadLines = 400;
+constexpr int kMaxReadChars = 30000;
+
+bool pathInsideRoot(const QString& path, const QString& root) {
+    const QString cleanPath = QDir::cleanPath(path);
+    const QString cleanRoot = QDir::cleanPath(root);
+    return cleanPath.compare(cleanRoot, Qt::CaseInsensitive) == 0 ||
+           cleanPath.startsWith(cleanRoot + '/', Qt::CaseInsensitive);
+}
+
+QString normalizedText(QByteArray raw, bool* binary = nullptr) {
+    if (binary) *binary = raw.left(8192).contains('\0');
+    raw.replace("\r\n", "\n");
+    raw.replace('\r', '\n');
+    return QString::fromUtf8(raw);
+}
+
+QString clippedLine(QString line) {
+    line = line.trimmed();
+    if (line.size() > 260) line = line.left(257) + QStringLiteral("...");
+    return line;
+}
+
+WorkspaceToolResult failure(const QString& message, bool cancelled = false) {
+    WorkspaceToolResult result;
+    result.cancelled = cancelled;
+    result.content = QStringLiteral("ERROR: ") + message;
+    return result;
+}
+}
+
+WorkspaceTools::WorkspaceTools(ProjectManager* projectManager, EditorTabWidget* tabs, QObject* parent)
+    : QObject(parent), m_projectManager(projectManager), m_tabs(tabs) {
+}
+
+void WorkspaceTools::setAccessPolicy(const WorkspaceAccessPolicy& policy, const QStringList& alreadyChangedFiles) {
+    m_accessPolicy = policy;
+    m_accessPolicy.scope = QDir::cleanPath(policy.scope.trimmed()).replace('\\', '/');
+    if (m_accessPolicy.scope == QStringLiteral(".")) m_accessPolicy.scope.clear();
+    m_changedPaths.clear();
+    for (const QString& path : alreadyChangedFiles) {
+        m_changedPaths.insert(QDir::cleanPath(path).toLower());
+    }
+}
+
+bool WorkspaceTools::isPathInScope(const QString& relativePath) const {
+    if (m_accessPolicy.scope.isEmpty()) return true;
+    const QString rel = QDir::cleanPath(relativePath).replace('\\', '/');
+    if (rel.compare(m_accessPolicy.scope, Qt::CaseInsensitive) == 0) return true;
+    const QString absoluteScope = QDir::cleanPath(m_projectManager->toAbsolutePath(m_accessPolicy.scope));
+    if (QFileInfo(absoluteScope).isFile()) return false;
+    return rel.startsWith(m_accessPolicy.scope + '/', Qt::CaseInsensitive);
+}
+
+QString WorkspaceTools::searchScope(const QJsonObject& arguments, QString* error) const {
+    QString requested = arguments["path"].toString().trimmed();
+    if (requested.isEmpty()) requested = m_accessPolicy.scope;
+    const QString clean = QDir::cleanPath(requested).replace('\\', '/');
+    if (QDir::isAbsolutePath(requested) || clean == QStringLiteral("..") || clean.startsWith(QStringLiteral("../"))) {
+        if (error) *error = QStringLiteral("Search path must stay inside the project and use no '..'.");
+        return {};
+    }
+    if (!isPathInScope(clean)) {
+        if (error) *error = QStringLiteral("Search path is outside the task-authorized scope: %1").arg(m_accessPolicy.scope);
+        return {};
+    }
+    return clean == QStringLiteral(".") ? QString() : clean;
+}
+
+QStringList WorkspaceTools::names() {
+    return {QStringLiteral("search_files"), QStringLiteral("search_text"),
+            QStringLiteral("outline_file"), QStringLiteral("read_file"),
+            QStringLiteral("apply_patch"), QStringLiteral("final")};
+}
+
+QString WorkspaceTools::resolveExistingFile(const QString& path, QString* error) const {
+    if (!m_projectManager || !m_projectManager->hasOpenProject()) {
+        if (error) *error = QStringLiteral("No project is open.");
+        return {};
+    }
+    if (path.trimmed().isEmpty()) {
+        if (error) *error = QStringLiteral("A non-empty project-relative file path is required.");
+        return {};
+    }
+    const QString cleanRelative = QDir::cleanPath(path).replace('\\', '/');
+    if (QDir::isAbsolutePath(path) || cleanRelative == QStringLiteral("..") ||
+        cleanRelative.startsWith(QStringLiteral("../")) || !isPathInScope(cleanRelative)) {
+        if (error) *error = QStringLiteral("Path is outside the task-authorized project scope: %1")
+                                .arg(m_accessPolicy.scope.isEmpty() ? QStringLiteral("project root") : m_accessPolicy.scope);
+        return {};
+    }
+    const QString root = QDir::cleanPath(m_projectManager->projectRootPath());
+    const QString absolute = QDir::cleanPath(m_projectManager->toAbsolutePath(cleanRelative));
+    if (!pathInsideRoot(absolute, root)) {
+        if (error) *error = QStringLiteral("Path escapes the project root.");
+        return {};
+    }
+    QFileInfo info(absolute);
+    if (!info.exists() || !info.isFile()) {
+        if (error) *error = QStringLiteral("File does not exist: %1").arg(path);
+        return {};
+    }
+    const QString canonicalRoot = QFileInfo(root).canonicalFilePath();
+    const QString canonicalFile = info.canonicalFilePath();
+    if (!canonicalRoot.isEmpty() && !canonicalFile.isEmpty() &&
+        !pathInsideRoot(canonicalFile, canonicalRoot)) {
+        if (error) *error = QStringLiteral("Symbolic link resolves outside the project root.");
+        return {};
+    }
+    if (!canonicalFile.isEmpty() && !isPathInScope(m_projectManager->toRelativePath(canonicalFile))) {
+        if (error) *error = QStringLiteral("Symbolic link resolves outside the task-authorized scope.");
+        return {};
+    }
+    return absolute;
+}
+
+QString WorkspaceTools::currentText(const QString& absolutePath, QString* error) const {
+    if (m_tabs) {
+        if (auto* editor = m_tabs->findEditorByPath(absolutePath)) {
+            return editor->toPlainText();
+        }
+    }
+    QFile file(absolutePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error) *error = QStringLiteral("Cannot open file: %1").arg(file.errorString());
+        return {};
+    }
+    if (file.size() > kMaxReadFileBytes) {
+        if (error) *error = QStringLiteral("File exceeds the 8 MiB safety limit; use a scoped text search instead.");
+        return {};
+    }
+    bool binary = false;
+    const QString text = normalizedText(file.readAll(), &binary);
+    if (binary) {
+        if (error) *error = QStringLiteral("Binary files are not supported.");
+        return {};
+    }
+    return text;
+}
+
+WorkspaceToolResult WorkspaceTools::searchFiles(const QJsonObject& arguments) const {
+    WorkspaceToolResult result;
+    if (!m_projectManager || !m_projectManager->hasOpenProject()) return failure(QStringLiteral("No project is open."));
+    const QString query = arguments["query"].toString().trimmed();
+    QString scopeError;
+    const QString scope = searchScope(arguments, &scopeError);
+    if (!scopeError.isEmpty()) return failure(scopeError);
+    const int limit = qBound(1, arguments["limit"].toInt(50), 100);
+    QStringList matches;
+    bool truncated = false;
+    for (const QString& rel : m_projectManager->allProjectFileRelPaths()) {
+        if (!scope.isEmpty() && scope != QStringLiteral(".") &&
+            !rel.startsWith(scope + '/', Qt::CaseInsensitive) &&
+            rel.compare(scope, Qt::CaseInsensitive) != 0) {
+            continue;
+        }
+        if (!query.isEmpty() && !rel.contains(query, Qt::CaseInsensitive)) continue;
+        if (matches.size() >= limit) {
+            truncated = true;
+            break;
+        }
+        matches.append(rel);
+    }
+    result.success = true;
+    result.content = QString("PATH MATCHES: %1%2\n%3")
+                         .arg(matches.size())
+                         .arg(truncated ? QStringLiteral(" (truncated; narrow the query/path)") : QString())
+                         .arg(matches.join('\n'));
+    result.data["count"] = matches.size();
+    result.data["truncated"] = truncated;
+    return result;
+}
+
+WorkspaceToolResult WorkspaceTools::readFile(const QJsonObject& arguments) {
+    QString error;
+    const QString absolute = resolveExistingFile(arguments["path"].toString(), &error);
+    if (absolute.isEmpty()) return failure(error);
+    const QString text = currentText(absolute, &error);
+    if (!error.isEmpty()) return failure(error);
+
+    const QStringList lines = text.split('\n');
+    const int start = qBound(1, arguments["start_line"].toInt(1), qMax(1, lines.size()));
+    const int requestedEnd = arguments["end_line"].toInt(start + 239);
+    const int end = qBound(start, requestedEnd, qMin(lines.size(), start + kMaxReadLines - 1));
+    QStringList numbered;
+    int chars = 0;
+    bool charTruncated = false;
+    for (int line = start; line <= end; ++line) {
+        const QString row = QString("%1: %2").arg(line, 6).arg(lines[line - 1]);
+        if (chars + row.size() > kMaxReadChars) {
+            charTruncated = true;
+            break;
+        }
+        numbered.append(row);
+        chars += row.size() + 1;
+    }
+    const QString rel = m_projectManager->toRelativePath(absolute);
+    const QString sha = ProjectManager::computeSha256(text.toUtf8());
+
+    WorkspaceToolResult result;
+    result.success = true;
+    result.content = QString("FILE: %1\nSHA256: %2\nLINES: %3-%4 OF %5%6\n%7")
+                         .arg(rel, sha)
+                         .arg(start)
+                         .arg(charTruncated ? start + numbered.size() - 1 : end)
+                         .arg(lines.size())
+                         .arg((end < lines.size() || charTruncated)
+                                  ? QStringLiteral(" (range limited; request another range if needed)")
+                                  : QString())
+                         .arg(numbered.join('\n'));
+    result.data["path"] = rel;
+    result.data["sha256"] = sha;
+    result.data["start_line"] = start;
+    result.data["end_line"] = start + numbered.size() - 1;
+    result.data["total_lines"] = lines.size();
+    return result;
+}
+
+WorkspaceToolResult WorkspaceTools::outlineFile(const QJsonObject& arguments) {
+    QString error;
+    const QString absolute = resolveExistingFile(arguments["path"].toString(), &error);
+    if (absolute.isEmpty()) return failure(error);
+    const QString text = currentText(absolute, &error);
+    if (!error.isEmpty()) return failure(error);
+
+    const QString rel = m_projectManager->toRelativePath(absolute);
+    const QString suffix = QFileInfo(rel).suffix().toLower();
+    const QStringList lines = text.split('\n');
+    QStringList outline;
+    static const QRegularExpression classRx(
+        QStringLiteral(R"(^\s*(?:class|struct|enum(?:\s+class)?|interface|namespace)\s+[\w:~]+)"));
+    static const QRegularExpression functionRx(
+        QStringLiteral(R"(^\s*(?:[\w:<>,~*&]+\s+)+[\w:~]+\([^;{}]*\)\s*(?:const\s*)?(?:\{|;|$))"));
+    static const QRegularExpression pythonRx(
+        QStringLiteral(R"(^\s*(?:async\s+def|def|class)\s+\w+)"));
+    static const QRegularExpression jsRx(
+        QStringLiteral(R"(^\s*(?:export\s+)?(?:async\s+)?(?:function|class)\s+\w+|^\s*(?:export\s+)?(?:const|let|var)\s+\w+\s*=\s*(?:async\s*)?\([^)]*\)\s*=>)"));
+    static const QRegularExpression cmakeRx(
+        QStringLiteral(R"(^\s*(?:function|macro)\s*\()"));
+    static const QRegularExpression markdownRx(QStringLiteral(R"(^\s*#{1,6}\s+\S)"));
+    static const QRegularExpression controlRx(QStringLiteral(R"(^\s*(?:if|for|while|switch|catch)\b)"));
+
+    for (int i = 0; i < lines.size() && outline.size() < 300; ++i) {
+        const QString& line = lines[i];
+        bool match = false;
+        if (suffix == QStringLiteral("py") || suffix == QStringLiteral("pyw")) {
+            match = pythonRx.match(line).hasMatch();
+        } else if (suffix == QStringLiteral("js") || suffix == QStringLiteral("ts") ||
+                   suffix == QStringLiteral("jsx") || suffix == QStringLiteral("tsx")) {
+            match = jsRx.match(line).hasMatch();
+        } else if (suffix == QStringLiteral("md") || suffix == QStringLiteral("markdown")) {
+            match = markdownRx.match(line).hasMatch();
+        } else if (QFileInfo(rel).fileName().compare(QStringLiteral("CMakeLists.txt"), Qt::CaseInsensitive) == 0 ||
+                   suffix == QStringLiteral("cmake")) {
+            match = cmakeRx.match(line).hasMatch();
+        } else {
+            match = classRx.match(line).hasMatch() ||
+                    (functionRx.match(line).hasMatch() && !controlRx.match(line).hasMatch());
+        }
+        if (match) outline.append(QString("%1: %2").arg(i + 1).arg(clippedLine(line)));
+    }
+
+    WorkspaceToolResult result;
+    result.success = true;
+    result.content = QString("HEURISTIC OUTLINE: %1\nENTRIES: %2%3\n%4")
+                         .arg(rel)
+                         .arg(outline.size())
+                         .arg(outline.size() >= 300 ? QStringLiteral(" (truncated)") : QString())
+                         .arg(outline.join('\n'));
+    if (outline.isEmpty()) {
+        result.content += QStringLiteral("\nNo definitions detected. Use read_file or search_text; this outline is heuristic.");
+    }
+    result.data["path"] = rel;
+    result.data["count"] = outline.size();
+    return result;
+}
+
+WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
+    if (m_accessPolicy.readOnly) {
+        return failure(QStringLiteral("apply_patch is disabled by the task's read-only/plan-only access mode."));
+    }
+    const QString patchKey = QDir::cleanPath(arguments["path"].toString()).toLower();
+    if (!m_changedPaths.contains(patchKey) && m_changedPaths.size() >= m_accessPolicy.maxChangedFiles) {
+        return failure(QString("The task limit of %1 unique changed file(s) has been reached. Finish with the current changes or ask the user to start a broader task.")
+                           .arg(m_accessPolicy.maxChangedFiles));
+    }
+    QString error;
+    const QString absolute = resolveExistingFile(arguments["path"].toString(), &error);
+    if (absolute.isEmpty()) return failure(error);
+    const QString before = currentText(absolute, &error);
+    if (!error.isEmpty()) return failure(error);
+
+    const QString expectedSha = arguments["expected_sha256"].toString().trimmed();
+    const QString actualSha = ProjectManager::computeSha256(before.toUtf8());
+    if (expectedSha.isEmpty() || expectedSha.compare(actualSha, Qt::CaseInsensitive) != 0) {
+        return failure(QString("SHA-256 mismatch for %1. Re-read the exact current range and retry with the fresh hash. Expected %2, actual %3.")
+                           .arg(m_projectManager->toRelativePath(absolute), expectedSha, actualSha));
+    }
+
+    const QString oldText = arguments["old_text"].toString();
+    const QString newText = arguments["new_text"].toString();
+    if (oldText.isEmpty()) return failure(QStringLiteral("old_text must be a non-empty exact source fragment."));
+    if (oldText.size() > 200000 || newText.size() > 200000) {
+        return failure(QStringLiteral("Patch fragments exceed the 200000-character safety limit."));
+    }
+    if (oldText == newText) return failure(QStringLiteral("old_text and new_text are identical."));
+
+    int first = before.indexOf(oldText);
+    if (first < 0) return failure(QStringLiteral("old_text was not found exactly. Re-read the file and preserve whitespace."));
+    if (before.indexOf(oldText, first + 1) >= 0) {
+        return failure(QStringLiteral("old_text occurs more than once. Include more surrounding context to make it unique."));
+    }
+    QString after = before;
+    after.replace(first, oldText.size(), newText);
+
+    const QString rel = m_projectManager->toRelativePath(absolute);
+    DiffViewerDialog dialog(rel, before, after,
+                            ConfigManager::instance().languageIdForFile(absolute),
+                            m_tabs,
+                            QStringLiteral("BEFORE (Current Buffer)"),
+                            QStringLiteral("AFTER (Agent Proposal)"),
+                            true);
+    if (dialog.exec() != QDialog::Accepted) {
+        return failure(QStringLiteral("User rejected the proposed patch. No changes were applied."), true);
+    }
+
+    if (!m_tabs) return failure(QStringLiteral("Editor tabs are unavailable."));
+    CodeEditor* editor = m_tabs->openFile(absolute);
+    if (!editor) return failure(QStringLiteral("Could not open the target editor."));
+    const QString latestSha = ProjectManager::computeSha256(editor->toPlainText().toUtf8());
+    if (latestSha != actualSha) {
+        return failure(QStringLiteral("The editor changed while the diff was open. No changes were applied; re-read and retry."));
+    }
+    editor->replaceContentUnsaved(after);
+
+    WorkspaceToolResult result;
+    result.success = true;
+    result.content = QString("PATCH APPLIED TO UNSAVED EDITOR BUFFER: %1\nSHA256 BEFORE: %2\nSHA256 AFTER: %3\nThe user must review and save the tab; AIDE did not write the file to disk.")
+                         .arg(rel, actualSha, ProjectManager::computeSha256(after.toUtf8()));
+    result.data["path"] = rel;
+    result.data["sha256_before"] = actualSha;
+    result.data["sha256_after"] = ProjectManager::computeSha256(after.toUtf8());
+    result.data["unsaved"] = true;
+    m_changedPaths.insert(rel.toLower());
+    return result;
+}
+
+void WorkspaceTools::startTextSearch(const QString& requestId, const QJsonObject& arguments) {
+    const QString query = arguments["query"].toString();
+    if (query.size() < 2) {
+        emit toolFinished(requestId, failure(QStringLiteral("search_text query must contain at least two characters.")));
+        return;
+    }
+    const QString root = QDir::cleanPath(m_projectManager->projectRootPath());
+    QString scopeError;
+    const QString scope = searchScope(arguments, &scopeError);
+    if (!scopeError.isEmpty()) {
+        emit toolFinished(requestId, failure(scopeError));
+        return;
+    }
+    const bool caseSensitive = arguments["case_sensitive"].toBool(false);
+    const int limit = qBound(1, arguments["limit"].toInt(80), 100);
+    const QStringList files = m_projectManager->allProjectFileRelPaths();
+    QMap<QString, QString> buffers;
+    if (m_tabs) {
+        for (int i = 0; i < m_tabs->count(); ++i) {
+            if (auto* editor = m_tabs->editorAt(i); editor && !editor->filePath().isEmpty()) {
+                buffers.insert(QDir::cleanPath(editor->filePath()), editor->toPlainText());
+            }
+        }
+    }
+
+    const QString canonicalRoot = QFileInfo(root).canonicalFilePath();
+    const QString canonicalScope = scope.isEmpty()
+                                       ? canonicalRoot
+                                       : QFileInfo(QDir(root).filePath(scope)).canonicalFilePath();
+    QPointer<WorkspaceTools> self(this);
+    QThreadPool::globalInstance()->start([self, requestId, root, canonicalRoot, canonicalScope, scope, query, caseSensitive, limit, files, buffers]() {
+        WorkspaceToolResult result;
+        QStringList matches;
+        qint64 scannedBytes = 0;
+        bool truncated = false;
+        const Qt::CaseSensitivity sensitivity = caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
+        for (const QString& rel : files) {
+            if (matches.size() >= limit || scannedBytes >= kMaxSearchBytesPerCall) {
+                truncated = true;
+                break;
+            }
+            if (!scope.isEmpty() && scope != QStringLiteral(".") &&
+                !rel.startsWith(scope + '/', Qt::CaseInsensitive) &&
+                rel.compare(scope, Qt::CaseInsensitive) != 0) {
+                continue;
+            }
+            const QString absolute = QDir::cleanPath(QDir(root).filePath(rel));
+            if (!pathInsideRoot(absolute, root)) continue;
+            QFileInfo info(absolute);
+            if (!info.isFile()) continue;
+            if (!canonicalRoot.isEmpty() && !info.canonicalFilePath().isEmpty() &&
+                (!pathInsideRoot(info.canonicalFilePath(), canonicalRoot) ||
+                 (!canonicalScope.isEmpty() && !pathInsideRoot(info.canonicalFilePath(), canonicalScope)))) {
+                continue;
+            }
+            QString text;
+            if (buffers.contains(absolute)) {
+                text = buffers.value(absolute);
+                scannedBytes += text.toUtf8().size();
+            } else {
+                if (info.size() > kMaxSearchFileBytes) continue;
+                QFile file(absolute);
+                if (!file.open(QIODevice::ReadOnly)) continue;
+                const QByteArray raw = file.readAll();
+                scannedBytes += raw.size();
+                bool binary = false;
+                text = normalizedText(raw, &binary);
+                if (binary) continue;
+            }
+            const QStringList lines = text.split('\n');
+            for (int i = 0; i < lines.size(); ++i) {
+                if (!lines[i].contains(query, sensitivity)) continue;
+                matches.append(QString("%1:%2: %3").arg(rel).arg(i + 1).arg(clippedLine(lines[i])));
+                if (matches.size() >= limit) {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        result.success = true;
+        result.content = QString("TEXT MATCHES: %1%2\n%3")
+                             .arg(matches.size())
+                             .arg(truncated ? QStringLiteral(" (truncated; narrow path/query or repeat with a more specific search)") : QString())
+                             .arg(matches.join('\n'));
+        result.data["count"] = matches.size();
+        result.data["truncated"] = truncated;
+        if (self) {
+            QMetaObject::invokeMethod(self, [self, requestId, result]() {
+                if (self) emit self->toolFinished(requestId, result);
+            }, Qt::QueuedConnection);
+        }
+    });
+}
+
+void WorkspaceTools::execute(const QString& requestId, const QString& name, const QJsonObject& arguments) {
+    if (!m_projectManager || !m_projectManager->hasOpenProject()) {
+        emit toolFinished(requestId, failure(QStringLiteral("No project is open.")));
+        return;
+    }
+    if (name == QStringLiteral("search_text")) {
+        startTextSearch(requestId, arguments);
+        return;
+    }
+
+    WorkspaceToolResult result;
+    if (name == QStringLiteral("search_files")) result = searchFiles(arguments);
+    else if (name == QStringLiteral("read_file")) result = readFile(arguments);
+    else if (name == QStringLiteral("outline_file")) result = outlineFile(arguments);
+    else if (name == QStringLiteral("apply_patch")) result = applyPatch(arguments);
+    else result = failure(QStringLiteral("Unknown tool: %1").arg(name));
+    emit toolFinished(requestId, result);
+}

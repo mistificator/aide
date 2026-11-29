@@ -48,6 +48,17 @@ void SkillSelectionComboBox::setSkills(const QVector<SkillDefinition>& skills) {
     emit selectionChanged();
 }
 
+void SkillSelectionComboBox::setSelectedSkillNames(const QStringList& names) {
+    m_updating = true;
+    for (int row = 0; row < m_model->rowCount(); ++row) {
+        if (auto* item = m_model->item(row)) {
+            item->setCheckState(names.contains(item->data(Qt::UserRole).toString()) ? Qt::Checked : Qt::Unchecked);
+        }
+    }
+    m_updating = false;
+    updateSummary();
+}
+
 QStringList SkillSelectionComboBox::selectedSkillNames() const {
     QStringList names;
     for (int row = 0; row < m_model->rowCount(); ++row) {

@@ -12,6 +12,8 @@
 #include <QTextBlock>
 #include <QFontDatabase>
 #include <QVector>
+#include <QDialogButtonBox>
+#include <QPushButton>
 #include <algorithm>
 
 namespace {
@@ -175,7 +177,8 @@ DiffViewerDialog::DiffViewerDialog(const QString& fileTitle,
                                    const QString& langId,
                                    QWidget* parent,
                                    const QString& leftTitle,
-                                   const QString& rightTitle)
+                                   const QString& rightTitle,
+                                   bool approvalMode)
     : QDialog(parent) {
     setWindowTitle("Two-Pane Diff — " + fileTitle);
     resize(1240, 760);
@@ -222,6 +225,22 @@ DiffViewerDialog::DiffViewerDialog(const QString& fileTitle,
             m_leftPane->horizontalScrollBar(), &QScrollBar::setValue);
 
     computeAndRenderDiff(oldText, newText);
+
+    if (approvalMode) {
+        auto* note = new QLabel(
+            "Review the complete proposal. Apply changes only to the unsaved editor buffer; the source file on disk will not be modified.",
+            this);
+        note->setWordWrap(true);
+        mainLay->addWidget(note);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+        if (auto* apply = buttons->button(QDialogButtonBox::Ok)) {
+            apply->setText("Apply to Unsaved Buffer");
+            apply->setDefault(true);
+        }
+        connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+        mainLay->addWidget(buttons);
+    }
 }
 
 void DiffViewerDialog::computeAndRenderDiff(const QString& oldText, const QString& newText) {
