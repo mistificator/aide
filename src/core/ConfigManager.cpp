@@ -451,6 +451,7 @@ void ConfigManager::loadConfig() {
             m_aiBehavior.summaryUseSyntaxExtensions = beh["summaryUseSyntaxExtensions"].toBool(true);
             m_aiBehavior.promptHistoryLimit = qBound(5, beh["promptHistoryLimit"].toInt(50), 1000);
             m_aiBehavior.autoStartLocalExecutable = beh["autoStartLocalExecutable"].toBool(false);
+            m_aiBehavior.gitExecutablePath = beh["gitExecutablePath"].toString().trimmed();
 
             if (beh.contains("summaryAllowedFilenames")) {
                 m_aiBehavior.summaryAllowedFilenames.clear();
@@ -750,6 +751,7 @@ void ConfigManager::saveConfig() {
         {"summaryAllowedFilenames", allowedFilesArr},
         {"summaryAllowedExtensions", allowedExtsArr},
         {"summaryIgnoredDirs", ignoredDirsArr},
+        {"gitExecutablePath", m_aiBehavior.gitExecutablePath},
         {"autoStartLocalExecutable", m_aiBehavior.autoStartLocalExecutable}
     };
 

@@ -9,6 +9,7 @@
 #include "AiTaskQueueDock.h"
 #include "AgentDock.h"
 #include "AgentTaskWizard.h"
+#include "GitReviewDialog.h"
 #include "DiffViewerDialog.h"
 #include "MarkdownRenderer.h"
 #include "PromptHistoryDock.h"
@@ -657,6 +658,18 @@ void MainWindow::setupMenus() {
         [this]() { onProjectCustomPrompt(); });
     m_actProjCustomPrompt->setToolTip("Project Custom Prompt... (Ctrl+Shift+P)");
 
+    m_actGitReview = projectAiMenu->addAction(
+        AppIcon::actionIcon(AppIcon::ActionIcon::ProjectCustomPrompt),
+        "Review Git Changes...",
+        this,
+        [this]() { onGitReview(); });
+    m_actGitReview->setToolTip("Read-only AI review of uncommitted changes, the last commit, or two selected commits");
+    m_actGitReview->setEnabled(false);
+    connect(projectAiMenu, &QMenu::aboutToShow, this, [this]() {
+        refreshGitAvailability();
+        updateAiActionsState();
+    });
+
     projectAiMenu->addSeparator();
     m_actProjSummaryRebuild = projectAiMenu->addAction(
         AppIcon::actionIcon(AppIcon::ActionIcon::ProjectSummaryRebuild),
@@ -781,6 +794,7 @@ void MainWindow::setupConnections() {
     });
     connect(m_projectMgr, &ProjectManager::projectModeChanged, this, [this](ProjectMode) {
         updateProjectModeUi();
+        updateAiActionsState();
     });
 
     connect(m_projectTree, &QTreeView::doubleClicked, this, [this](const QModelIndex& idx) {
@@ -867,10 +881,12 @@ void MainWindow::setupConnections() {
             });
     connect(m_projectMgr, &ProjectManager::projectLoaded, this, [this](const QString&) {
         updateProjectModeUi();
+        refreshGitAvailability();
         updateAiActionsState();
         refreshAgentSessionUi();
     });
     connect(m_projectMgr, &ProjectManager::projectClosed, this, [this]() {
+        m_gitRepositoryAvailable = false;
         updateProjectModeUi();
         updateAiActionsState();
     });
@@ -1872,6 +1888,75 @@ void MainWindow::onAgentStart(const QString& goal, const QStringList& selectedSk
     m_agentSession->start(request, m_skillRegistry->buildContext(request.selectedSkills));
 }
 
+void MainWindow::onGitReview() {
+    if (!m_projectMgr->hasOpenProject() || m_projectMgr->projectMode() != ProjectMode::Code) return;
+    GitReviewDialog dialog(m_projectMgr->projectRootPath(), this);
+    if (dialog.exec() != QDialog::Accepted) return;
+    const GitDiffResult review = dialog.reviewDiff();
+    if (!review.success) {
+        QMessageBox::information(this, QStringLiteral("Git Review"), review.error);
+        return;
+    }
+
+    QString systemPrompt = m_projectMgr->buildInheritedInstructionContext();
+    const QString reviewInstructions = QStringLiteral(
+        "You are performing a read-only code review of a Git diff. Return concise Markdown. "
+        "Prioritize concrete correctness regressions, data loss, security issues, concurrency problems, API/compatibility breaks and missing critical edge-case handling. "
+        "Order findings by severity and cite paths exactly as shown in the diff plus line numbers whenever visible. "
+        "Do not invent line numbers or issues, do not give a generic patch summary instead of findings, and do not claim builds or tests were run. "
+        "If no findings are justified, say so and list residual risks or useful validation steps. "
+        "If the input is marked truncated, explicitly limit your conclusions to the visible changes and state that coverage is incomplete.");
+    if (!systemPrompt.trimmed().isEmpty()) systemPrompt += QStringLiteral("\n\n");
+    systemPrompt += reviewInstructions;
+
+    const auto cfg = ConfigManager::instance().aiConfig();
+    const int requestedOutput = qBound(256, qMin(cfg.maxOutputCodeTokens, 4096), 4096);
+    const QString promptHeader = QStringLiteral(
+        "Review the following Git changes.\nRange: %1\nOnly the opened project directory is included.\n\n")
+                                     .arg(review.description);
+    QString boundedDiff = review.diff;
+    ContextPreparation prepared;
+    bool contextLimited = false;
+    for (int attempt = 0; attempt < 9; ++attempt) {
+        const QString coverageNote = (review.truncated || contextLimited)
+                                         ? QStringLiteral("\n\n[INCOMPLETE DIFF: review only the visible changes and explicitly report incomplete coverage.]\n")
+                                         : QString();
+        prepared = ContextBroker::prepare(systemPrompt, {}, promptHeader + boundedDiff + coverageNote,
+                                          cfg.contextWindow, requestedOutput);
+        if (prepared.fits) break;
+        const int maxChars = qMax(3000, boundedDiff.size() / 2);
+        int cut = boundedDiff.lastIndexOf(QStringLiteral("\ndiff --git "), maxChars);
+        if (cut < maxChars / 3) cut = boundedDiff.lastIndexOf('\n', maxChars);
+        if (cut < 1000) cut = maxChars;
+        boundedDiff = boundedDiff.left(cut);
+        contextLimited = true;
+    }
+    if (!prepared.fits) {
+        QMessageBox::warning(this, QStringLiteral("Git Review Context"),
+                             QStringLiteral("The review instructions do not fit the configured context. Reduce project instructions or increase the model context preset.\n\n%1")
+                                 .arg(prepared.error));
+        return;
+    }
+
+    AiTask task;
+    task.priority = TaskPriority::High_UserAction;
+    task.targetType = TaskTargetType::ProjectCustomPrompt;
+    task.filePath = QStringLiteral("[Git Review: %1]").arg(review.description);
+    task.llmModel = cfg.llmIdentifier();
+    task.maxOutputTokens = prepared.maxOutputTokens;
+    task.contextWindow = cfg.contextWindow;
+    task.systemPrompt = systemPrompt;
+    task.userPrompt = prepared.userPrompt;
+    task.stream = true;
+    const QString taskId = m_taskQueue->enqueueTask(task);
+    auto* resultWindow = presentProjectPromptResult(QStringLiteral("Git Code Review: ") + review.description,
+                                                    taskId, systemPrompt, task.userPrompt, false);
+    resultWindow->setWindowTitle(QStringLiteral("AI Git Code Review"));
+    statusBar()->showMessage((review.truncated || contextLimited)
+                                 ? QStringLiteral("Git review queued with explicitly incomplete diff coverage.")
+                                 : QStringLiteral("Git review queued."), 5000);
+}
+
 void MainWindow::onAgentResume() {
     if (!m_projectMgr->hasOpenProject() || m_agentSession->isRunning()) return;
     m_agentDock->show();
@@ -2173,31 +2258,43 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
 
     QString taskId = m_taskQueue->enqueueTask(task);
 
-    auto* resWin = new ProjectPromptResultDialog(
-        finalCustomInst, m_projectMgr->projectRootPath(), taskId, sysPrompt, finalFullUserPrompt, this);
+    auto* resWin = presentProjectPromptResult(finalCustomInst, taskId, sysPrompt, finalFullUserPrompt, true);
     if (documentMode) resWin->setWindowTitle("AI Document Collection Custom Prompt Result");
+}
+
+ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString& promptTitle,
+                                                                  const QString& taskId,
+                                                                  const QString& systemPrompt,
+                                                                  const QString& userPrompt,
+                                                                  bool appendProjectPromptTemplate) {
+    auto* resWin = new ProjectPromptResultDialog(
+        promptTitle, m_projectMgr->projectRootPath(), taskId, systemPrompt, userPrompt, this);
     m_projectPromptWindows.insert(taskId, resWin);
 
     connect(resWin, &ProjectPromptResultDialog::cancelTaskRequested, m_taskQueue, &AiTaskQueue::cancelTaskById);
     connect(resWin, &ProjectPromptResultDialog::continueRequestTriggered, this,
-            [this](ProjectPromptResultDialog* dlgPtr,
-                   const QString& sysP,
-                   const QVector<AiChatMessage>& history,
-                   const QString& followUpUserPrompt,
-                   bool seamlessAppend) {
+            [this, appendProjectPromptTemplate](ProjectPromptResultDialog* dlgPtr,
+                                                const QString& sysP,
+                                                const QVector<AiChatMessage>& history,
+                                                const QString& followUpUserPrompt,
+                                                bool seamlessAppend) {
                 if (!dlgPtr) return;
                 const auto& aiCfg = ConfigManager::instance().aiConfig();
-                QString mdSuffix = ConfigManager::instance().promptTemplate("ProjectCustomPrompt", m_projectMgr->projectMode());
-                QString effectiveUser = (!seamlessAppend && !mdSuffix.trimmed().isEmpty())
-                                            ? (followUpUserPrompt + "\n\n" + mdSuffix.trimmed())
-                                            : followUpUserPrompt;
+                const QString mdSuffix = appendProjectPromptTemplate
+                                             ? ConfigManager::instance().promptTemplate("ProjectCustomPrompt", m_projectMgr->projectMode())
+                                             : QString();
+                const QString effectiveUser = (!seamlessAppend && !mdSuffix.trimmed().isEmpty())
+                                                  ? (followUpUserPrompt + "\n\n" + mdSuffix.trimmed())
+                                                  : followUpUserPrompt;
 
                 AiTask contTask;
                 contTask.priority = TaskPriority::High_UserAction;
                 contTask.targetType = TaskTargetType::ProjectCustomPrompt;
-                contTask.filePath = m_projectMgr->projectMode() == ProjectMode::Documents
-                                        ? "[Document Collection Custom Prompt — Continue]"
-                                        : "[Project Custom Prompt — Continue]";
+                contTask.filePath = appendProjectPromptTemplate
+                                        ? (m_projectMgr->projectMode() == ProjectMode::Documents
+                                               ? QStringLiteral("[Document Collection Custom Prompt — Continue]")
+                                               : QStringLiteral("[Project Custom Prompt — Continue]"))
+                                        : QStringLiteral("[Git Review — Continue]");
                 contTask.llmModel = aiCfg.llmIdentifier();
                 contTask.maxOutputTokens = aiCfg.maxOutputCodeTokens;
                 contTask.contextWindow = aiCfg.contextWindow;
@@ -2209,35 +2306,32 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
                 contTask.stream = true;
                 if (!prepareContinuationTask(contTask)) return;
 
-                QString newId = m_taskQueue->enqueueTask(contTask);
+                const QString newId = m_taskQueue->enqueueTask(contTask);
                 m_projectPromptWindows.insert(newId, dlgPtr);
                 dlgPtr->beginFollowUpStream(newId, followUpUserPrompt, seamlessAppend);
             });
     connect(resWin, &ProjectPromptResultDialog::openContentInEditorRequested, this,
             [this](const QString& suggestedPath, const QString& code, const QString& langId) {
                 CodeEditor* ed = m_tabWidget->newDocument();
-                if (ed) {
-                    ed->setPlainText(code);
-                    if (!langId.isEmpty()) {
-                        ed->setSyntaxLanguage(langId);
-                    } else if (!suggestedPath.isEmpty()) {
-                        ed->setSyntaxLanguage(ConfigManager::instance().languageIdForFile(suggestedPath));
-                    }
-                    m_tabWidget->refreshEditorModeBar(ed);
-                    updateCentralViewState();
-                    raise();
-                    activateWindow();
-                    ed->setFocus();
+                if (!ed) return;
+                ed->setPlainText(code);
+                if (!langId.isEmpty()) {
+                    ed->setSyntaxLanguage(langId);
+                } else if (!suggestedPath.isEmpty()) {
+                    ed->setSyntaxLanguage(ConfigManager::instance().languageIdForFile(suggestedPath));
                 }
+                m_tabWidget->refreshEditorModeBar(ed);
+                updateCentralViewState();
+                raise();
+                activateWindow();
+                ed->setFocus();
             });
     connect(resWin, &ProjectPromptResultDialog::replaceFileInEditorRequested, this,
             [this](const QString& existingFilePath, const QString& newCode, const QString& langId) {
                 if (existingFilePath.isEmpty()) return;
                 if (auto* ed = m_tabWidget->openFile(existingFilePath)) {
                     ed->replaceContentUnsaved(newCode);
-                    if (!langId.isEmpty()) {
-                        ed->setSyntaxLanguage(langId);
-                    }
+                    if (!langId.isEmpty()) ed->setSyntaxLanguage(langId);
                     updateCentralViewState();
                     raise();
                     activateWindow();
@@ -2249,9 +2343,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
                 }
             });
     connect(resWin, &ProjectPromptResultDialog::fileSavedToDisk, this, [this](const QString& savedPath) {
-        if (auto* ed = m_tabWidget->findEditorByPath(savedPath)) {
-            ed->loadFile(savedPath);
-        }
+        if (auto* ed = m_tabWidget->findEditorByPath(savedPath)) ed->loadFile(savedPath);
         m_projectMgr->reconcileProjectStructure();
         statusBar()->showMessage("Saved: " + QDir::toNativeSeparators(savedPath), 4000);
     });
@@ -2259,6 +2351,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
     resWin->show();
     resWin->raise();
     resWin->activateWindow();
+    return resWin;
 }
 
 void MainWindow::onRenameProjectFile(const QString& filePath) {
@@ -2523,6 +2616,21 @@ void MainWindow::updateProjectModeUi() {
     }
 }
 
+void MainWindow::refreshGitAvailability() {
+    m_gitRepositoryAvailable = false;
+    if (!m_projectMgr || !m_projectMgr->hasOpenProject()) return;
+    GitRepository repository(m_projectMgr->projectRootPath());
+    QString error;
+    m_gitRepositoryAvailable = repository.discover(&error);
+    if (m_actGitReview) {
+        m_actGitReview->setToolTip(m_gitRepositoryAvailable
+                                       ? QStringLiteral("Read-only AI review | Repository: %1 | Git: %2")
+                                             .arg(QDir::toNativeSeparators(repository.repositoryRootPath()),
+                                                  QDir::toNativeSeparators(repository.gitExecutablePath()))
+                                       : QStringLiteral("Available only for code projects inside a Git repository. %1").arg(error));
+    }
+}
+
 void MainWindow::updateAiActionsState() {
     const bool hasProj = (m_projectMgr && m_projectMgr->hasOpenProject());
     CodeEditor* ed = m_tabWidget ? m_tabWidget->currentEditor() : nullptr;
@@ -2535,6 +2643,10 @@ void MainWindow::updateAiActionsState() {
     if (m_actFileSummaryRemove)   m_actFileSummaryRemove->setEnabled(hasSavedFileDoc);
 
     if (m_actProjCustomPrompt)     m_actProjCustomPrompt->setEnabled(hasProj);
+    if (m_actGitReview) {
+        m_actGitReview->setEnabled(hasProj && m_gitRepositoryAvailable &&
+                                   m_projectMgr->projectMode() == ProjectMode::Code);
+    }
     if (m_actAgentSession)         m_actAgentSession->setEnabled(hasProj);
     if (m_actProjSummaryRebuild)   m_actProjSummaryRebuild->setEnabled(hasProj);
     if (m_actProjRecursiveSummary) m_actProjRecursiveSummary->setEnabled(hasProj);
@@ -2949,6 +3061,7 @@ void MainWindow::onAiPreferences() {
         cfgMgr.setPromptTemplates(dlg.resultPrompts());
 
         refreshProfileSelectors();
+        refreshGitAvailability();
 
         if (cfgMgr.aiBehavior().autoStartLocalExecutable) {
             LocalLlmProcessManager::instance().syncWithProfile(cfgMgr.aiConfig(), true);

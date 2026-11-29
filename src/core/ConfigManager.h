@@ -73,6 +73,7 @@ struct AiBehaviorConfig {
     QStringList summaryAllowedFilenames;
     QStringList summaryAllowedExtensions;
     QStringList summaryIgnoredDirs;
+    QString gitExecutablePath;
 
     // Общая опция автозапуска для оффлайн-профилей с указанным исполняемым файлом
     bool autoStartLocalExecutable = false;

@@ -99,6 +99,8 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/core/ConfigManager.cpp
     src/core/ModelPresets.h
     src/core/ModelPresets.cpp
+    src/core/GitRepository.h
+    src/core/GitRepository.cpp
     src/core/AgentInstructions.h
     src/core/AgentInstructions.cpp
     src/core/SkillRegistry.h
@@ -135,6 +137,8 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/ui/AgentDock.cpp
     src/ui/AgentTaskWizard.h
     src/ui/AgentTaskWizard.cpp
+    src/ui/GitReviewDialog.h
+    src/ui/GitReviewDialog.cpp
     src/ui/ContextInspectorDock.h
     src/ui/ContextInspectorDock.cpp
     src/ui/AiPreferencesDialog.h

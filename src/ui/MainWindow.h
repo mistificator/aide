@@ -65,6 +65,7 @@ private slots:
     void onRebuildProjectSummary(const QString& subprojectRel = {});
     void onContinueProjectSummary(const QString& subprojectRel = {});
     void onProjectCustomPrompt(const QString& initialPromptText = {});
+    void onGitReview();
     void onAgentStart(const QString& goal, const QStringList& selectedSkills);
     void onAgentResume();
     void onProjectTreeContextMenu(const QPoint& pos);
@@ -104,6 +105,12 @@ private:
     void applyProjectExplorerFilter();
     void revealProjectFileInTree(const QString& relFilePath);
     void refreshAgentSessionUi();
+    void refreshGitAvailability();
+    ProjectPromptResultDialog* presentProjectPromptResult(const QString& promptTitle,
+                                                          const QString& taskId,
+                                                          const QString& systemPrompt,
+                                                          const QString& userPrompt,
+                                                          bool appendProjectPromptTemplate);
 
     void refreshProfileSelectors();
     void startLlmConnectionCheck(bool allowLocalStartupRetries = false);
@@ -172,6 +179,7 @@ private:
     QToolBar* m_aiToolBar = nullptr;
     QComboBox* m_toolbarProfileCombo = nullptr;
     QAction* m_actProjCustomPrompt = nullptr;
+    QAction* m_actGitReview = nullptr;
     QAction* m_actAgentSession = nullptr;
     QAction* m_actProjSummaryRebuild = nullptr;
     QAction* m_actProjRecursiveSummary = nullptr;
@@ -200,4 +208,5 @@ private:
     int m_llmConnectRetriesLeft = 0;
     quint64 m_llmProbeRequestId = 0;
     bool m_updatingProfileCombos = false;
+    bool m_gitRepositoryAvailable = false;
 };

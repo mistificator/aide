@@ -100,6 +100,7 @@ private slots:
     void onUseLocalExecToggled(bool checked);
     void onBrowseLocalExecClicked();
     void onBrowseLocalModelClicked();
+    void onBrowseGitExecutableClicked();
     void onStartLocalExecClicked();
     void onStopLocalExecClicked();
     void onRestartLocalExecClicked();
@@ -167,6 +168,7 @@ private:
 
     // Вкладка 2: Behavior & Summary Rules
     QComboBox* m_localeCombo = nullptr;
+    QLineEdit* m_gitExecutablePathEdit = nullptr;
     QComboBox* m_autoSummaryModeCombo = nullptr;
     QCheckBox* m_useDocSummaryCheck = nullptr;
     QCheckBox* m_useProjSummaryCheck = nullptr;

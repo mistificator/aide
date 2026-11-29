@@ -821,6 +821,17 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     localeLay->addWidget(m_localeCombo, 1);
     behLay->addWidget(localeGroup);
 
+    auto* gitGroup = new QGroupBox("Git Integration (Read Only)", behPage);
+    auto* gitLayout = new QHBoxLayout(gitGroup);
+    gitLayout->addWidget(new QLabel("Git Executable:", gitGroup));
+    m_gitExecutablePathEdit = new QLineEdit(behCfg.gitExecutablePath, gitGroup);
+    m_gitExecutablePathEdit->setPlaceholderText("Auto-detect git from PATH");
+    m_gitExecutablePathEdit->setClearButtonEnabled(true);
+    auto* browseGitButton = new QPushButton("Browse...", gitGroup);
+    gitLayout->addWidget(m_gitExecutablePathEdit, 1);
+    gitLayout->addWidget(browseGitButton);
+    behLay->addWidget(gitGroup);
+
     auto* promptGroup = new QGroupBox("System Prompt Context Composition (When Working with a Document)", behPage);
     auto* promptLay = new QVBoxLayout(promptGroup);
     m_useDocSummaryCheck = new QCheckBox("Include Document AI Summary in system prompt", promptGroup);
@@ -990,6 +1001,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     connect(m_useLocalExecCheck, &QCheckBox::toggled, this, &AiPreferencesDialog::onUseLocalExecToggled);
     connect(m_browseLocalExecBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onBrowseLocalExecClicked);
     connect(m_browseLocalModelBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onBrowseLocalModelClicked);
+    connect(browseGitButton, &QPushButton::clicked, this, &AiPreferencesDialog::onBrowseGitExecutableClicked);
     connect(m_startLocalExecBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onStartLocalExecClicked);
     connect(m_stopLocalExecBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onStopLocalExecClicked);
     connect(m_restartLocalExecBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onRestartLocalExecClicked);
@@ -1187,6 +1199,18 @@ void AiPreferencesDialog::onBrowseLocalModelClicked() {
     QString updatedArgs = substituteModelIntoArgs(
         m_localExecArgsEdit->text(), modelPath, m_localExecPathEdit->text());
     m_localExecArgsEdit->setText(updatedArgs);
+}
+
+void AiPreferencesDialog::onBrowseGitExecutableClicked() {
+    const QString current = m_gitExecutablePathEdit->text().trimmed();
+    const QString startDir = ConfigManager::instance().resolveInitialDialogDir(current);
+#ifdef Q_OS_WIN
+    const QString filter = QStringLiteral("Git Executable (git.exe);;Executables (*.exe);;All Files (*)");
+#else
+    const QString filter = QStringLiteral("All Files (*)");
+#endif
+    const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Select Git Executable"), startDir, filter);
+    if (!path.isEmpty()) m_gitExecutablePathEdit->setText(QDir::toNativeSeparators(path));
 }
 
 void AiPreferencesDialog::onStartLocalExecClicked() {
@@ -1528,6 +1552,7 @@ AiBehaviorConfig AiPreferencesDialog::resultBehavior() const {
             b.summaryAllowedExtensions.append(ext);
     }
     b.summaryIgnoredDirs = splitCommaSeparated(m_ignoredDirsEdit->toPlainText());
+    b.gitExecutablePath = m_gitExecutablePathEdit->text().trimmed();
     b.promptHistoryLimit = m_promptHistoryLimitSpin ? m_promptHistoryLimitSpin->value() : 50;
     b.projectCustomPromptContextMode = static_cast<ProjectCustomPromptContextMode>(
         m_projCustomPromptCtxCombo

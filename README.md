@@ -59,14 +59,21 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
 * **Verified, User-Approved Patches**: `apply_patch` requires the SHA-256 returned by a current read and a unique exact `old_text` fragment. Every proposal is shown in a diff dialog and is applied only to an unsaved editor buffer, never directly to disk. The user reviews and saves the result.
 * **Small-Model Loop Guards**: Consecutive invalid responses, repeated identical actions, output truncation, context overflow, and the step limit stop or pause the session with a visible reason. The **AI Agent** dock exposes Task Wizard, Resume, Cancel, selected Skills, Activity, and State / Result.
 
-### 5. Hierarchical AGENTS.md Instructions & Selectable Skills
+### 5. Read-Only Git Change Review
+* **Configurable Git Discovery**: Leave **AI -> Preferences -> Behavior & Summary Rules -> Git Executable** empty to auto-detect `git` from `PATH`, or select an explicit executable. The **AI -> Project -> Review Git Changes...** action is enabled only for Code projects located inside a Git repository.
+* **Conservative Read-Only Commands**: Integration uses repository discovery, status, log, diff, and untracked-file enumeration only. It sets `GIT_OPTIONAL_LOCKS=0`, disables terminal prompts, pager, external diff drivers, and textconv, and never stages, commits, checks out, fetches, pulls, or otherwise modifies the repository. Git is not exposed as a general shell or agent tool.
+* **Useful Default Range**: With staged, unstaged, or untracked changes, the default review is `HEAD -> working tree`. For a clean working tree, it is `first parent -> last commit`, including root-commit and merge-aware handling. The review dialog also allows any two commits from recent history and shows a diff preview before starting.
+* **Bounded, Honest Review Context**: Patch output and untracked files have explicit size limits. Untracked symlinks and common secret-file names (`.env`, private keys, credential files) are listed without reading their contents. Oversized input is further reduced at file-section boundaries to fit the model context; every truncated or context-limited review is visibly marked, and the model is instructed not to claim complete coverage or unexecuted build/test validation.
+* **Streaming Review Results**: Findings arrive in the standard Markdown result window with severity ordering, file/line references, cancellation, and follow-up requests.
+
+### 6. Hierarchical AGENTS.md Instructions & Selectable Skills
 * **Automatic `AGENTS.md` Context**: AIDE reads the user-level `~/.aide/AGENTS.md`, the project-root `AGENTS.md`, and nested `AGENTS.md` files along the active file's directory path. The applicable instruction chain is included in document AI actions, project custom prompts, and file/project summary generation. Instructions from unrelated sibling directories are not included.
 * **Live Instruction Preview**: The **AI Context Inspector -> Effective Context** tab displays the assembled instructions. Project `AGENTS.md` files are watched for changes, and every new AI request reads the current instruction chain.
 * **Reusable Agent Skills**: User skills are loaded from `~/.aide/skills/<name>/SKILL.md`; project skills are loaded from `<project>/.agents/skills/<name>/SKILL.md`. A project skill overrides a user skill with the same name.
 * **Explicit Multi-Selection with Checkboxes**: Document and project custom prompts provide a **Skills (optional)** combo box with checkboxes. Only the full instructions of explicitly selected skills are added to the request. No slash commands or other command syntax is added to prompts, and follow-up requests preserve the original system context.
 * **Simple Skill Format**: Each skill requires YAML frontmatter with single-line `name` and `description` fields, followed by Markdown instructions. The `name` must match its containing directory. Invalid or incomplete skills are skipped.
 
-### 6. Interactive Markdown & Extended Code View
+### 7. Interactive Markdown & Extended Code View
 * **Built-In Markdown & LaTeX Renderer**: Renders headings, tables, blockquotes, lists, fenced code blocks, and inline/display LaTeX mathematical expressions (`$...$`, `$$...$$`, `\[...\]`, Greek symbols, fractions, superscripts/subscripts, matrices, and operators).
 * **Three Display Modes** (available for any `.md` editor tab via `Ctrl+Shift+M` and in the **Project Custom Prompt** result window):
   1. **View Raw Markdown**: Editable raw Markdown source with syntax highlighting.
@@ -77,7 +84,7 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
      * **Open as New Tab**
      * **Save File / Fragment As...** or **Save All Detected Files...**
 
-### 7. Docks, Token Guard & Dynamic KDE Syntax Highlighting
+### 8. Docks, Token Guard & Dynamic KDE Syntax Highlighting
 * **AI Context Inspector Dock**: Inspect and edit the active **Document** summary and instructions, switch between the root project and any **Subproject** scope (with in-place Markdown editing and `Continue` generation), and preview the assembled **Effective Context** with character and token estimates.
 * **AI Prompt History Dock**: Stores custom prompts deduplicated by `SHA-256` hash. Supports instant search, pinning to top, reordering, editing, and one-click reuse in Document or Project custom prompts.
 * **AI Task Queue Dock**: Real-time monitor for the two-tier FIFO scheduler (`High Priority` user actions vs `Low Priority` background summaries). Displays batch progress, elapsed time, TTFT, generation throughput (`tok/s`), `Thinking` status, and per-task cancellation.
@@ -134,12 +141,12 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
 
 | Directory | Primary Classes | Responsibilities |
 | :--- | :--- | :--- |
-| `src/core/` | `ConfigManager`, `ModelPresets`, `ProjectManager`, `AgentInstructions`, `SkillRegistry` | Manages global configuration, hierarchical `AGENTS.md` instructions, user/project skill discovery, connection profiles, prompt history, root and nested `.aide` files, virtual subprojects, `SHA-256` verification, and Wiki export. |
+| `src/core/` | `ConfigManager`, `ModelPresets`, `GitRepository`, `ProjectManager`, `AgentInstructions`, `SkillRegistry` | Manages global configuration, hierarchical `AGENTS.md` instructions, user/project skill discovery, connection profiles, prompt history, root and nested `.aide` files, virtual subprojects, `SHA-256` verification, and Wiki export. |
 | `src/editor/` | `CodeEditor`, `EditorTabWidget` | Line number gutter, per-tab AI lock banner, atomic completed-response edits, Raw/Rendered/Extended Markdown tab modes, and OS Explorer/Terminal launchers. |
 | `src/ai/` | `AiProvider`, `AiTaskQueue`, `ContextBroker`, `SummaryWorker` | Asynchronous NDJSON/SSE streaming, `<think>` tag separation, truncation detection, prompt/output context budgeting, connection-gated two-tier FIFO queue, and bottom-up file/subproject/project summary scheduling. |
 | `src/agent/` | `AgentSession`, `AgentTaskTemplates`, `WorkspaceTools` | Guided task definitions, strict-JSON agent loop, persistent budget-compacted state, enforced scope/access/file limits, bounded project search/read, and SHA-256-checked diff-approved unsaved patches. |
 | `src/syntax/` | `LexicalHighlighter`, `ColorScheme`, `ThemeAndSyntaxDownloader` | KDE Kate XML syntax parsing, MIME/extension mapping, Dracula/Monokai/GitHub-Light themes, and Windows dark title bar / Fusion proxy styling. |
-| `src/ui/` | `MainWindow`, `AgentDock`, `AgentTaskWizard`, `ContextInspectorDock`, `SkillSelectionComboBox`, `AiPreferencesDialog`, `LocalLlmProcessManager`, `ProjectPromptResultDialog`, `DiffViewerDialog`, `RecursiveSummaryDialog`, `PromptHistoryDock`, `AiTaskQueueDock`, `AiDebugConsoleDock`, `EditorPreferencesDialog`, `MarkdownRenderer`, `AppIcon` | Full GUI layout, agent session controls and trace, checkbox-based skill selection, local LLM process lifecycle, Markdown/LaTeX rendering, code block extraction, two-pane diffing, and preference dialogs. |
+| `src/ui/` | `MainWindow`, `AgentDock`, `AgentTaskWizard`, `GitReviewDialog`, `ContextInspectorDock`, `SkillSelectionComboBox`, `AiPreferencesDialog`, `LocalLlmProcessManager`, `ProjectPromptResultDialog`, `DiffViewerDialog`, `RecursiveSummaryDialog`, `PromptHistoryDock`, `AiTaskQueueDock`, `AiDebugConsoleDock`, `EditorPreferencesDialog`, `MarkdownRenderer`, `AppIcon` | Full GUI layout, agent session controls and trace, checkbox-based skill selection, local LLM process lifecycle, Markdown/LaTeX rendering, code block extraction, two-pane diffing, and preference dialogs. |
 | `src/tools/` | `IconGenerator` | Build-time utility that procedurally renders `aide.ico`, `aide.svg`, and action SVG icons. |
 
 ---
@@ -214,7 +221,10 @@ Open **AI -> Preferences...** to configure connection profiles and local model e
    * Click **Browse...** to select your local server binary (e.g., `llama-server.exe` or `koboldcpp.exe`).
    * Click **Browse Model...** to pick a `.gguf` / `.safetensors` / `.kobold` file from disk; AIDE automatically inserts or updates the `-m` / `--model` argument (or replaces `{model}` in your custom argument string).
    * Use **Start**, **Stop**, and **Restart (Apply Changes)** to control the process directly, or enable **Auto-start local executable on AIDE launch and switch process when changing profiles**.
-3. **Connection Indicator Lamp**:
+3. **Read-Only Git Integration**:
+   * Leave **Git Executable** empty in **Behavior & Summary Rules** for auto-detection, or browse to a specific `git` binary.
+   * Open a Code project inside a repository and use **AI -> Project -> Review Git Changes...** to inspect the default range or select two commits. No repository mutation commands are provided.
+4. **Connection Indicator Lamp**:
    * On startup, profile switch, or local LLM launch, AIDE automatically runs **Test / Fetch Models**.
    * While a local model is loading into memory, the status bar lamp stays **Yellow (`LLM: Waiting for local port...`)** and polls the endpoint every 2 seconds. Once the HTTP server responds, the lamp turns **Green (`LLM: Connected`)** and the AI task queue begins processing.
 
