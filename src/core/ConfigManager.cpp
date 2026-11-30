@@ -29,6 +29,8 @@ ConfigManager& ConfigManager::instance() {
 }
 
 QString ConfigManager::configDirPath() const {
+    const QString overridePath = qEnvironmentVariable("AIDE_CONFIG_HOME").trimmed();
+    if (!overridePath.isEmpty()) return QDir::cleanPath(overridePath);
     return QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/.aide";
 }
 

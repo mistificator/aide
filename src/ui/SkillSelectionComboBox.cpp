@@ -83,6 +83,7 @@ void SkillSelectionComboBox::updateSummary() {
         text = QString("%1 skills selected").arg(selected.size());
     }
 
+    setEnabled(m_model->rowCount() > 0);
     QSignalBlocker blocker(lineEdit());
     lineEdit()->setText(text);
     lineEdit()->setCursorPosition(0);

@@ -1,0 +1,246 @@
+#include <QtTest>
+#include <QApplication>
+#include <QJsonObject>
+#include <QTemporaryDir>
+#include <QTimer>
+#include "agent/WorkspaceTools.h"
+#include "core/ProjectManager.h"
+#include "editor/EditorTabWidget.h"
+#include "ui/DiffViewerDialog.h"
+#include "testutils.h"
+
+Q_DECLARE_METATYPE(WorkspaceToolResult)
+
+class TestWorkspaceTools : public QObject {
+    Q_OBJECT
+private slots:
+    void initTestCase();
+    void noProjectAndToolRegistry();
+    void searchFilesScopeAndLimits();
+    void readFileRangesHashesAndBinaryRejection();
+    void outlinesAndAsynchronousTextSearch();
+    void readOnlyAndPatchValidation();
+    void approvedPatchChangesOnlyUnsavedBuffer();
+
+private:
+    static WorkspaceToolResult execute(WorkspaceTools& tools, const QString& name, const QJsonObject& arguments);
+    QTemporaryDir m_home;
+};
+
+WorkspaceToolResult TestWorkspaceTools::execute(WorkspaceTools& tools, const QString& name,
+                                                 const QJsonObject& arguments) {
+    QSignalSpy finished(&tools, &WorkspaceTools::toolFinished);
+    tools.execute(QStringLiteral("request"), name, arguments);
+    if (finished.isEmpty()) finished.wait(10000);
+    if (finished.isEmpty()) return {};
+    return qvariant_cast<WorkspaceToolResult>(finished.first().at(1));
+}
+
+void TestWorkspaceTools::initTestCase() {
+    qRegisterMetaType<WorkspaceToolResult>();
+    QVERIFY(m_home.isValid());
+    TestUtils::setIsolatedHome(m_home.path());
+    QVERIFY(ConfigManager::instance().initializeStorage());
+}
+
+void TestWorkspaceTools::noProjectAndToolRegistry() {
+    ProjectManager project;
+    WorkspaceTools tools(&project, nullptr);
+    QCOMPARE(WorkspaceTools::names(), (QStringList{QStringLiteral("search_files"), QStringLiteral("search_text"),
+                                                    QStringLiteral("outline_file"), QStringLiteral("read_file"),
+                                                    QStringLiteral("apply_patch"), QStringLiteral("final")}));
+    const WorkspaceToolResult noProject = execute(tools, QStringLiteral("read_file"), {{QStringLiteral("path"), QStringLiteral("a.cpp")}});
+    QVERIFY(!noProject.success);
+    QVERIFY(noProject.content.contains(QStringLiteral("No project")));
+}
+
+void TestWorkspaceTools::searchFilesScopeAndLimits() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/alpha.cpp"), "alpha"));
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/beta.cpp"), "beta"));
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/readme.md"), "readme"));
+    QVERIFY(TestUtils::writeFile(temp.filePath("other/outside.cpp"), "outside"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    WorkspaceTools tools(&project, nullptr);
+    tools.setAccessPolicy({QStringLiteral("src"), true, 0});
+
+    WorkspaceToolResult result = execute(tools, QStringLiteral("search_files"),
+                                         {{QStringLiteral("query"), QStringLiteral(".CPP")},
+                                          {QStringLiteral("limit"), 1}});
+    QVERIFY(result.success);
+    QCOMPARE(result.data.value(QStringLiteral("count")).toInt(), 1);
+    QVERIFY(result.data.value(QStringLiteral("truncated")).toBool());
+    QVERIFY(result.content.contains(QStringLiteral("src/alpha.cpp")) ||
+            result.content.contains(QStringLiteral("src/beta.cpp")));
+    QVERIFY(!result.content.contains(QStringLiteral("outside.cpp")));
+    result = execute(tools, QStringLiteral("search_files"), {{QStringLiteral("path"), QStringLiteral("other")}});
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("outside")));
+    result = execute(tools, QStringLiteral("search_files"), {{QStringLiteral("path"), QStringLiteral("../")}});
+    QVERIFY(!result.success);
+    result = execute(tools, QStringLiteral("unknown"), {});
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("Unknown tool")));
+}
+
+void TestWorkspaceTools::readFileRangesHashesAndBinaryRejection() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QStringList lines;
+    for (int i = 1; i <= 500; ++i) lines.append(QStringLiteral("line %1").arg(i));
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/large.txt"), lines.join('\n').toUtf8()));
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/binary.dat"), QByteArray("abc\0def", 7)));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    WorkspaceTools tools(&project, nullptr);
+    tools.setAccessPolicy({QStringLiteral("src"), true, 0});
+    WorkspaceToolResult result = execute(tools, QStringLiteral("read_file"),
+                                         {{QStringLiteral("path"), QStringLiteral("src/large.txt")},
+                                          {QStringLiteral("start_line"), 10},
+                                          {QStringLiteral("end_line"), 500}});
+    QVERIFY(result.success);
+    QCOMPARE(result.data.value(QStringLiteral("start_line")).toInt(), 10);
+    QCOMPARE(result.data.value(QStringLiteral("end_line")).toInt(), 409);
+    QCOMPARE(result.data.value(QStringLiteral("total_lines")).toInt(), 500);
+    QCOMPARE(result.data.value(QStringLiteral("sha256")).toString(),
+             ProjectManager::computeSha256(lines.join('\n').toUtf8()));
+    QVERIFY(result.content.contains(QStringLiteral("    10: line 10")));
+    QVERIFY(result.content.contains(QStringLiteral("range limited")));
+    result = execute(tools, QStringLiteral("read_file"), {{QStringLiteral("path"), QStringLiteral("src/binary.dat")}});
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("Binary")));
+    for (const QString& path : {QStringLiteral("../outside"), QStringLiteral("C:/outside"),
+                                QStringLiteral("src/missing.txt"), QString()}) {
+        result = execute(tools, QStringLiteral("read_file"), {{QStringLiteral("path"), path}});
+        QVERIFY(!result.success);
+    }
+}
+
+void TestWorkspaceTools::outlinesAndAsynchronousTextSearch() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/sample.cpp");
+    QVERIFY(TestUtils::writeFile(path, "namespace demo {\nclass Widget {\n};\nint compute(int x) { return x; }\n}\n"));
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/other.py"), "def python_function():\n    return 'Needle'\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    CodeEditor* editor = tabs.openFile(path);
+    QVERIFY(editor);
+    editor->replaceContentUnsaved(QStringLiteral("class Changed {}\nint compute(int x) { return UNSAVED_NEEDLE; }\n"));
+    WorkspaceTools tools(&project, &tabs);
+    tools.setAccessPolicy({QStringLiteral("src"), true, 0});
+    const WorkspaceToolResult outline = execute(tools, QStringLiteral("outline_file"),
+                                                 {{QStringLiteral("path"), QStringLiteral("src/sample.cpp")}});
+    QVERIFY(outline.success);
+    QVERIFY(outline.content.contains(QStringLiteral("class Changed")));
+    QVERIFY(outline.content.contains(QStringLiteral("int compute")));
+    QVERIFY(outline.data.value(QStringLiteral("count")).toInt() >= 2);
+
+    const WorkspaceToolResult search = execute(tools, QStringLiteral("search_text"),
+                                                {{QStringLiteral("query"), QStringLiteral("unsaved_needle")}});
+    QVERIFY(search.success);
+    QCOMPARE(search.data.value(QStringLiteral("count")).toInt(), 1);
+    QVERIFY(search.content.contains(QStringLiteral("src/sample.cpp:2")));
+    const WorkspaceToolResult sensitive = execute(tools, QStringLiteral("search_text"),
+                                                   {{QStringLiteral("query"), QStringLiteral("Needle")},
+                                                    {QStringLiteral("case_sensitive"), true}});
+    QVERIFY(sensitive.success);
+    QVERIFY(sensitive.content.contains(QStringLiteral("other.py")));
+    QVERIFY(!sensitive.content.contains(QStringLiteral("sample.cpp")));
+    const WorkspaceToolResult insensitive = execute(tools, QStringLiteral("search_text"),
+                                                     {{QStringLiteral("query"), QStringLiteral("needle")},
+                                                      {QStringLiteral("case_sensitive"), false}});
+    QVERIFY(insensitive.success);
+    QVERIFY(insensitive.content.contains(QStringLiteral("other.py")));
+    QVERIFY(insensitive.content.contains(QStringLiteral("sample.cpp")));
+    const WorkspaceToolResult shortQuery = execute(tools, QStringLiteral("search_text"),
+                                                    {{QStringLiteral("query"), QStringLiteral("x")}});
+    QVERIFY(!shortQuery.success);
+}
+
+void TestWorkspaceTools::readOnlyAndPatchValidation() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/a.cpp"), "same\nsame\nunique\n"));
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/b.cpp"), "second\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setAccessPolicy({QStringLiteral("src"), true, 0});
+    QJsonObject patch{{QStringLiteral("path"), QStringLiteral("src/a.cpp")},
+                      {QStringLiteral("expected_sha256"), QStringLiteral("bad")},
+                      {QStringLiteral("old_text"), QStringLiteral("unique")},
+                      {QStringLiteral("new_text"), QStringLiteral("changed")}};
+    WorkspaceToolResult result = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY(!result.success && !result.cancelled);
+    QVERIFY(result.content.contains(QStringLiteral("read-only")));
+
+    tools.setAccessPolicy({QStringLiteral("src"), false, 1});
+    result = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("SHA-256 mismatch")));
+    const QString actualSha = ProjectManager::computeSha256(QByteArray("same\nsame\nunique\n"));
+    patch.insert(QStringLiteral("expected_sha256"), actualSha);
+    patch.insert(QStringLiteral("old_text"), QString());
+    result = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("non-empty")));
+    patch.insert(QStringLiteral("old_text"), QStringLiteral("same"));
+    result = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("more than once")));
+    patch.insert(QStringLiteral("old_text"), QStringLiteral("unique"));
+    patch.insert(QStringLiteral("new_text"), QStringLiteral("unique"));
+    result = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("identical")));
+    patch.insert(QStringLiteral("old_text"), QString(200001, QChar('x')));
+    patch.insert(QStringLiteral("new_text"), QStringLiteral("replacement"));
+    result = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("200000")));
+}
+
+void TestWorkspaceTools::approvedPatchChangesOnlyUnsavedBuffer() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/a.cpp");
+    const QString before = QStringLiteral("int value = 1;\n");
+    QVERIFY(TestUtils::writeFile(path, before.toUtf8()));
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/b.cpp"), "int other = 0;\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setAccessPolicy({QStringLiteral("src"), false, 1});
+    QJsonObject patch{{QStringLiteral("path"), QStringLiteral("src/a.cpp")},
+                      {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before.toUtf8())},
+                      {QStringLiteral("old_text"), QStringLiteral("value = 1")},
+                      {QStringLiteral("new_text"), QStringLiteral("value = 42")}};
+    QTimer::singleShot(50, &tools, [] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
+    });
+    const WorkspaceToolResult accepted = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY2(accepted.success, qPrintable(accepted.content));
+    QVERIFY(accepted.data.value(QStringLiteral("unsaved")).toBool());
+    CodeEditor* editor = tabs.findEditorByPath(path);
+    QVERIFY(editor);
+    QCOMPARE(editor->toPlainText(), QStringLiteral("int value = 42;\n"));
+    QVERIFY(editor->document()->isModified());
+    QCOMPARE(TestUtils::readFile(path), before.toUtf8());
+
+    patch.insert(QStringLiteral("path"), QStringLiteral("src/b.cpp"));
+    patch.insert(QStringLiteral("expected_sha256"), ProjectManager::computeSha256(QByteArray("int other = 0;\n")));
+    patch.insert(QStringLiteral("old_text"), QStringLiteral("other = 0"));
+    patch.insert(QStringLiteral("new_text"), QStringLiteral("other = 2"));
+    const WorkspaceToolResult limited = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY(!limited.success);
+    QVERIFY(limited.content.contains(QStringLiteral("limit")));
+}
+
+QTEST_MAIN(TestWorkspaceTools)
+#include "tst_workspacetools.moc"

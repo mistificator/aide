@@ -1,5 +1,6 @@
 // src/agent/AgentSession.cpp
 #include "AgentSession.h"
+#include "AgentContextBuilder.h"
 #include "WorkspaceTools.h"
 #include "../core/ProjectManager.h"
 #include "../ai/ContextBroker.h"
@@ -27,18 +28,11 @@ AgentSession::AgentSession(ProjectManager* projectManager,
 }
 
 QString AgentSession::clip(const QString& text, int maxChars) {
-    if (text.size() <= maxChars) return text;
-    return text.left(maxChars) + QString("\n... [%1 characters omitted from prompt; full result remains in the session log]")
-                                    .arg(text.size() - maxChars);
+    return AgentContextBuilder::clip(text, maxChars);
 }
 
 QString AgentSession::compactActionArguments(const QJsonObject& arguments) {
-    QJsonObject compact;
-    for (const QString& key : {QStringLiteral("path"), QStringLiteral("query"), QStringLiteral("start_line"),
-                               QStringLiteral("end_line"), QStringLiteral("expected_sha256")}) {
-        if (arguments.contains(key)) compact[key] = arguments[key];
-    }
-    return QString::fromUtf8(QJsonDocument(compact).toJson(QJsonDocument::Compact));
+    return AgentContextBuilder::compactActionArguments(arguments);
 }
 
 QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
@@ -88,65 +82,6 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         }
     }
     return sections.join(QStringLiteral("\n\n"));
-}
-
-QString AgentSession::buildStatePrompt(int maxDetailedEvents,
-                                       int recentExcerptChars,
-                                       int mediumExcerptChars) const {
-    QStringList lines;
-    lines.append(QStringLiteral("=== PERSISTENT TASK STATE ==="));
-    lines.append(QString("Session: %1").arg(m_sessionId));
-    lines.append(QString("Goal and constraints (pinned, never compacted): %1").arg(m_goal));
-    if (!m_activeFileRel.isEmpty()) lines.append(QString("Initially active file: %1").arg(m_activeFileRel));
-    lines.append(QString("Current step: %1 of %2").arg(m_step).arg(m_maxSteps));
-    lines.append(QString("Changed unsaved files: %1")
-                     .arg(m_changedFiles.isEmpty()
-                              ? QStringLiteral("none")
-                              : QString::fromUtf8(QJsonDocument(m_changedFiles).toJson(QJsonDocument::Compact))));
-
-    const int detailedCount = qBound(0, maxDetailedEvents, m_events.size());
-    const int oldCount = m_events.size() - detailedCount;
-    lines.append(QStringLiteral("=== COMPACT EVENT STATE (FULL RESULTS REMAIN IN THE DISK JOURNAL) ==="));
-    if (m_events.isEmpty()) {
-        lines.append(QStringLiteral("No actions yet. Start with a focused project search or inspect the active file."));
-    }
-    if (oldCount > 0) {
-        QMap<QString, int> actionCounts;
-        QStringList oldFailures;
-        for (int i = 0; i < oldCount; ++i) {
-            const AgentEvent& event = m_events[i];
-            const QString key = event.action + (event.success ? QStringLiteral(" | ok") : QStringLiteral(" | error"));
-            actionCounts[key] += 1;
-            if (!event.success && oldFailures.size() < 8) {
-                oldFailures.append(QString("Step %1 %2 %3: %4")
-                                       .arg(event.step)
-                                       .arg(event.action, compactActionArguments(event.arguments),
-                                            clip(event.result, 160)));
-            }
-        }
-        lines.append(QStringLiteral("Older events compacted: %1").arg(oldCount));
-        for (auto it = actionCounts.constBegin(); it != actionCounts.constEnd(); ++it) {
-            lines.append(QString("- %1: %2").arg(it.key()).arg(it.value()));
-        }
-        if (!oldFailures.isEmpty()) {
-            lines.append(QStringLiteral("Earlier failures to avoid repeating:"));
-            lines.append(oldFailures);
-        }
-    }
-    const int firstDetailed = oldCount;
-    for (int i = firstDetailed; i < m_events.size(); ++i) {
-        const AgentEvent& event = m_events[i];
-        const int remaining = m_events.size() - i - 1;
-        const int resultLimit = remaining < 2 ? recentExcerptChars
-                                              : (remaining < 6 ? mediumExcerptChars : 180);
-        lines.append(QString("Step %1 | %2 | %3 | %4\n%5")
-                         .arg(event.step)
-                         .arg(event.action, event.success ? QStringLiteral("ok") : QStringLiteral("error"),
-                              compactActionArguments(event.arguments), clip(event.result, resultLimit)));
-    }
-    lines.append(QStringLiteral(
-        "=== NEXT ACTION ===\nSelect exactly one JSON action now. Preserve the pinned goal and use the compact history instead of asking for information already present."));
-    return lines.join('\n');
 }
 
 void AgentSession::start(const AgentTaskRequest& request, const QString& skillsContext) {
@@ -333,20 +268,17 @@ void AgentSession::enqueueNextStep() {
     ++m_step;
     const auto cfg = ConfigManager::instance().aiConfig();
     const int requestedOutput = qMax(64, qMin(cfg.maxOutputCodeTokens, 4096));
-    struct CompactionLevel {
-        int events;
-        int recentChars;
-        int mediumChars;
-    };
-    const CompactionLevel levels[] = {{40, 5000, 1800}, {20, 5000, 1800}, {10, 5000, 1800},
-                                      {0, 5000, 1800}, {0, 2400, 900}, {0, 1200, 500}, {0, 500, 240}};
-    ContextPreparation prepared;
-    for (const auto& level : levels) {
-        prepared = ContextBroker::prepare(m_systemPrompt, {},
-                                          buildStatePrompt(level.events, level.recentChars, level.mediumChars),
-                                          cfg.contextWindow, requestedOutput);
-        if (prepared.fits) break;
-    }
+    AgentContextState state;
+    state.sessionId = m_sessionId;
+    state.goal = m_goal;
+    state.activeFileRel = m_activeFileRel;
+    state.step = m_step;
+    state.maxSteps = m_maxSteps;
+    state.changedFiles = m_changedFiles;
+    state.events = m_events;
+    const AgentContextPreparation agentContext = AgentContextBuilder::prepare(
+        m_systemPrompt, state, cfg.contextWindow, requestedOutput);
+    const ContextPreparation& prepared = agentContext.context;
     if (!prepared.fits) {
         finish(false,
                QStringLiteral("The pinned goal, project instructions, selected skills and compact agent state do not fit the %1-token context. Reduce those fixed instructions or select a larger context preset; AIDE did not truncate the goal or access constraints. Details: %2")

@@ -83,16 +83,22 @@ jobs:
               -DCMAKE_C_COMPILER=cl \
               -DCMAKE_CXX_COMPILER=cl \
               -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_TESTING=ON \
               -DCPACK_GENERATOR="${{ matrix.cpack_gen }}"
           else
             cmake -B build -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
+              -DBUILD_TESTING=ON \
               -DCPACK_GENERATOR="${{ matrix.cpack_gen }}"
           fi
 
       - name: Build AIDE
         shell: bash
         run: cmake --build build --config Release --parallel
+
+      - name: Run Qt Tests
+        shell: bash
+        run: ctest --test-dir build -C Release --output-on-failure --parallel 2
 
       - name: Package with CPack
         shell: bash

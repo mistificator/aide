@@ -1890,7 +1890,8 @@ void MainWindow::onAgentStart(const QString& goal, const QStringList& selectedSk
 
 void MainWindow::onGitReview() {
     if (!m_projectMgr->hasOpenProject() || m_projectMgr->projectMode() != ProjectMode::Code) return;
-    GitReviewDialog dialog(m_projectMgr->projectRootPath(), this);
+    GitReviewDialog dialog(m_projectMgr->projectRootPath(),
+                           ConfigManager::instance().aiBehavior().gitExecutablePath, this);
     if (dialog.exec() != QDialog::Accepted) return;
     const GitDiffResult review = dialog.reviewDiff();
     if (!review.success) {
@@ -2619,7 +2620,8 @@ void MainWindow::updateProjectModeUi() {
 void MainWindow::refreshGitAvailability() {
     m_gitRepositoryAvailable = false;
     if (!m_projectMgr || !m_projectMgr->hasOpenProject()) return;
-    GitRepository repository(m_projectMgr->projectRootPath());
+    GitRepository repository(m_projectMgr->projectRootPath(),
+                             ConfigManager::instance().aiBehavior().gitExecutablePath);
     QString error;
     m_gitRepositoryAvailable = repository.discover(&error);
     if (m_actGitReview) {

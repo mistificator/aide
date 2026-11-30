@@ -53,6 +53,11 @@ set(CMAKE_AUTOUIC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network)
 
+include(CTest)
+if(BUILD_TESTING)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+endif()
+
 if(APPLE AND TARGET WrapOpenGL::WrapOpenGL)
     get_target_property(_gl_libs WrapOpenGL::WrapOpenGL INTERFACE_LINK_LIBRARIES)
     if(_gl_libs)
@@ -127,10 +132,14 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/ai/AiTaskQueue.cpp
     src/ai/SummaryWorker.h
     src/ai/SummaryWorker.cpp
+    src/ai/SummaryChunker.h
+    src/ai/SummaryChunker.cpp
     src/agent/WorkspaceTools.h
     src/agent/WorkspaceTools.cpp
     src/agent/AgentTaskTemplates.h
     src/agent/AgentTaskTemplates.cpp
+    src/agent/AgentContextBuilder.h
+    src/agent/AgentContextBuilder.cpp
     src/agent/AgentSession.h
     src/agent/AgentSession.cpp
     src/ui/AgentDock.h
@@ -180,6 +189,10 @@ target_compile_definitions(aide PRIVATE
 
 target_include_directories(aide PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(aide PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
+
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()
 
 set_target_properties(aide PROPERTIES
     MACOSX_BUNDLE_GUI_IDENTIFIER "org.aide.editor"

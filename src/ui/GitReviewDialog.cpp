@@ -10,8 +10,10 @@
 #include <QPushButton>
 #include <QVBoxLayout>
 
-GitReviewDialog::GitReviewDialog(const QString& projectRootPath, QWidget* parent)
-    : QDialog(parent), m_repository(projectRootPath) {
+GitReviewDialog::GitReviewDialog(const QString& projectRootPath,
+                                 const QString& configuredGitExecutablePath,
+                                 QWidget* parent)
+    : QDialog(parent), m_repository(projectRootPath, configuredGitExecutablePath) {
     setWindowTitle(QStringLiteral("AI Git Change Review (Read Only)"));
     resize(980, 760);
     auto* layout = new QVBoxLayout(this);
@@ -111,26 +113,22 @@ void GitReviewDialog::reloadRepository() {
         m_targetCombo->addItem(label, commit.hash);
     }
 
-    if (commits.isEmpty() && !dirty) {
+    const GitReviewRange range = GitRepository::defaultReviewRange(dirty, commits);
+    if (!range.valid) {
         m_modeLabel->setText(QStringLiteral("The repository has no commits and no uncommitted changes to review."));
         return;
     }
-    if (dirty) {
-        const int headIndex = commits.isEmpty() ? 0 : 1;
-        m_baseCombo->setCurrentIndex(headIndex);
-        m_targetCombo->setCurrentIndex(0);
-        m_modeLabel->setText(QStringLiteral("Uncommitted changes detected. Default range: HEAD -> working tree."));
-    } else {
-        const QString parent = commits.first().parentHash;
-        int parentIndex = parent.isEmpty() ? 0 : m_baseCombo->findData(parent);
-        if (parentIndex < 0) {
-            m_baseCombo->insertItem(1, QStringLiteral("%1  (first parent of HEAD)").arg(parent.left(12)), parent);
-            parentIndex = 1;
-        }
-        m_baseCombo->setCurrentIndex(parentIndex);
-        m_targetCombo->setCurrentIndex(m_targetCombo->findData(commits.first().hash));
-        m_modeLabel->setText(QStringLiteral("Working tree is clean. Default range: first parent -> last commit."));
+    int baseIndex = m_baseCombo->findData(range.baseCommit);
+    if (baseIndex < 0) {
+        m_baseCombo->insertItem(1, QStringLiteral("%1  (first parent of HEAD)").arg(range.baseCommit.left(12)),
+                                range.baseCommit);
+        baseIndex = 1;
     }
+    m_baseCombo->setCurrentIndex(baseIndex);
+    m_targetCombo->setCurrentIndex(m_targetCombo->findData(range.targetCommit));
+    m_modeLabel->setText(dirty
+                             ? QStringLiteral("Uncommitted changes detected. Default range: HEAD -> working tree.")
+                             : QStringLiteral("Working tree is clean. Default range: first parent -> last commit."));
     loadPreview();
 }
 

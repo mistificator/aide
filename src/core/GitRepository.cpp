@@ -1,5 +1,4 @@
 #include "GitRepository.h"
-#include "ConfigManager.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -36,8 +35,9 @@ bool isSensitiveUntrackedPath(const QString& path) {
 }
 }
 
-GitRepository::GitRepository(QString projectRootPath)
-    : m_projectRootPath(QDir::cleanPath(projectRootPath)) {
+GitRepository::GitRepository(QString projectRootPath, QString configuredGitExecutablePath)
+    : m_projectRootPath(QDir::cleanPath(projectRootPath)),
+      m_configuredGitExecutablePath(configuredGitExecutablePath.trimmed()) {
 }
 
 void GitRepository::setProjectRootPath(const QString& path) {
@@ -109,6 +109,7 @@ GitRepository::CommandResult GitRepository::runGit(const QStringList& arguments,
 }
 
 bool GitRepository::discover(QString* error) {
+    if (error) error->clear();
     m_isRepository = false;
     m_repositoryRootPath.clear();
     m_gitExecutablePath.clear();
@@ -117,7 +118,7 @@ bool GitRepository::discover(QString* error) {
         return false;
     }
 
-    const QString configured = ConfigManager::instance().aiBehavior().gitExecutablePath.trimmed();
+    const QString configured = m_configuredGitExecutablePath;
     m_gitExecutablePath = configured.isEmpty()
                               ? QStandardPaths::findExecutable(QStringLiteral("git"))
                               : QDir::cleanPath(configured);
@@ -143,6 +144,7 @@ bool GitRepository::discover(QString* error) {
 }
 
 bool GitRepository::hasUncommittedChanges(QString* error) const {
+    if (error) error->clear();
     if (!m_isRepository) {
         if (error) *error = QStringLiteral("The project is not inside a Git repository.");
         return false;
@@ -158,6 +160,7 @@ bool GitRepository::hasUncommittedChanges(QString* error) const {
 }
 
 QVector<GitCommitInfo> GitRepository::recentCommits(int limit, QString* error) const {
+    if (error) error->clear();
     QVector<GitCommitInfo> commits;
     if (!m_isRepository) {
         if (error) *error = QStringLiteral("The project is not inside a Git repository.");
@@ -181,6 +184,21 @@ QVector<GitCommitInfo> GitRepository::recentCommits(int limit, QString* error) c
                         QString::fromUtf8(fields[2]), parents.section(' ', 0, 0), QString::fromUtf8(fields[4])});
     }
     return commits;
+}
+
+GitReviewRange GitRepository::defaultReviewRange(bool dirty, const QVector<GitCommitInfo>& commits) {
+    GitReviewRange range;
+    if (dirty) {
+        range.valid = true;
+        range.baseCommit = commits.isEmpty() ? emptyTreeMarker() : commits.first().hash;
+        range.targetCommit = workingTreeMarker();
+        return range;
+    }
+    if (commits.isEmpty()) return range;
+    range.valid = true;
+    range.baseCommit = commits.first().parentHash.isEmpty() ? emptyTreeMarker() : commits.first().parentHash;
+    range.targetCommit = commits.first().hash;
+    return range;
 }
 
 GitDiffResult GitRepository::failure(const QString& message) const {

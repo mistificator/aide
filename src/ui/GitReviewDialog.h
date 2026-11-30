@@ -10,7 +10,9 @@ class QPushButton;
 class GitReviewDialog : public QDialog {
     Q_OBJECT
 public:
-    explicit GitReviewDialog(const QString& projectRootPath, QWidget* parent = nullptr);
+    explicit GitReviewDialog(const QString& projectRootPath,
+                             const QString& configuredGitExecutablePath,
+                             QWidget* parent = nullptr);
     GitDiffResult reviewDiff() const { return m_reviewDiff; }
 
 private:

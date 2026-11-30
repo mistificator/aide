@@ -3,6 +3,7 @@
 #include "../core/ProjectManager.h"
 #include "../core/ConfigManager.h"
 #include "ContextBroker.h"
+#include "SummaryChunker.h"
 #include <QDir>
 #include <QFileInfo>
 #include <algorithm>
@@ -10,43 +11,6 @@
 namespace {
 constexpr const char* kRootProjectTaskKey = "__PROJECT_SUMMARY__";
 constexpr const char* kSubprojectTaskPrefix = "__PROJECT_SUMMARY__:";
-
-QVector<QString> splitSummaryContent(const QString& text, int maxChars, int overlapLines) {
-    QVector<QString> chunks;
-    const QString normalized = QString(text).replace("\r\n", "\n").replace('\r', '\n');
-    const QStringList lines = normalized.split('\n');
-    QStringList current;
-    int currentChars = 0;
-    int index = 0;
-    while (index < lines.size()) {
-        QString line = lines[index++];
-        while (line.size() > maxChars) {
-            if (!current.isEmpty()) {
-                chunks.append(current.join('\n'));
-                current.clear();
-                currentChars = 0;
-            }
-            chunks.append(line.left(maxChars));
-            line.remove(0, maxChars);
-        }
-        if (!current.isEmpty() && currentChars + line.size() + 1 > maxChars) {
-            chunks.append(current.join('\n'));
-            QStringList overlap;
-            int overlapChars = 0;
-            for (int i = current.size() - 1; i >= 0 && overlap.size() < overlapLines; --i) {
-                if (overlapChars + current[i].size() + 1 > maxChars / 5) break;
-                overlap.prepend(current[i]);
-                overlapChars += current[i].size() + 1;
-            }
-            current = overlap;
-            currentChars = overlapChars;
-        }
-        current.append(line);
-        currentChars += line.size() + 1;
-    }
-    if (!current.isEmpty()) chunks.append(current.join('\n'));
-    return chunks;
-}
 } // namespace
 
 SummaryWorker::SummaryWorker(ProjectManager* projMgr, AiTaskQueue* queue, QObject* parent)
@@ -223,19 +187,16 @@ void SummaryWorker::startChunkedSummary(const QString& key,
     const QString systemPrompt = buildSystemPromptForNode(ownerSubRel);
     const QString summaryTemplate = promptTemplate(projectSummary ? QStringLiteral("ProjectSummary")
                                                                   : QStringLiteral("FileSummary"));
-    const int safetyMargin = qBound(128, contextWindow / 20, 1024);
     const int promptOverhead = ContextBroker::estimateMessagesTokens(systemPrompt, {}, summaryTemplate) + 160;
-    const int availableForSource = contextWindow - safetyMargin - (2 * maxOutputTokens) - promptOverhead;
-    const int chunkChars = qMax(512, qMin(24000, availableForSource * 2));
-    QVector<QString> chunks = splitSummaryContent(content, chunkChars, projectSummary ? 0 : 12);
-    if (chunks.isEmpty()) return;
 
     SummaryJob job;
     job.key = key;
     job.ownerSubRel = ownerSubRel;
     job.sha256 = sha256;
     job.llmModel = ConfigManager::instance().aiConfig().llmIdentifier();
-    job.chunks = std::move(chunks);
+    job.chunks = SummaryChunker::plan(content, contextWindow, maxOutputTokens, promptOverhead,
+                                      projectSummary ? 0 : 12);
+    if (job.chunks.isEmpty()) return;
     job.maxOutputTokens = maxOutputTokens;
     job.contextWindow = contextWindow;
     job.projectSummary = projectSummary;

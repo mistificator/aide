@@ -19,9 +19,15 @@ struct GitDiffResult {
     QString error;
 };
 
+struct GitReviewRange {
+    bool valid = false;
+    QString baseCommit;
+    QString targetCommit;
+};
+
 class GitRepository {
 public:
-    explicit GitRepository(QString projectRootPath = {});
+    explicit GitRepository(QString projectRootPath = {}, QString configuredGitExecutablePath = {});
 
     void setProjectRootPath(const QString& path);
     bool discover(QString* error = nullptr);
@@ -33,6 +39,7 @@ public:
     QVector<GitCommitInfo> recentCommits(int limit = 100, QString* error = nullptr) const;
     GitDiffResult diffBetween(const QString& baseCommit, const QString& targetCommit) const;
 
+    static GitReviewRange defaultReviewRange(bool dirty, const QVector<GitCommitInfo>& commits);
     static QString workingTreeMarker() { return QStringLiteral("{working-tree}"); }
     static QString emptyTreeMarker() { return QStringLiteral("{empty-tree}"); }
 
@@ -49,6 +56,7 @@ private:
     QString displayRevision(const QString& revision) const;
 
     QString m_projectRootPath;
+    QString m_configuredGitExecutablePath;
     QString m_repositoryRootPath;
     QString m_gitExecutablePath;
     bool m_isRepository = false;

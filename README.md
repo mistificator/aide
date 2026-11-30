@@ -155,7 +155,7 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
 
 * **C++ Compiler**: C++20 compatible (`GCC 11+`, `Clang 13+`, or `MSVC 2022`).
 * **Build System**: `CMake 3.20+` and `Ninja` (recommended) or `Make`.
-* **Qt Framework**: `Qt 6.2+` (`Qt6::Core`, `Qt6::Gui`, `Qt6::Widgets`, `Qt6::Network`).
+* **Qt Framework**: `Qt 6.2+` (`Qt6::Core`, `Qt6::Gui`, `Qt6::Widgets`, `Qt6::Network`, and `Qt6::Test` when `BUILD_TESTING=ON`).
 
 ### Installing Dependencies
 
@@ -199,6 +199,19 @@ cmake --build build --config Release --parallel
 ./build/aide
 ```
 
+### Run Automated Tests
+The separate `tests/` subproject uses Qt Test and builds by default when `BUILD_TESTING=ON`. Its 19 test programs cover configuration and project storage, instructions and skills, proxy rules, model/task presets, context budgeting and compaction, chunked summaries, AI providers and streaming, task queue behavior, agent sessions, workspace search/read/patch operations, read-only Git integration, editors and tabs, syntax highlighting/downloads, and key UI helpers.
+
+AI tests use an in-process fake HTTP server on loopback for Ollama, OpenAI-compatible, and KoboldCpp-style responses, including errors, delays, and streaming. They never require an external LLM. GUI tests run with Qt's `offscreen` platform plugin, and temporary directories isolate user settings and project files.
+
+```bash
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Git integration tests are skipped if `git` is not available in `PATH`. To build only the application, configure with `-DBUILD_TESTING=OFF`.
+
 ### Generate Installers with CPack
 AIDE includes `CPack` rules for generating platform-specific installers and portable archives (`.deb` and `.tar.gz` on Linux, `NSIS .exe` and `.zip` on Windows, `.dmg` and `.tar.gz` on macOS):
 
@@ -233,6 +246,8 @@ Open **AI -> Preferences...** to configure connection profiles and local model e
 ## Storage Structure
 
 ### Global User Configuration (`~/.aide/`)
+Set the `AIDE_CONFIG_HOME` environment variable to use a different configuration directory. The automated test harness points it to a temporary directory on every run.
+
 ```text
 ~/.aide/
 ├── AGENTS.md            # Optional user-level instructions applied to AI requests

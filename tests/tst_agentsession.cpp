@@ -1,0 +1,242 @@
+#include <QtTest>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QTemporaryDir>
+#include "agent/AgentSession.h"
+#include "agent/WorkspaceTools.h"
+#include "ai/AiProvider.h"
+#include "core/ProjectManager.h"
+#include "fakellmserver.h"
+#include "testutils.h"
+
+class TestAgentSession : public QObject {
+    Q_OBJECT
+private slots:
+    void initTestCase();
+    void readThenFinalPersistsJournal();
+    void recoversFromInvalidModelResponse();
+    void detectsRepeatedActionLoop();
+    void cancelAndResumeLatest();
+    void pausesAtStepLimit();
+
+private:
+    static void configure(FakeLlmServer& server);
+    static void enqueueAction(FakeLlmServer& server, const QJsonObject& action);
+    static AgentTaskRequest request();
+    QTemporaryDir m_home;
+};
+
+void TestAgentSession::configure(FakeLlmServer& server) {
+    AiConnectionConfig config = ConfigManager::instance().aiConfig();
+    config.backend = AiBackendType::Ollama;
+    config.endpointUrl = server.baseUrl();
+    config.modelName = QStringLiteral("agent-model");
+    config.contextWindow = 8192;
+    config.maxOutputCodeTokens = 256;
+    config.timeoutSec = 5;
+    ConfigManager::instance().setAiConfig(config);
+    AiBehaviorConfig behavior = ConfigManager::instance().aiBehavior();
+    behavior.autoSummaryMode = AutoSummaryMode::None;
+    ConfigManager::instance().setAiBehavior(behavior);
+}
+
+void TestAgentSession::enqueueAction(FakeLlmServer& server, const QJsonObject& action) {
+    FakeHttpResponse response;
+    response.contentType = "application/x-ndjson";
+    response.body = QJsonDocument(QJsonObject{
+        {QStringLiteral("response"), QString::fromUtf8(QJsonDocument(action).toJson(QJsonDocument::Compact))},
+        {QStringLiteral("done_reason"), QStringLiteral("stop")}
+    }).toJson(QJsonDocument::Compact) + "\n";
+    server.enqueueResponse(response);
+}
+
+AgentTaskRequest TestAgentSession::request() {
+    AgentTaskRequest request;
+    request.goal = QStringLiteral("Inspect the implementation");
+    request.scope = QStringLiteral("src");
+    request.activeFileRel = QStringLiteral("src/main.cpp");
+    request.maxSteps = 8;
+    request.accessMode = AgentTaskAccessMode::ReadOnly;
+    return request;
+}
+
+void TestAgentSession::initTestCase() {
+    QVERIFY(m_home.isValid());
+    TestUtils::setIsolatedHome(m_home.path());
+    QVERIFY(ConfigManager::instance().initializeStorage());
+}
+
+void TestAgentSession::readThenFinalPersistsJournal() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), "int main() { return 0; }\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    project.setProjectSummary(QStringLiteral("Existing architecture"), QStringLiteral("model"));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_file")},
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("main.cpp:1 defines entry point")}});
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    QSignalSpy running(&session, &AgentSession::runningChanged);
+    queue.setLlmConnected(true);
+    session.start(request(), QStringLiteral("Selected skill instructions"));
+    QVERIFY(finished.wait(15000));
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("main.cpp:1 defines entry point"));
+    QVERIFY(!session.isRunning());
+    QCOMPARE(running.size(), 2);
+    QVERIFY(session.displayState().contains(QStringLiteral("Status: completed")));
+    QVERIFY(QFileInfo::exists(session.sessionFilePath()));
+    QVERIFY(!session.hasResumableSession());
+    QCOMPARE(server.requestCount(), 2);
+    const QJsonObject first = QJsonDocument::fromJson(server.requests().at(0).body).object();
+    QVERIFY(first.value(QStringLiteral("system")).toString().contains(QStringLiteral("Selected skill instructions")));
+    QVERIFY(first.value(QStringLiteral("system")).toString().contains(QStringLiteral("READ-ONLY")));
+    QVERIFY(first.value(QStringLiteral("system")).toString().contains(QStringLiteral("Existing architecture")));
+    const QJsonObject second = QJsonDocument::fromJson(server.requests().at(1).body).object();
+    QVERIFY(second.value(QStringLiteral("prompt")).toString().contains(QStringLiteral("int main()")));
+    const QJsonObject journal = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object();
+    QCOMPARE(journal.value(QStringLiteral("status")).toString(), QStringLiteral("completed"));
+    QCOMPARE(journal.value(QStringLiteral("events")).toArray().size(), 2);
+}
+
+void TestAgentSession::recoversFromInvalidModelResponse() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), "int main() {}\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    FakeHttpResponse invalid;
+    invalid.contentType = "application/x-ndjson";
+    invalid.body = R"({"response":"not a tool call"})" "\n";
+    server.enqueueResponse(invalid);
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("answer"), QStringLiteral("Recovered answer")}}}});
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    queue.setLlmConnected(true);
+    session.start(request());
+    QVERIFY(finished.wait(15000));
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("Recovered answer"));
+    const QJsonArray events = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object()
+                                  .value(QStringLiteral("events")).toArray();
+    QCOMPARE(events.size(), 2);
+    QCOMPARE(events.first().toObject().value(QStringLiteral("action")).toString(), QStringLiteral("invalid_response"));
+    QVERIFY(!events.first().toObject().value(QStringLiteral("success")).toBool());
+}
+
+void TestAgentSession::detectsRepeatedActionLoop() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), "int main() {}\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    const QJsonObject read{{QStringLiteral("action"), QStringLiteral("read_file")},
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}}};
+    enqueueAction(server, read);
+    enqueueAction(server, read);
+    enqueueAction(server, read);
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    queue.setLlmConnected(true);
+    session.start(request());
+    QVERIFY(finished.wait(15000));
+    QVERIFY(!finished.first().at(0).toBool());
+    QVERIFY(finished.first().at(1).toString().contains(QStringLiteral("repeated-action loop")));
+    QCOMPARE(server.requestCount(), 3);
+    QVERIFY(session.hasResumableSession());
+    QVERIFY(session.displayState().contains(QStringLiteral("Status: error")));
+}
+
+void TestAgentSession::cancelAndResumeLatest() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), "int main() {}\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    FakeHttpResponse delayed;
+    delayed.delayMs = 2000;
+    delayed.contentType = "application/x-ndjson";
+    delayed.body = R"({"response":"too late"})" "\n";
+    server.enqueueResponse(delayed);
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Resumed result")}});
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    queue.setLlmConnected(true);
+    session.start(request());
+    QVERIFY(TestUtils::waitUntil([&] { return queue.isProcessing(); }));
+    const QString originalPath = session.sessionFilePath();
+    session.cancel();
+    QVERIFY(!session.isRunning());
+    QVERIFY(session.hasResumableSession());
+    QCOMPARE(finished.size(), 1);
+    QVERIFY(!finished.first().at(0).toBool());
+    QVERIFY(session.displayState().contains(QStringLiteral("cancelled")));
+
+    AgentSession resumed(&project, &queue, &tools);
+    QSignalSpy resumedFinished(&resumed, &AgentSession::finished);
+    QVERIFY(resumed.resumeLatest());
+    QCOMPARE(resumed.sessionFilePath(), originalPath);
+    QVERIFY(resumedFinished.wait(10000));
+    QVERIFY(resumedFinished.first().at(0).toBool());
+    QCOMPARE(resumedFinished.first().at(1).toString(), QStringLiteral("Resumed result"));
+    QVERIFY(!resumed.hasResumableSession());
+}
+
+void TestAgentSession::pausesAtStepLimit() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), "int main() {}\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_file")},
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}}});
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    AgentTaskRequest limited = request();
+    limited.maxSteps = 1;
+    queue.setLlmConnected(true);
+    session.start(limited);
+    QVERIFY(finished.wait(10000));
+    QVERIFY(!finished.first().at(0).toBool());
+    QVERIFY(finished.first().at(1).toString().contains(QStringLiteral("1-step limit")));
+    QVERIFY(session.displayState().contains(QStringLiteral("Status: paused")));
+    QVERIFY(session.hasResumableSession());
+}
+
+QTEST_GUILESS_MAIN(TestAgentSession)
+#include "tst_agentsession.moc"

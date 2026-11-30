@@ -7,19 +7,11 @@
 #include <QVector>
 #include "../ai/AiTaskQueue.h"
 #include "AgentTaskTemplates.h"
+#include "AgentContextBuilder.h"
 
 class ProjectManager;
 class WorkspaceTools;
 struct WorkspaceToolResult;
-
-struct AgentEvent {
-    int step = 0;
-    QString action;
-    QJsonObject arguments;
-    QString result;
-    bool success = false;
-    QDateTime timestamp;
-};
 
 class AgentSession : public QObject {
     Q_OBJECT
@@ -56,9 +48,6 @@ private:
     void appendEvent(const AgentEvent& event);
     void processModelResponse(const QString& response);
     QString buildSystemPrompt(const QString& skillsContext) const;
-    QString buildStatePrompt(int maxDetailedEvents = 40,
-                             int recentExcerptChars = 5000,
-                             int mediumExcerptChars = 1800) const;
     QString sessionDirectory() const;
     QString latestSessionFile() const;
     bool saveSession();

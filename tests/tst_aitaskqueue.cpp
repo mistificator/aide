@@ -1,0 +1,224 @@
+#include <QtTest>
+#include <QTemporaryDir>
+#include "ai/AiProvider.h"
+#include "ai/AiTaskQueue.h"
+#include "fakellmserver.h"
+#include "testutils.h"
+
+Q_DECLARE_METATYPE(AiTask)
+
+class TestAiTaskQueue : public QObject {
+    Q_OBJECT
+private slots:
+    void init();
+    void disconnectedQueueDefaultsAndCancellation();
+    void backgroundCoalescingAndBatchCancellation();
+    void priorityAndRealProviderIntegration();
+    void contextFailureDoesNotBlockNextTask();
+    void activeCancellationContinuesQueue();
+    void editorTaskLifecycle();
+
+private:
+    static AiTask task(const QString& id, TaskPriority priority = TaskPriority::High_UserAction);
+    static void configureServer(FakeLlmServer& server);
+};
+
+AiTask TestAiTaskQueue::task(const QString& id, TaskPriority priority) {
+    AiTask result;
+    result.taskId = id;
+    result.priority = priority;
+    result.targetType = priority == TaskPriority::Low_BackgroundSummary
+                            ? TaskTargetType::FileSummary : TaskTargetType::AgentStep;
+    result.filePath = QStringLiteral("src/") + id + QStringLiteral(".cpp");
+    result.userPrompt = QStringLiteral("Prompt for ") + id;
+    result.stream = false;
+    result.maxOutputTokens = 128;
+    result.contextWindow = 4096;
+    return result;
+}
+
+void TestAiTaskQueue::configureServer(FakeLlmServer& server) {
+    AiConnectionConfig config = ConfigManager::instance().aiConfig();
+    config.backend = AiBackendType::Ollama;
+    config.endpointUrl = server.baseUrl();
+    config.modelName = QStringLiteral("queue-model");
+    config.contextWindow = 4096;
+    config.maxOutputCodeTokens = 256;
+    config.maxOutputSummaryTokens = 96;
+    config.timeoutSec = 5;
+    ConfigManager::instance().setAiConfig(config);
+}
+
+void TestAiTaskQueue::init() {
+    qRegisterMetaType<AiTask>();
+    static QTemporaryDir home;
+    QVERIFY(home.isValid());
+    TestUtils::setIsolatedHome(home.path());
+    AiBehaviorConfig behavior = ConfigManager::instance().aiBehavior();
+    behavior.autoSummaryMode = AutoSummaryMode::None;
+    ConfigManager::instance().setAiBehavior(behavior);
+}
+
+void TestAiTaskQueue::disconnectedQueueDefaultsAndCancellation() {
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    CodeEditor editor;
+    QVERIFY(!queue.isLlmConnected());
+    AiTask input = task(QString());
+    input.targetType = TaskTargetType::ModifyEditorCode;
+    input.targetEditor = &editor;
+    input.llmModel.clear();
+    input.maxOutputTokens = 0;
+    input.contextWindow = 0;
+    const QString id = queue.enqueueTask(input);
+    QVERIFY(!id.isEmpty());
+    QVERIFY(editor.isAiBusy());
+    QCOMPARE(queue.highQueueTasks().size(), 1);
+    const AiTask prepared = queue.highQueueTasks().first();
+    QCOMPARE(prepared.llmModel, ConfigManager::instance().aiConfig().llmIdentifier());
+    QCOMPARE(prepared.maxOutputTokens, ConfigManager::instance().aiConfig().maxOutputCodeTokens);
+    QCOMPARE(prepared.contextWindow, ConfigManager::instance().aiConfig().contextWindow);
+    QVERIFY(prepared.expectedTokens > 0);
+    QVERIFY(queue.hasPendingOrActiveTask(input.targetType, input.filePath.toUpper()));
+    QSignalSpy cancelled(&queue, &AiTaskQueue::taskCancelled);
+    queue.cancelTaskById(id);
+    QCOMPARE(cancelled.size(), 1);
+    QVERIFY(!editor.isAiBusy());
+    QVERIFY(queue.isIdle());
+}
+
+void TestAiTaskQueue::backgroundCoalescingAndBatchCancellation() {
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    AiTask first = task(QStringLiteral("first"), TaskPriority::Low_BackgroundSummary);
+    first.filePath = QStringLiteral("SRC/File.cpp");
+    first.fileSha256 = QStringLiteral("old-sha");
+    first.userPrompt = QStringLiteral("Old prompt");
+    const QString firstId = queue.enqueueTask(first);
+    AiTask replacement = first;
+    replacement.taskId.clear();
+    replacement.filePath = QStringLiteral("src/file.CPP");
+    replacement.fileSha256 = QStringLiteral("new-sha");
+    replacement.userPrompt = QStringLiteral("New prompt");
+    QCOMPARE(queue.enqueueTask(replacement), firstId);
+    QCOMPARE(queue.lowQueueTasks().size(), 1);
+    QCOMPARE(queue.lowQueueTasks().first().fileSha256, QStringLiteral("new-sha"));
+    QCOMPARE(queue.lowQueueTasks().first().userPrompt, QStringLiteral("New prompt"));
+
+    AiTask other = task(QStringLiteral("other"), TaskPriority::Low_BackgroundSummary);
+    queue.enqueueTasksBatch({replacement, other});
+    QCOMPARE(queue.lowQueueTasks().size(), 2);
+    QVERIFY(queue.hasPendingOrActiveTask(TaskTargetType::FileSummary, QStringLiteral("SRC/FILE.cpp")));
+    QSignalSpy cancelled(&queue, &AiTaskQueue::taskCancelled);
+    queue.cancelAllBackgroundTasks();
+    QCOMPARE(cancelled.size(), 2);
+    QVERIFY(queue.isIdle());
+}
+
+void TestAiTaskQueue::priorityAndRealProviderIntegration() {
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configureServer(server);
+    for (const char* answer : {"high", "low"}) {
+        server.enqueueJson({{QStringLiteral("response"), QString::fromLatin1(answer)}});
+    }
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    QSignalSpy started(&queue, &AiTaskQueue::taskStarted);
+    QSignalSpy completed(&queue, &AiTaskQueue::taskCompleted);
+    queue.enqueueTask(task(QStringLiteral("low"), TaskPriority::Low_BackgroundSummary));
+    queue.enqueueTask(task(QStringLiteral("high")));
+    QCOMPARE(queue.batchTotalCount(), 2);
+    queue.setLlmConnected(true);
+    QVERIFY(TestUtils::waitUntil([&] { return completed.size() == 2 && queue.isIdle(); }));
+    QCOMPARE(started.size(), 2);
+    QCOMPARE(started[0].at(0).value<AiTask>().taskId, QStringLiteral("high"));
+    QCOMPARE(started[1].at(0).value<AiTask>().taskId, QStringLiteral("low"));
+    QCOMPARE(completed[0].at(1).toString(), QStringLiteral("high"));
+    QCOMPARE(completed[1].at(1).toString(), QStringLiteral("low"));
+    QCOMPARE(queue.batchCompletedCount(), 2);
+    QCOMPARE(server.requestCount(QStringLiteral("/api/generate")), 2);
+    QVERIFY(queue.totalBatchElapsedMs() >= 0);
+    queue.setLlmConnected(false);
+    QVERIFY(!queue.isLlmConnected());
+}
+
+void TestAiTaskQueue::contextFailureDoesNotBlockNextTask() {
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configureServer(server);
+    server.enqueueJson({{QStringLiteral("response"), QStringLiteral("success")}});
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    QSignalSpy failed(&queue, &AiTaskQueue::taskFailed);
+    QSignalSpy completed(&queue, &AiTaskQueue::taskCompleted);
+    AiTask oversized = task(QStringLiteral("oversized"));
+    oversized.contextWindow = 512;
+    oversized.maxOutputTokens = 128;
+    oversized.userPrompt = QString(10000, QChar('x'));
+    queue.enqueueTask(oversized);
+    queue.enqueueTask(task(QStringLiteral("valid")));
+    queue.setLlmConnected(true);
+    QVERIFY(TestUtils::waitUntil([&] { return !completed.isEmpty() && queue.isIdle(); }));
+    QCOMPARE(failed.size(), 1);
+    QCOMPARE(failed.first().at(0).value<AiTask>().taskId, QStringLiteral("oversized"));
+    QVERIFY(failed.first().at(1).toString().contains(QStringLiteral("do not fit")));
+    QCOMPARE(completed.first().at(0).value<AiTask>().taskId, QStringLiteral("valid"));
+    QCOMPARE(server.requestCount(), 1);
+}
+
+void TestAiTaskQueue::activeCancellationContinuesQueue() {
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configureServer(server);
+    FakeHttpResponse delayed;
+    delayed.delayMs = 2000;
+    delayed.body = R"({"response":"late"})";
+    server.enqueueResponse(delayed);
+    server.enqueueJson({{QStringLiteral("response"), QStringLiteral("next result")}});
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    QSignalSpy started(&queue, &AiTaskQueue::taskStarted);
+    QSignalSpy cancelled(&queue, &AiTaskQueue::taskCancelled);
+    QSignalSpy completed(&queue, &AiTaskQueue::taskCompleted);
+    queue.enqueueTask(task(QStringLiteral("active")));
+    queue.enqueueTask(task(QStringLiteral("next")));
+    queue.setLlmConnected(true);
+    QVERIFY(TestUtils::waitUntil([&] {
+        return queue.isProcessing() && queue.currentTask().taskId == QStringLiteral("active") &&
+               server.requestCount() == 1;
+    }));
+    queue.cancelTaskById(QStringLiteral("active"));
+    QVERIFY(TestUtils::waitUntil([&] { return !completed.isEmpty() && queue.isIdle(); }));
+    QCOMPARE(cancelled.size(), 1);
+    QCOMPARE(cancelled.first().at(0).value<AiTask>().taskId, QStringLiteral("active"));
+    QCOMPARE(completed.first().at(0).value<AiTask>().taskId, QStringLiteral("next"));
+    QCOMPARE(completed.first().at(1).toString(), QStringLiteral("next result"));
+    QCOMPARE(started.size(), 2);
+}
+
+void TestAiTaskQueue::editorTaskLifecycle() {
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configureServer(server);
+    server.enqueueJson({{QStringLiteral("response"), QStringLiteral("int updated = 2;\n")}});
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    CodeEditor editor;
+    editor.setPlainText(QStringLiteral("int original = 1;\n"));
+    QSignalSpy started(&queue, &AiTaskQueue::taskStarted);
+    QSignalSpy completed(&queue, &AiTaskQueue::taskCompleted);
+    AiTask editTask = task(QStringLiteral("edit"));
+    editTask.targetType = TaskTargetType::ModifyEditorCode;
+    editTask.targetEditor = &editor;
+    queue.enqueueTask(editTask);
+    queue.setLlmConnected(true);
+    QVERIFY(TestUtils::waitUntil([&] { return !completed.isEmpty() && queue.isIdle(); }));
+    QCOMPARE(started.size(), 1);
+    QCOMPARE(editor.toPlainText(), QStringLiteral("int updated = 2;"));
+    QVERIFY(!editor.isAiBusy());
+    QVERIFY(editor.document()->isModified());
+}
+
+QTEST_MAIN(TestAiTaskQueue)
+#include "tst_aitaskqueue.moc"
