@@ -63,9 +63,12 @@ void AiTaskQueue::prepareTaskDefaults(AiTask& task) const {
         task.llmModel = cfg.llmIdentifier();
     }
     if (task.maxOutputTokens <= 0) {
-        const bool isSum = (task.targetType == TaskTargetType::FileSummary ||
-                            task.targetType == TaskTargetType::ProjectSummary);
-        task.maxOutputTokens = isSum ? cfg.maxOutputSummaryTokens : cfg.maxOutputCodeTokens;
+        const bool isSummary = (task.targetType == TaskTargetType::FileSummary ||
+                                task.targetType == TaskTargetType::ProjectSummary);
+        task.maxOutputTokens = isSummary ? cfg.maxOutputSummaryTokens
+                                         : (task.targetType == TaskTargetType::AgentStep
+                                                ? cfg.maxOutputAgentTokens
+                                                : cfg.maxOutputCodeTokens);
     }
     if (task.contextWindow <= 0) {
         task.contextWindow = cfg.contextWindow;
@@ -486,7 +489,10 @@ void AiTaskQueue::processNext() {
                             m_currentTask.stream,
                             cfg,
                             m_currentTask.maxOutputTokens,
-                            m_currentTask.conversationHistory);
+                            m_currentTask.conversationHistory,
+                            m_currentTask.targetType == TaskTargetType::AgentStep ||
+                                m_currentTask.targetType == TaskTargetType::FileSummary ||
+                                m_currentTask.targetType == TaskTargetType::ProjectSummary);
 }
 
 void AiTaskQueue::onProviderChunk(const QString& taskId, const QString& chunk) {
@@ -517,9 +523,12 @@ void AiTaskQueue::onProviderTimedOut(const QString& taskId) {
     onProviderError(taskId, QStringLiteral("Request timed out."));
 }
 
-void AiTaskQueue::onProviderFinished(const QString& taskId, const QString& fullText) {
+void AiTaskQueue::onProviderFinished(const QString& taskId, const QString& fullText,
+                                     bool responseTruncated, const QString& finishReason) {
     if (!m_isProcessing || m_currentTask.taskId != taskId) return;
     AiTask finished = m_currentTask;
+    finished.responseTruncated = responseTruncated;
+    finished.finishReason = finishReason;
     m_isProcessing = false;
     ++m_batchCompletedCount;
 
@@ -531,7 +540,10 @@ void AiTaskQueue::onProviderFinished(const QString& taskId, const QString& fullT
         }
     }
 
-    emit taskCompleted(finished, fullText.trimmed());
+    const QString completedText = finished.targetType == TaskTargetType::AgentStep
+                                      ? fullText
+                                      : fullText.trimmed();
+    emit taskCompleted(finished, completedText);
     finalizeBatchTimerIfIdle();
     emitStatus();
     processNext();

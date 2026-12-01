@@ -1,15 +1,29 @@
 #include <QtTest>
 #include <QSet>
+#include <QTemporaryDir>
 #include "agent/AgentTaskTemplates.h"
+#include "core/ConfigManager.h"
+#include "testutils.h"
 
 class TestTaskTemplates : public QObject {
     Q_OBJECT
 private slots:
+    void initTestCase();
     void catalogHasUniqueKnownTemplates();
     void readOnlyGoalPreservesTaskContract();
     void editGoalEnforcesDiffAndFileLimit();
     void unknownTemplateFallsBackToExplore();
+    void customWorkflowComesFromPreferences();
+
+private:
+    QTemporaryDir m_home;
 };
+
+void TestTaskTemplates::initTestCase() {
+    QVERIFY(m_home.isValid());
+    TestUtils::setIsolatedHome(m_home.path());
+    QVERIFY(ConfigManager::instance().initializeStorage());
+}
 
 void TestTaskTemplates::catalogHasUniqueKnownTemplates() {
     const QVector<AgentTaskTemplate> templates = AgentTaskTemplates::all();
@@ -67,6 +81,18 @@ void TestTaskTemplates::unknownTemplateFallsBackToExplore() {
     const QString goal = AgentTaskTemplates::buildGoal(request);
     QVERIFY(goal.startsWith(QStringLiteral("TASK TYPE: Explore Project")));
     QCOMPARE(AgentTaskTemplates::accessModeName(AgentTaskAccessMode::ReadOnly), QStringLiteral("Read only"));
+}
+
+void TestTaskTemplates::customWorkflowComesFromPreferences() {
+    ConfigManager& config = ConfigManager::instance();
+    config.setPromptTemplates({{QStringLiteral("AgentFixBug"), QStringLiteral("Custom focused fix workflow")}});
+    AgentTaskRequest request;
+    request.taskType = QStringLiteral("fix");
+    request.goal = QStringLiteral("Fix the regression");
+    const QString goal = AgentTaskTemplates::buildGoal(request);
+    QVERIFY(goal.contains(QStringLiteral("WORKFLOW:\nCustom focused fix workflow")));
+    QCOMPARE(AgentTaskTemplates::promptKeyForTaskType(request.taskType), QStringLiteral("AgentFixBug"));
+    config.setPromptTemplates({});
 }
 
 QTEST_GUILESS_MAIN(TestTaskTemplates)

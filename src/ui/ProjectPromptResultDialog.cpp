@@ -35,7 +35,8 @@ ProjectPromptResultDialog::ProjectPromptResultDialog(const QString& promptTitle,
                                                      const QString& taskId,
                                                      const QString& systemPrompt,
                                                      const QString& initialUserPrompt,
-                                                     QWidget* parent)
+                                                     QWidget* parent,
+                                                     bool allowFollowUp)
     : QWidget(parent, Qt::Window | Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint),
     m_viewerMode(MarkdownViewerMode::ProjectPromptResult),
     m_subMode(MarkdownDisplaySubMode::ExtendedCodeView),
@@ -43,6 +44,7 @@ ProjectPromptResultDialog::ProjectPromptResultDialog(const QString& promptTitle,
     m_taskId(taskId),
     m_systemPrompt(systemPrompt),
     m_currentTurnUserPrompt(initialUserPrompt),
+    m_allowFollowUp(allowFollowUp),
     m_isStreaming(true) {
     setAttribute(Qt::WA_DeleteOnClose);
     refreshProjectFilesIndex();
@@ -294,6 +296,7 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
 
     followUpLay->addWidget(m_followUpEdit, 1);
     followUpLay->addWidget(m_sendFollowUpBtn);
+    m_followUpBox->setVisible(m_allowFollowUp);
     mainLay->addWidget(m_followUpBox);
 
     connect(m_continueGenBtn, &QPushButton::clicked, this, &ProjectPromptResultDialog::onContinueCutOffClicked);
@@ -467,6 +470,7 @@ QString ProjectPromptResultDialog::resolveExistingProjectFile(const QString& sug
 void ProjectPromptResultDialog::beginFollowUpStream(const QString& newTaskId,
                                                     const QString& displayFollowUp,
                                                     bool seamlessAppend) {
+    if (!m_allowFollowUp) return;
     m_taskId = newTaskId;
     m_isStreaming = true;
     m_followStreamScroll = true;
@@ -517,9 +521,10 @@ void ProjectPromptResultDialog::finalizeResponse(const QString& fullMarkdownText
 
     m_rawView->setReadOnly(m_viewerMode == MarkdownViewerMode::MarkdownDocumentViewer);
     m_cancelBtn->hide();
-    m_continueGenBtn->show();
-    m_followUpEdit->setEnabled(true);
-    m_sendFollowUpBtn->setEnabled(true);
+    m_continueGenBtn->setVisible(m_allowFollowUp);
+    m_followUpEdit->setEnabled(m_allowFollowUp);
+    m_sendFollowUpBtn->setEnabled(m_allowFollowUp);
+    m_followUpBox->setVisible(m_allowFollowUp);
     renderMarkdownView(false);
     parseCodeSnippetsFromMarkdown();
 
@@ -542,9 +547,10 @@ void ProjectPromptResultDialog::markFailedOrCancelled(const QString& message) {
 
     m_rawView->setReadOnly(m_viewerMode == MarkdownViewerMode::MarkdownDocumentViewer);
     m_cancelBtn->hide();
-    m_continueGenBtn->setVisible(!m_markdownText.trimmed().isEmpty());
-    m_followUpEdit->setEnabled(true);
-    m_sendFollowUpBtn->setEnabled(true);
+    m_continueGenBtn->setVisible(m_allowFollowUp && !m_markdownText.trimmed().isEmpty());
+    m_followUpEdit->setEnabled(m_allowFollowUp);
+    m_sendFollowUpBtn->setEnabled(m_allowFollowUp);
+    m_followUpBox->setVisible(m_allowFollowUp);
     m_statusLabel->setStyleSheet("color: #ff5555; font-weight: bold;");
     m_statusLabel->setText(message);
     renderMarkdownView(false);
@@ -617,7 +623,7 @@ void ProjectPromptResultDialog::onOpenFullMarkdownInEditor() {
 }
 
 void ProjectPromptResultDialog::onContinueCutOffClicked() {
-    if (m_isStreaming) return;
+    if (m_isStreaming || !m_allowFollowUp) return;
     QString contPrompt = QStringLiteral(
         "Continue generating the response from the exact line/character where you stopped. "
         "Do NOT repeat already generated text or headings.");
@@ -626,7 +632,7 @@ void ProjectPromptResultDialog::onContinueCutOffClicked() {
 }
 
 void ProjectPromptResultDialog::onSendFollowUpClicked() {
-    if (m_isStreaming) return;
+    if (m_isStreaming || !m_allowFollowUp) return;
     QString followUp = m_followUpEdit->toPlainText().trimmed();
     if (followUp.isEmpty()) {
         onContinueCutOffClicked();

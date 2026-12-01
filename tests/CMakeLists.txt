@@ -66,7 +66,9 @@ aide_add_qt_test(tst_modelpresets
 aide_add_qt_test(tst_tasktemplates
     tst_tasktemplates.cpp
     "${CMAKE_SOURCE_DIR}/src/agent/AgentTaskTemplates.cpp"
+    ${AIDE_CONFIG_TEST_SOURCES}
 )
+target_link_libraries(tst_tasktemplates PRIVATE Qt6::Gui Qt6::Widgets)
 
 aide_add_qt_test(tst_summarychunker
     tst_summarychunker.cpp
@@ -162,5 +164,8 @@ target_link_libraries(tst_syntax PRIVATE aide_test_support)
 
 aide_add_qt_test(tst_uihelpers
     tst_uihelpers.cpp
+    "${CMAKE_SOURCE_DIR}/src/ui/AppIcon.cpp"
+    "${CMAKE_SOURCE_DIR}/src/ui/AgentDock.cpp"
+    "${CMAKE_SOURCE_DIR}/src/ui/PromptHistoryDock.cpp"
 )
 target_link_libraries(tst_uihelpers PRIVATE aide_test_support)

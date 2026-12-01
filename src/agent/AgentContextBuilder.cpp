@@ -74,6 +74,10 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
     }
     lines.append(QStringLiteral(
         "=== NEXT ACTION ===\nSelect exactly one JSON action now. Preserve the pinned goal and use the compact history instead of asking for information already present."));
+    if (state.step >= state.maxSteps) {
+        lines.append(QStringLiteral(
+            "FINAL STEP: return the final action now with a useful result. Summarize verified findings, approved unsaved edits and any remaining work. Do not call another tool."));
+    }
     return lines.join('\n');
 }
 

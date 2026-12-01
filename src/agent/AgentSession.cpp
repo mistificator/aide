@@ -51,6 +51,7 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         "{\"action\":\"final\",\"answer\":\"concise final report with files and line references\"}\n"
         "Rules: use project-relative paths only. Search before reading broadly. Read at most 400 lines per call. "
         "The outline is heuristic, so read exact source before editing. apply_patch requires the current SHA256 returned by read_file and a unique old_text fragment. "
+        "Never return partial JSON; complete the entire action within the response. "
         "A patch is shown to the user as a diff and applied only to an unsaved editor buffer; never claim it was saved to disk. "
         "Do not request terminal, shell, build, test, MCP or external tools. The user performs build and test validation. "
         "Do not repeat an action that already returned the needed information. Finish with final when the goal is satisfied or explain the concrete blocker."));
@@ -59,6 +60,7 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
     if (m_accessMode == AgentTaskAccessMode::EditWithDiffApproval) {
         sections.append(QStringLiteral(
             "EDIT ACTION: {\"action\":\"apply_patch\",\"arguments\":{\"path\":\"relative/file.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"unique exact fragment\",\"new_text\":\"complete replacement fragment\"}}\n"
+            "Use the smallest unique contiguous old_text fragment; never resend the whole file or a large function. Split broad refactoring into several small patch actions. "
             "You may modify at most %1 unique file(s). Every patch requires separate user diff approval and changes only an unsaved buffer.")
             .arg(m_maxChangedFiles));
     } else {
@@ -258,16 +260,38 @@ bool AgentSession::resumeLatest() {
     return true;
 }
 
+QString AgentSession::progressReport(const QString& reason) const {
+    QStringList lines{reason, QString("Completed model steps: %1.").arg(m_step)};
+    if (m_changedFiles.isEmpty()) {
+        lines.append(QStringLiteral("Approved file changes: none."));
+    } else {
+        QStringList paths;
+        for (const auto& value : m_changedFiles) paths.append(value.toObject()["path"].toString());
+        lines.append(QStringLiteral("Approved changes remain in unsaved editor buffers:\n- ") + paths.join(QStringLiteral("\n- ")));
+    }
+    for (int i = m_events.size() - 1; i >= 0; --i) {
+        const AgentEvent& event = m_events[i];
+        if (!event.success || event.action == QStringLiteral("invalid_response") ||
+            event.action == QStringLiteral("truncated_response")) continue;
+        lines.append(QString("Last verified activity: %1 %2\n%3")
+                         .arg(event.action, compactActionArguments(event.arguments), clip(event.result, 1200)));
+        break;
+    }
+    lines.append(QStringLiteral("The task is not complete. Use Resume to continue from this journal; no unapproved changes were applied."));
+    return lines.join(QStringLiteral("\n\n"));
+}
+
 void AgentSession::enqueueNextStep() {
     if (!m_running) return;
+    m_jsonContinuationAttempted = false;
     if (m_step >= m_maxSteps) {
-        finish(false, QString("Agent reached the %1-step limit. Resume the session to continue with the preserved state.").arg(m_maxSteps),
+        finish(false, progressReport(QString("Agent reached the %1-step limit before producing a final result.").arg(m_maxSteps)),
                QStringLiteral("paused"));
         return;
     }
     ++m_step;
     const auto cfg = ConfigManager::instance().aiConfig();
-    const int requestedOutput = qMax(64, qMin(cfg.maxOutputCodeTokens, 4096));
+    const int requestedOutput = qMax(64, cfg.maxOutputAgentTokens);
     AgentContextState state;
     state.sessionId = m_sessionId;
     state.goal = m_goal;
@@ -314,7 +338,25 @@ void AgentSession::onTaskStarted(const AiTask& task) {
 void AgentSession::onTaskCompleted(const AiTask& task, const QString& resultText) {
     if (task.taskId != m_currentTaskId || !m_running) return;
     m_currentTaskId.clear();
-    processModelResponse(resultText);
+    const QString fullResponse = task.appendToPreviousOutput && !task.previousOutput.isEmpty()
+                                     ? task.previousOutput + resultText
+                                     : resultText;
+    if (task.responseTruncated) {
+        ++m_invalidResponses;
+        appendEvent({m_step, QStringLiteral("truncated_response"), {},
+                     QString("The model reached its output limit (%1) before completing the JSON action. Return one complete, compact JSON action with no commentary. Keep patches small. Partial response: %2")
+                         .arg(task.finishReason.isEmpty() ? QStringLiteral("length") : task.finishReason,
+                              clip(fullResponse, 1200)),
+                     false, QDateTime::currentDateTimeUtc()});
+        if (m_invalidResponses >= 3) {
+            finish(false, progressReport(QStringLiteral("The model repeatedly reached its output limit without returning a complete action.")),
+                   QStringLiteral("error"));
+        } else {
+            QTimer::singleShot(0, this, &AgentSession::enqueueNextStep);
+        }
+        return;
+    }
+    processModelResponse(fullResponse, task);
 }
 
 void AgentSession::onTaskFailed(const AiTask& task, const QString& errorText) {
@@ -329,7 +371,7 @@ void AgentSession::onTaskCancelled(const AiTask& task) {
     if (m_running) finish(false, QStringLiteral("Agent session cancelled."), QStringLiteral("cancelled"));
 }
 
-void AgentSession::processModelResponse(const QString& response) {
+void AgentSession::processModelResponse(const QString& response, const AiTask& task) {
     QString text = response.trimmed();
     if (text.startsWith(QStringLiteral("```"))) {
         const int newline = text.indexOf('\n');
@@ -342,8 +384,16 @@ void AgentSession::processModelResponse(const QString& response) {
     const int objectEnd = text.lastIndexOf('}');
     QJsonParseError parseError;
     QJsonObject object;
-    if (objectStart >= 0 && objectEnd > objectStart) {
-        object = QJsonDocument::fromJson(text.mid(objectStart, objectEnd - objectStart + 1).toUtf8(), &parseError).object();
+    if (objectStart >= 0) {
+        const int length = objectEnd > objectStart ? objectEnd - objectStart + 1 : -1;
+        object = QJsonDocument::fromJson(text.mid(objectStart, length).toUtf8(), &parseError).object();
+    }
+    const bool incompleteJson = parseError.error == QJsonParseError::UnterminatedObject ||
+                                parseError.error == QJsonParseError::UnterminatedArray ||
+                                parseError.error == QJsonParseError::UnterminatedString;
+    if (incompleteJson && objectStart >= 0 && !m_jsonContinuationAttempted) {
+        enqueueIncompleteJsonContinuation(task, response);
+        return;
     }
     const QString action = object["action"].toString().trimmed();
     const QJsonObject arguments = object["arguments"].toObject();
@@ -390,6 +440,25 @@ void AgentSession::processModelResponse(const QString& response) {
     m_pendingToolRequestId = QString("%1:%2").arg(m_sessionId).arg(m_step);
     emit traceAppended(QString("Step %1: %2 %3").arg(m_step).arg(action, compactActionArguments(arguments)));
     m_tools->execute(m_pendingToolRequestId, action, arguments);
+}
+
+void AgentSession::enqueueIncompleteJsonContinuation(const AiTask& previousTask, const QString& partialResponse) {
+    m_jsonContinuationAttempted = true;
+    AiTask task = previousTask;
+    task.taskId.clear();
+    task.responseTruncated = false;
+    task.finishReason.clear();
+    task.contextReport.clear();
+    task.conversationHistory.append({QStringLiteral("user"), previousTask.userPrompt});
+    task.conversationHistory.append({QStringLiteral("assistant"), partialResponse});
+    task.userPrompt = QStringLiteral(
+        "The previous assistant response ended with incomplete JSON. Return only the missing remainder, starting at the exact stopping point, "
+        "so that concatenating it with the previous response produces one complete valid JSON action. Do not repeat earlier text and do not add Markdown or explanations.");
+    task.isContinuation = true;
+    task.appendToPreviousOutput = true;
+    task.previousOutput = partialResponse;
+    m_currentTaskId = m_taskQueue->enqueueTask(task);
+    emit traceAppended(QString("Step %1 returned incomplete JSON; requesting one continuation.").arg(m_step));
 }
 
 void AgentSession::appendEvent(const AgentEvent& event) {
@@ -453,23 +522,31 @@ void AgentSession::cancel() {
 
 QString AgentSession::displayState() const {
     if (m_sessionId.isEmpty()) return QStringLiteral("No agent session.");
-    QStringList lines{
-        QString("Session: %1").arg(m_sessionId),
-        QString("Status: %1 | Step: %2/%3").arg(m_status).arg(m_step).arg(m_maxSteps),
-        QString("Goal: %1").arg(m_goal),
-        QString("Journal: %1").arg(m_sessionFilePath)
-    };
-    if (!m_changedFiles.isEmpty()) {
-        lines.append(QStringLiteral("Changed unsaved files:"));
-        for (const auto& value : m_changedFiles) {
-            const QJsonObject file = value.toObject();
-            lines.append(QString("- %1 | %2 -> %3")
-                             .arg(file["path"].toString(), file["sha256_before"].toString(), file["sha256_after"].toString()));
-        }
+    QStringList lines;
+    if (!m_finalAnswer.isEmpty()) {
+        lines.append(QStringLiteral("RESULT\n") + m_finalAnswer);
+    } else {
+        lines.append(QString("Agent is %1 at step %2 of %3.\n\nGoal:\n%4")
+                         .arg(m_status)
+                         .arg(m_step)
+                         .arg(m_maxSteps)
+                         .arg(m_goal));
     }
-    if (!m_finalAnswer.isEmpty()) lines.append(QStringLiteral("Final result:\n") + m_finalAnswer);
+    if (!m_changedFiles.isEmpty()) {
+        lines.append(QStringLiteral("Changed unsaved files (review and save the editor tabs):"));
+        for (const auto& value : m_changedFiles) {
+            lines.append(QStringLiteral("- ") + value.toObject()["path"].toString());
+        }
+    } else {
+        lines.append(QStringLiteral("Changed files: none."));
+    }
+    lines.append(QString("SESSION DETAILS\nStatus: %1 | Step: %2/%3\nSession: %4\nJournal: %5")
+                     .arg(m_status)
+                     .arg(m_step)
+                     .arg(m_maxSteps)
+                     .arg(m_sessionId, m_sessionFilePath));
     if (!m_events.isEmpty()) {
-        lines.append(QStringLiteral("Recent compact events:"));
+        lines.append(QStringLiteral("Recent activity:"));
         const int first = qMax(0, m_events.size() - 12);
         for (int i = first; i < m_events.size(); ++i) {
             const auto& event = m_events[i];

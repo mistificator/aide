@@ -155,6 +155,22 @@ QJsonObject ConfigManager::defaultPromptTemplates() {
          "Analyze this source file and output a compact structured technical summary in Markdown format (use ### headings, bullet points, and `inline code`): 1) Purpose, 2) Exported classes/structs/functions with signatures, 3) Key dependencies."},
         {"ProjectSummary",
          "Synthesize a concise architectural summary of the entire project in Markdown format (use ### headings, bullet points, and `inline code`) based on the following individual file summaries:"},
+        {"AgentExploreProject",
+         "Investigate the smallest relevant set of files. Return a concise answer with project-relative file and line references, distinguish verified facts from assumptions, and do not edit anything."},
+        {"AgentDiagnoseProblem",
+         "Diagnose the reported problem. Search for concrete evidence, identify the most likely root cause and relevant code paths, and propose a focused fix plan. Do not edit anything."},
+        {"AgentFixBug",
+         "Implement the smallest justified fix. Preserve unrelated behavior, inspect exact source before every patch, and report each changed buffer. The user will build and test; do not claim validation you did not perform."},
+        {"AgentSmallFeature",
+         "Implement the requested small feature within the stated scope. Prefer existing project patterns and minimal cohesive changes. Stop and explain if the task requires a larger redesign or exceeds the file limit."},
+        {"AgentRefactorSafely",
+         "Perform a behavior-preserving refactor within the stated scope. Avoid unrelated cleanup and public API changes unless explicitly required. Explain compatibility risks and leave build/test validation to the user."},
+        {"AgentDocumentation",
+         "Create or improve documentation based on verified source. Use clear Markdown, correct file references, and avoid inventing behavior. In edit mode modify only existing files through approved patches."},
+        {"AgentDraftTests",
+         "Draft useful focused tests for the stated behavior, following frameworks already present in the project. Return complete test code and setup notes in the final answer; do not claim to create files or run tests."},
+        {"AgentDocumentEdit",
+         "Work on the document as prose, not source code. Preserve facts, established terminology and authorial voice. In edit mode propose only focused changes to the existing document through diff approval."},
         {"ExplainText",
          "Explain the meaning, structure, central ideas or events, and notable details of the following text clearly and concisely. "
          "Do not rewrite the source text; provide the explanation in Markdown:"},
@@ -341,6 +357,7 @@ QJsonObject ConfigManager::serializeAiConfig(const AiConnectionConfig& cfg) {
         {"topP", cfg.topP},
         {"maxOutputCodeTokens", cfg.maxOutputCodeTokens},
         {"maxOutputSummaryTokens", cfg.maxOutputSummaryTokens},
+        {"maxOutputAgentTokens", cfg.maxOutputAgentTokens},
         {"contextWindow", cfg.contextWindow},
         {"contextWindowSource", cfg.contextWindowSource},
         {"timeoutSec", cfg.timeoutSec},
@@ -363,6 +380,7 @@ AiConnectionConfig ConfigManager::deserializeAiConfig(const QJsonObject& ai, con
     int legacyMaxTokens = ai["maxOutputTokens"].toInt(8192);
     cfg.maxOutputCodeTokens = ai["maxOutputCodeTokens"].toInt(legacyMaxTokens);
     cfg.maxOutputSummaryTokens = ai["maxOutputSummaryTokens"].toInt(1024);
+    cfg.maxOutputAgentTokens = ai["maxOutputAgentTokens"].toInt(8192);
     cfg.contextWindow = ai["contextWindow"].toInt(32768);
     cfg.contextWindowSource = ai["contextWindowSource"].toString(
         cfg.contextWindow == 32768 ? QStringLiteral("preset") : QStringLiteral("manual"));

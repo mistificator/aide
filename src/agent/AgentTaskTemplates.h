@@ -38,6 +38,7 @@ class AgentTaskTemplates {
 public:
     static QVector<AgentTaskTemplate> all();
     static AgentTaskTemplate byId(const QString& id);
+    static QString promptKeyForTaskType(const QString& taskType);
     static QString buildGoal(const AgentTaskRequest& request);
     static QString accessModeName(AgentTaskAccessMode mode);
 };

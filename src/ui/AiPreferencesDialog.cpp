@@ -49,17 +49,25 @@ struct PromptActionMeta {
 };
 
 constexpr PromptActionMeta kPromptActions[] = {
-    {"ExplainCode",         "Explain Code",                             "Triggered by 'AI -> Current File -> Explain Code'. Output is rendered as Markdown in a dialog."},
-    {"RefactorCode",        "Refactor & Clean Up",                      "Triggered by 'AI -> Current File -> Refactor & Clean Up'. Replaces selected or full code in editor."},
-    {"FindBugs",            "Find Bugs & Edge Cases",                   "Triggered by 'AI -> Current File -> Find Bugs & Edge Cases'. Replaces selected or full code in editor."},
-    {"OptimizePerformance", "Optimize Performance",                     "Triggered by 'AI -> Current File -> Optimize Performance'. Replaces selected or full code in editor."},
-    {"AddDocumentation",    "Add Documentation / Comments",             "Triggered by 'AI -> Current File -> Add Documentation / Comments'. Replaces selected or full code in editor."},
-    {"GenerateUnitTests",   "Generate Unit Tests",                      "Triggered by 'AI -> Current File -> Generate Unit Tests'. Replaces or appends unit test code in editor."},
-    {"CompleteCode",        "Complete / Continue Code",                 "Triggered by 'AI -> Current File -> Complete / Continue Code'. Completes implementation in editor."},
-    {"CustomPrompt",        "Custom Prompt... (Document Instruction)",  "Appended after user's custom instruction in 'AI -> Current File -> Custom Prompt...' for a document."},
-    {"ProjectCustomPrompt", "Custom Prompt for Project... (Markdown)",  "Appended after user's custom instruction in 'AI -> Project -> Custom Prompt...'. Requests Markdown output."},
-    {"FileSummary",         "Rebuild File Summary",                     "Used when indexing a source file into Markdown summary (background or manual)."},
-    {"ProjectSummary",      "Rebuild Project Summary",                  "Used when synthesizing the global project architecture summary from file summaries."},
+    {"ExplainCode",         "Code: Explain Code",                       "Triggered by 'AI -> Current File -> Explain Code'. Output is rendered as Markdown in a dialog."},
+    {"RefactorCode",        "Code: Refactor & Clean Up",                "Triggered by 'AI -> Current File -> Refactor & Clean Up'. Replaces selected or full code in editor."},
+    {"FindBugs",            "Code: Find Bugs & Edge Cases",             "Triggered by 'AI -> Current File -> Find Bugs & Edge Cases'. Replaces selected or full code in editor."},
+    {"OptimizePerformance", "Code: Optimize Performance",               "Triggered by 'AI -> Current File -> Optimize Performance'. Replaces selected or full code in editor."},
+    {"AddDocumentation",    "Code: Add Documentation / Comments",       "Triggered by 'AI -> Current File -> Add Documentation / Comments'. Replaces selected or full code in editor."},
+    {"GenerateUnitTests",   "Code: Generate Unit Tests",                "Triggered by 'AI -> Current File -> Generate Unit Tests'. Replaces or appends unit test code in editor."},
+    {"CompleteCode",        "Code: Complete / Continue Code",           "Triggered by 'AI -> Current File -> Complete / Continue Code'. Completes implementation in editor."},
+    {"CustomPrompt",        "Code: Custom Prompt... (Editor Instruction)", "Appended after user's custom instruction in 'AI -> Current File -> Custom Prompt...' for a code project."},
+    {"ProjectCustomPrompt", "Code: Custom Prompt for Project... (Markdown)", "Appended after user's custom instruction in 'AI -> Project -> Custom Prompt...'. Requests Markdown output."},
+    {"FileSummary",         "Code: Rebuild File Summary",               "Used when indexing a source file into Markdown summary (background or manual)."},
+    {"ProjectSummary",      "Code: Rebuild Project Summary",            "Used when synthesizing the global project architecture summary from file summaries."},
+    {"AgentExploreProject", "Agent: Explore Project",                   "Workflow inserted into the agent goal for the Explore Project template."},
+    {"AgentDiagnoseProblem", "Agent: Diagnose Problem",                 "Workflow inserted into the agent goal for the Diagnose Problem template."},
+    {"AgentFixBug",         "Agent: Fix Bug",                           "Workflow inserted into the agent goal for the Fix Bug template."},
+    {"AgentSmallFeature",   "Agent: Small Feature",                     "Workflow inserted into the agent goal for the Small Feature template."},
+    {"AgentRefactorSafely", "Agent: Refactor Safely",                   "Workflow inserted into the agent goal for the Refactor Safely template."},
+    {"AgentDocumentation",  "Agent: Documentation",                     "Workflow inserted into the agent goal for the Documentation template."},
+    {"AgentDraftTests",     "Agent: Draft Tests",                       "Workflow inserted into the agent goal for the Draft Tests template."},
+    {"AgentDocumentEdit",   "Agent: Document Edit",                     "Workflow inserted into the agent goal for the Document Edit template."},
     {"ExplainText",         "Documents: Explain Text",                  "Used instead of Explain Code for document projects. Output is rendered as Markdown in a dialog."},
     {"ImproveWriting",      "Documents: Edit & Improve Text",           "Used instead of Refactor & Clean Up. Replaces the selected text or full document."},
     {"CheckTextConsistency", "Documents: Check Consistency & Gaps",     "Checks and corrects contradictions, continuity, unresolved references, and missing transitions."},
@@ -711,6 +719,13 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     m_maxCodeTokensSpin->setSingleStep(1024);
     m_maxCodeTokensSpin->setValue(65536);
 
+    m_maxAgentTokensSpin = new QSpinBox(connPage);
+    m_maxAgentTokensSpin->setRange(256, 262144);
+    m_maxAgentTokensSpin->setSingleStep(1024);
+    m_maxAgentTokensSpin->setValue(8192);
+    m_maxAgentTokensSpin->setToolTip(
+        QStringLiteral("Maximum generated tokens per agent step. The actual reserve is reduced when necessary to fit the context window."));
+
     m_maxSummaryTokensSpin = new QSpinBox(connPage);
     m_maxSummaryTokensSpin->setRange(64, 65536);
     m_maxSummaryTokensSpin->setSingleStep(64);
@@ -738,6 +753,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     form->addRow("Temperature:", m_tempSpin);
     form->addRow("Top-P:", m_topPSpin);
     form->addRow("Max Output Code Tokens:", m_maxCodeTokensSpin);
+    form->addRow("Max Output Agent Tokens:", m_maxAgentTokensSpin);
     form->addRow("Max Output Summary Tokens:", m_maxSummaryTokensSpin);
     form->addRow("Context Window:", m_ctxWindowSpin);
     form->addRow("Context Source:", m_contextSourceLabel);
@@ -916,11 +932,11 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     auto* promptsPage = new QWidget(tabs);
     auto* promptsLay = new QVBoxLayout(promptsPage);
 
-    auto* promptsGroup = new QGroupBox("AI Menu && Summary Prompt Templates", promptsPage);
+    auto* promptsGroup = new QGroupBox("AI Menu, Agent && Summary Prompt Templates", promptsPage);
     auto* promptsGroupLay = new QVBoxLayout(promptsGroup);
 
     auto* actionRow = new QHBoxLayout();
-    actionRow->addWidget(new QLabel("AI Menu Action:", promptsGroup));
+    actionRow->addWidget(new QLabel("Prompt / Agent Workflow:", promptsGroup));
     m_promptActionCombo = new QComboBox(promptsGroup);
     for (const auto& meta : kPromptActions) {
         m_promptActionCombo->addItem(QString::fromLatin1(meta.menuLabel), QString::fromLatin1(meta.key));
@@ -933,7 +949,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     m_promptHintLabel->setWordWrap(true);
     promptsGroupLay->addWidget(m_promptHintLabel);
 
-    promptsGroupLay->addWidget(new QLabel("Prompt Instruction Sent to LLM (target code, text, or digest is appended after this prompt):", promptsGroup));
+    promptsGroupLay->addWidget(new QLabel("Prompt instruction or agent workflow sent to the LLM:", promptsGroup));
     m_promptEdit = new QPlainTextEdit(promptsGroup);
     m_promptEdit->setPlaceholderText("Enter prompt template for the selected AI action...");
     promptsGroupLay->addWidget(m_promptEdit, 1);
@@ -1056,6 +1072,15 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
         m_modelCombo->clear();
         m_modelCombo->addItems(models);
         if (models.contains(current)) m_modelCombo->setCurrentText(current);
+        current = m_modelCombo->currentText().trimmed();
+        if (!current.isEmpty() && m_contextWindowSource != QStringLiteral("manual")) {
+            const ModelPreset preset = ModelPresets::forModel(current);
+            m_updatingProfileUi = true;
+            m_ctxWindowSpin->setValue(preset.contextWindow);
+            m_updatingProfileUi = false;
+            m_contextWindowSource = QStringLiteral("name");
+            m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(resultConfig()));
+        }
         m_statusLabel->setStyleSheet("color: #50fa7b;");
         m_statusLabel->setText(QString("Connected! Found %1 model(s).").arg(models.size()));
     });
@@ -1096,6 +1121,7 @@ void AiPreferencesDialog::loadProfileIntoUi(const AiConnectionConfig& cfg) {
     m_tempSpin->setValue(cfg.temperature);
     m_topPSpin->setValue(cfg.topP);
     m_maxCodeTokensSpin->setValue(cfg.maxOutputCodeTokens);
+    m_maxAgentTokensSpin->setValue(cfg.maxOutputAgentTokens);
     m_maxSummaryTokensSpin->setValue(cfg.maxOutputSummaryTokens);
     m_ctxWindowSpin->setValue(cfg.contextWindow);
     m_timeoutSpin->setValue(cfg.timeoutSec);
@@ -1121,6 +1147,7 @@ void AiPreferencesDialog::saveUiIntoCurrentProfile() {
     dst.temperature = m_tempSpin->value();
     dst.topP = m_topPSpin->value();
     dst.maxOutputCodeTokens = m_maxCodeTokensSpin->value();
+    dst.maxOutputAgentTokens = m_maxAgentTokensSpin->value();
     dst.maxOutputSummaryTokens = m_maxSummaryTokensSpin->value();
     dst.contextWindow = m_ctxWindowSpin->value();
     dst.contextWindowSource = m_contextWindowSource;
@@ -1463,6 +1490,7 @@ void AiPreferencesDialog::onApplyModelPresetClicked() {
     m_tempSpin->setValue(cfg.temperature);
     m_topPSpin->setValue(cfg.topP);
     m_maxCodeTokensSpin->setValue(cfg.maxOutputCodeTokens);
+    m_maxAgentTokensSpin->setValue(cfg.maxOutputAgentTokens);
     m_maxSummaryTokensSpin->setValue(cfg.maxOutputSummaryTokens);
     m_ctxWindowSpin->setValue(cfg.contextWindow);
     m_updatingProfileUi = false;
@@ -1525,6 +1553,7 @@ AiConnectionConfig AiPreferencesDialog::resultConfig() const {
         m_topPSpin->value(),
         m_maxCodeTokensSpin->value(),
         m_maxSummaryTokensSpin->value(),
+        m_maxAgentTokensSpin->value(),
         m_ctxWindowSpin->value(),
         m_contextWindowSource,
         m_timeoutSpin->value(),

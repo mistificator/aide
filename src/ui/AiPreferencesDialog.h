@@ -161,6 +161,7 @@ private:
     QDoubleSpinBox* m_tempSpin = nullptr;
     QDoubleSpinBox* m_topPSpin = nullptr;
     QSpinBox* m_maxCodeTokensSpin = nullptr;
+    QSpinBox* m_maxAgentTokensSpin = nullptr;
     QSpinBox* m_maxSummaryTokensSpin = nullptr;
     QSpinBox* m_ctxWindowSpin = nullptr;
     QSpinBox* m_timeoutSpin = nullptr;

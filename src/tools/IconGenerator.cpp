@@ -204,6 +204,13 @@ bool generateActionSvgFiles(const std::filesystem::path& baseDir) {
   <polygon points="48,9 51,14 56,16 51,18 48,23 45,18 40,16 45,14" fill="#8be9fd"/>
 </svg>)SVG");
 
+    writeTextFile(baseDir / "aide_agent_wizard.svg", R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <path d="M9 18 H24 L29 23 H55 V50 H9 Z" fill="#232534" stroke="#bd93f9" stroke-width="4" stroke-linejoin="round"/>
+  <path d="M20 29 L32 38 L45 29 M32 38 V46" fill="none" stroke="#8be9fd" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="#232534" stroke="#50fa7b" stroke-width="3"><circle cx="19" cy="29" r="4"/><circle cx="46" cy="29" r="4"/><circle cx="32" cy="47" r="4"/></g>
+  <polygon points="48,9 51,14 56,16 51,18 48,23 45,18 40,16 45,14" fill="#ffb86c"/>
+</svg>)SVG");
+
     writeTextFile(baseDir / "aide_project_rebuild.svg", R"SVG(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <path d="M9 18 H24 L29 23 H55 V50 H9 Z" fill="#232534" stroke="#bd93f9" stroke-width="4" stroke-linejoin="round"/>
   <path d="M24 36 A9 9 0 0 1 40 33" fill="none" stroke="#50fa7b" stroke-width="4" stroke-linecap="round"/>

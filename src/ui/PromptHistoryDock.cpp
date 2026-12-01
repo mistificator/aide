@@ -33,8 +33,8 @@ PromptHistoryDock::PromptHistoryDock(QWidget* parent)
     mainLay->addLayout(searchRow);
 
     // 2. Панель действий над выбранным промптом
-    auto* btnRow = new QHBoxLayout();
-    btnRow->setSpacing(4);
+    auto* useBtnRow = new QHBoxLayout();
+    useBtnRow->setSpacing(4);
     m_useBtn = new QPushButton("Doc Prompt...", container);
     m_useBtn->setToolTip("Open Document Custom Prompt dialog with this prompt text");
     m_useBtn->setStyleSheet("QPushButton { background-color: #bd93f9; color: #191a24; font-weight: bold; border-radius: 3px; padding: 3px 6px; }"
@@ -47,6 +47,20 @@ PromptHistoryDock::PromptHistoryDock(QWidget* parent)
                                    "QPushButton:hover { background-color: #a4f0ff; }"
                                    "QPushButton:disabled { background-color: #44475a; color: #888899; }");
 
+    m_useAgentBtn = new QPushButton("Agent...", container);
+    m_useAgentBtn->setObjectName(QStringLiteral("useAgentPromptButton"));
+    m_useAgentBtn->setToolTip("Insert this prompt into the AI Agent task / goal field");
+    m_useAgentBtn->setStyleSheet("QPushButton { background-color: #50fa7b; color: #191a24; font-weight: bold; border-radius: 3px; padding: 3px 6px; }"
+                                 "QPushButton:hover { background-color: #69ff94; }"
+                                 "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+
+    useBtnRow->addWidget(m_useBtn, 1);
+    useBtnRow->addWidget(m_useProjectBtn);
+    useBtnRow->addWidget(m_useAgentBtn);
+    mainLay->addLayout(useBtnRow);
+
+    auto* btnRow = new QHBoxLayout();
+    btnRow->setSpacing(4);
     m_pinBtn = new QPushButton("Pin", container);
     m_pinBtn->setToolTip("Pin or unpin prompt at the top of the list");
 
@@ -59,12 +73,11 @@ PromptHistoryDock::PromptHistoryDock(QWidget* parent)
     m_deleteBtn = new QPushButton("Del", container);
     m_deleteBtn->setToolTip("Delete selected prompt from history");
 
-    btnRow->addWidget(m_useBtn, 1);
-    btnRow->addWidget(m_useProjectBtn);
     btnRow->addWidget(m_pinBtn);
     btnRow->addWidget(m_upBtn);
     btnRow->addWidget(m_downBtn);
     btnRow->addWidget(m_deleteBtn);
+    btnRow->addStretch();
     mainLay->addLayout(btnRow);
 
     // 3. Вертикальный сплиттер: список истории сверху, редактор промпта снизу
@@ -114,6 +127,7 @@ PromptHistoryDock::PromptHistoryDock(QWidget* parent)
 
     connect(m_useBtn, &QPushButton::clicked, this, &PromptHistoryDock::onUseSelectedClicked);
     connect(m_useProjectBtn, &QPushButton::clicked, this, &PromptHistoryDock::onUseSelectedForProjectClicked);
+    connect(m_useAgentBtn, &QPushButton::clicked, this, &PromptHistoryDock::onUseSelectedForAgentClicked);
     connect(m_pinBtn, &QPushButton::clicked, this, &PromptHistoryDock::onTogglePinClicked);
     connect(m_upBtn, &QPushButton::clicked, this, &PromptHistoryDock::onMoveUpClicked);
     connect(m_downBtn, &QPushButton::clicked, this, &PromptHistoryDock::onMoveDownClicked);
@@ -229,6 +243,7 @@ void PromptHistoryDock::updateButtonsState() {
 
     m_useBtn->setEnabled(hasSel || !editedText.isEmpty());
     m_useProjectBtn->setEnabled(hasSel || !editedText.isEmpty());
+    m_useAgentBtn->setEnabled(hasSel || !editedText.isEmpty());
     m_pinBtn->setEnabled(hasSel);
     m_deleteBtn->setEnabled(hasSel);
     m_addNewBtn->setEnabled(!editedText.isEmpty());
@@ -265,6 +280,15 @@ void PromptHistoryDock::onUseSelectedForProjectClicked() {
     QString textToUse = (idx >= 0 && idx < history.size()) ? history[idx].text : m_editorEdit->toPlainText().trimmed();
     if (!textToUse.isEmpty()) {
         emit useProjectPromptRequested(textToUse);
+    }
+}
+
+void PromptHistoryDock::onUseSelectedForAgentClicked() {
+    int idx = currentHistoryIndex();
+    const auto history = ConfigManager::instance().promptHistory();
+    QString textToUse = (idx >= 0 && idx < history.size()) ? history[idx].text : m_editorEdit->toPlainText().trimmed();
+    if (!textToUse.isEmpty()) {
+        emit useAgentPromptRequested(textToUse);
     }
 }
 
@@ -360,6 +384,7 @@ void PromptHistoryDock::onContextMenuRequested(const QPoint& pos) {
     if (hasSel) {
         menu.addAction("Use in Document Custom Prompt...", this, &PromptHistoryDock::onUseSelectedClicked);
         menu.addAction("Use in Project Custom Prompt...", this, &PromptHistoryDock::onUseSelectedForProjectClicked);
+        menu.addAction("Use as Agent Goal", this, &PromptHistoryDock::onUseSelectedForAgentClicked);
         menu.addAction(history[idx].pinned ? "Unpin Prompt" : "Pin Prompt to Top",
                        this, &PromptHistoryDock::onTogglePinClicked);
         menu.addSeparator();

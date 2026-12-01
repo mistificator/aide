@@ -1,5 +1,6 @@
 // src/ui/AgentDock.cpp
 #include "AgentDock.h"
+#include "AppIcon.h"
 #include "SkillSelectionComboBox.h"
 #include "../core/SkillRegistry.h"
 #include <QVBoxLayout>
@@ -32,6 +33,7 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
 
     auto* buttonRow = new QHBoxLayout();
     m_startButton = new QPushButton(QStringLiteral("Task Wizard..."), page);
+    m_startButton->setIcon(AppIcon::actionIcon(AppIcon::ActionIcon::AgentTaskWizard));
     m_resumeButton = new QPushButton(QStringLiteral("Resume"), page);
     m_resumeButton->setToolTip(QStringLiteral("Resume the latest unfinished session for this project"));
     m_cancelButton = new QPushButton(QStringLiteral("Cancel"), page);
@@ -60,14 +62,17 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
 
     connect(m_startButton, &QPushButton::clicked, this, [this]() {
         const QString goal = m_goalEdit->toPlainText().trimmed();
-        if (goal.isEmpty() || m_running || !m_projectAvailable) return;
-        m_activityView->clear();
-        m_stateView->clear();
+        if (m_running || !m_projectAvailable) return;
         emit startRequested(goal, m_skillCombo->selectedSkillNames());
     });
     connect(m_resumeButton, &QPushButton::clicked, this, &AgentDock::resumeRequested);
     connect(m_cancelButton, &QPushButton::clicked, this, &AgentDock::cancelRequested);
     updateButtons();
+}
+
+void AgentDock::setGoalText(const QString& text) {
+    m_goalEdit->setPlainText(text);
+    m_goalEdit->setFocus();
 }
 
 void AgentDock::setSkills(const QVector<SkillDefinition>& skills) {
@@ -82,6 +87,7 @@ void AgentDock::updateButtons() {
     m_skillCombo->setEnabled(!m_running);
     if (m_running) m_statusLabel->setText(QStringLiteral("Agent is running. Patch proposals require diff approval."));
     else if (!m_projectAvailable) m_statusLabel->setText(QStringLiteral("Open a project to start an agent session."));
+    else if (!m_completionStatus.isEmpty()) m_statusLabel->setText(m_completionStatus);
     else m_statusLabel->setText(m_resumable ? QStringLiteral("Ready. An unfinished session can be resumed.")
                                             : QStringLiteral("Ready for a new session."));
 }
@@ -93,6 +99,7 @@ void AgentDock::setProjectAvailable(bool available) {
 
 void AgentDock::setRunning(bool running) {
     m_running = running;
+    if (running) m_completionStatus.clear();
     updateButtons();
 }
 
@@ -110,7 +117,13 @@ void AgentDock::setStateText(const QString& text) {
     m_stateView->setPlainText(text);
 }
 
+void AgentDock::setCompletionStatus(bool success, const QString& message) {
+    m_completionStatus = (success ? QStringLiteral("Completed: ") : QStringLiteral("Stopped: ")) + message.simplified().left(300);
+    updateButtons();
+}
+
 void AgentDock::clearSessionView() {
+    m_completionStatus.clear();
     m_activityView->clear();
     m_stateView->clear();
 }

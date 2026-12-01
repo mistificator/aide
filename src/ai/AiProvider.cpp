@@ -491,13 +491,15 @@ void AiProvider::sendRequest(const QString& taskId,
                              bool stream,
                              const AiConnectionConfig& cfg,
                              int maxOutputTokensOverride,
-                             const QVector<AiChatMessage>& history) {
+                             const QVector<AiChatMessage>& history,
+                             bool allowTruncatedResponse) {
     if (m_currentReply) {
         cleanupActiveReply();
     }
     m_activeTaskId = taskId;
     m_activeBackend = cfg.backend;
     m_isStreaming = stream;
+    m_allowTruncatedResponse = allowTruncatedResponse;
     m_aborted = false;
     m_streamBuffer.clear();
     m_accumulatedResponse.clear();
@@ -808,7 +810,7 @@ void AiProvider::onReplyFinished() {
 
     emit debugLog("STATS", formatRequestStatsSummary("completed"), formatRequestStatsDetails());
 
-    if (m_responseTruncated) {
+    if (m_responseTruncated && !m_allowTruncatedResponse) {
         const QString reason = m_finishReason.isEmpty() ? QStringLiteral("length") : m_finishReason;
         emit debugLog("ERROR", "Generation was truncated (" + reason + "); partial output was not applied.", {});
         setThinkingState(false);
@@ -821,8 +823,12 @@ void AiProvider::onReplyFinished() {
         return;
     }
 
+    if (m_responseTruncated) {
+        emit debugLog("TRUNCATED", "Generation reached its output limit; returning partial output for recovery.",
+                      m_finishReason);
+    }
     setThinkingState(false);
     m_activeTaskId.clear();
     reply->deleteLater();
-    emit requestFinished(taskId, m_accumulatedResponse);
+    emit requestFinished(taskId, m_accumulatedResponse, m_responseTruncated, m_finishReason);
 }

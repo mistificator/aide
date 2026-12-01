@@ -37,6 +37,7 @@ void TestConfigManager::storageAndProfilesRoundTrip() {
     first.endpointUrl = QStringLiteral("http://127.0.0.1:1234/v1");
     first.modelName = QStringLiteral("qwen-test");
     first.temperature = 0.15;
+    first.maxOutputAgentTokens = 4096;
     first.contextWindow = 16384;
     first.contextWindowSource = QStringLiteral("api");
     AiConnectionConfig second = first;
@@ -61,6 +62,7 @@ void TestConfigManager::storageAndProfilesRoundTrip() {
     config.loadConfig();
     QCOMPARE(config.aiConfig().contextWindow, 65536);
     QCOMPARE(config.aiConfig().contextWindowSource, QStringLiteral("api"));
+    QCOMPARE(config.aiConfig().maxOutputAgentTokens, 4096);
     QCOMPARE(config.aiConfig().apiKey, QStringLiteral("test-key"));
     QCOMPARE(config.aiConfig().llmIdentifier(), QStringLiteral("openai:qwen-test"));
 }

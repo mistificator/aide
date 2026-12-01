@@ -1,38 +1,40 @@
 #include "AgentTaskTemplates.h"
+#include "../core/ConfigManager.h"
 
 QVector<AgentTaskTemplate> AgentTaskTemplates::all() {
+    const QJsonObject prompts = ConfigManager::defaultPromptTemplates();
     return {
         {QStringLiteral("explore"), QStringLiteral("Explore Project"),
          QStringLiteral("Answer a question about architecture, behavior or ownership without changing files."),
-         QStringLiteral("Investigate the smallest relevant set of files. Return a concise answer with project-relative file and line references, distinguish verified facts from assumptions, and do not edit anything."),
+         prompts[QStringLiteral("AgentExploreProject")].toString(),
          AgentTaskAccessMode::ReadOnly, 16, 0},
         {QStringLiteral("diagnose"), QStringLiteral("Diagnose Problem"),
          QStringLiteral("Trace a symptom to likely causes and gather evidence before proposing a fix."),
-         QStringLiteral("Diagnose the reported problem. Search for concrete evidence, identify the most likely root cause and relevant code paths, and propose a focused fix plan. Do not edit anything."),
+         prompts[QStringLiteral("AgentDiagnoseProblem")].toString(),
          AgentTaskAccessMode::ReadOnly, 20, 0},
         {QStringLiteral("fix"), QStringLiteral("Fix Bug"),
          QStringLiteral("Make a narrow correction with expected behavior and acceptance criteria."),
-         QStringLiteral("Implement the smallest justified fix. Preserve unrelated behavior, inspect exact source before every patch, and report each changed buffer. The user will build and test; do not claim validation you did not perform."),
+         prompts[QStringLiteral("AgentFixBug")].toString(),
          AgentTaskAccessMode::EditWithDiffApproval, 24, 3},
         {QStringLiteral("feature"), QStringLiteral("Small Feature"),
          QStringLiteral("Implement a bounded feature in a few files without a broad rewrite."),
-         QStringLiteral("Implement the requested small feature within the stated scope. Prefer existing project patterns and minimal cohesive changes. Stop and explain if the task requires a larger redesign or exceeds the file limit."),
+         prompts[QStringLiteral("AgentSmallFeature")].toString(),
          AgentTaskAccessMode::EditWithDiffApproval, 32, 5},
         {QStringLiteral("refactor"), QStringLiteral("Refactor Safely"),
          QStringLiteral("Improve structure while explicitly preserving observable behavior."),
-         QStringLiteral("Perform a behavior-preserving refactor within the stated scope. Avoid unrelated cleanup and public API changes unless explicitly required. Explain compatibility risks and leave build/test validation to the user."),
+         prompts[QStringLiteral("AgentRefactorSafely")].toString(),
          AgentTaskAccessMode::EditWithDiffApproval, 28, 4},
         {QStringLiteral("docs"), QStringLiteral("Documentation"),
          QStringLiteral("Explain code or update existing documentation with verified references."),
-         QStringLiteral("Create or improve documentation based on verified source. Use clear Markdown, correct file references, and avoid inventing behavior. In edit mode modify only existing files through approved patches."),
+         prompts[QStringLiteral("AgentDocumentation")].toString(),
          AgentTaskAccessMode::ReadOnly, 16, 2},
         {QStringLiteral("tests"), QStringLiteral("Draft Tests"),
          QStringLiteral("Prepare test cases and test code without running external tools or modifying source."),
-         QStringLiteral("Draft useful focused tests for the stated behavior, following frameworks already present in the project. Return complete test code and setup notes in the final answer; do not claim to create files or run tests."),
+         prompts[QStringLiteral("AgentDraftTests")].toString(),
          AgentTaskAccessMode::PlanOnly, 20, 0},
         {QStringLiteral("document"), QStringLiteral("Document Edit"),
          QStringLiteral("Review or edit prose while preserving meaning, terminology and voice."),
-         QStringLiteral("Work on the document as prose, not source code. Preserve facts, established terminology and authorial voice. In edit mode propose only focused changes to the existing document through diff approval."),
+         prompts[QStringLiteral("AgentDocumentEdit")].toString(),
          AgentTaskAccessMode::EditWithDiffApproval, 20, 1}
     };
 }
@@ -42,6 +44,17 @@ AgentTaskTemplate AgentTaskTemplates::byId(const QString& id) {
         if (taskTemplate.id == id) return taskTemplate;
     }
     return all().first();
+}
+
+QString AgentTaskTemplates::promptKeyForTaskType(const QString& taskType) {
+    if (taskType == QStringLiteral("diagnose")) return QStringLiteral("AgentDiagnoseProblem");
+    if (taskType == QStringLiteral("fix")) return QStringLiteral("AgentFixBug");
+    if (taskType == QStringLiteral("feature")) return QStringLiteral("AgentSmallFeature");
+    if (taskType == QStringLiteral("refactor")) return QStringLiteral("AgentRefactorSafely");
+    if (taskType == QStringLiteral("docs")) return QStringLiteral("AgentDocumentation");
+    if (taskType == QStringLiteral("tests")) return QStringLiteral("AgentDraftTests");
+    if (taskType == QStringLiteral("document")) return QStringLiteral("AgentDocumentEdit");
+    return QStringLiteral("AgentExploreProject");
 }
 
 QString AgentTaskTemplates::accessModeName(AgentTaskAccessMode mode) {
@@ -55,10 +68,11 @@ QString AgentTaskTemplates::accessModeName(AgentTaskAccessMode mode) {
 
 QString AgentTaskTemplates::buildGoal(const AgentTaskRequest& request) {
     const AgentTaskTemplate taskTemplate = byId(request.taskType);
+    const QString workflow = ConfigManager::instance().promptTemplate(promptKeyForTaskType(taskTemplate.id));
     QStringList sections{
         QStringLiteral("TASK TYPE: %1").arg(taskTemplate.displayName),
         QStringLiteral("PRIMARY GOAL:\n%1").arg(request.goal.trimmed()),
-        QStringLiteral("WORKFLOW:\n%1").arg(taskTemplate.instruction)
+        QStringLiteral("WORKFLOW:\n%1").arg(workflow)
     };
     if (!request.expectedResult.trimmed().isEmpty()) {
         sections.append(QStringLiteral("EXPECTED RESULT / BEHAVIOR:\n%1").arg(request.expectedResult.trimmed()));

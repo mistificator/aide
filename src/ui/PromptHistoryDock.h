@@ -22,12 +22,14 @@ public slots:
 signals:
     void usePromptRequested(const QString& promptText);
     void useProjectPromptRequested(const QString& promptText);
+    void useAgentPromptRequested(const QString& promptText);
 
 private slots:
     void onSearchTextChanged(const QString& text);
     void onSelectionChanged();
     void onUseSelectedClicked();
     void onUseSelectedForProjectClicked();
+    void onUseSelectedForAgentClicked();
     void onTogglePinClicked();
     void onMoveUpClicked();
     void onMoveDownClicked();
@@ -47,6 +49,7 @@ private:
 
     QPushButton* m_useBtn = nullptr;
     QPushButton* m_useProjectBtn = nullptr;
+    QPushButton* m_useAgentBtn = nullptr;
     QPushButton* m_pinBtn = nullptr;
     QPushButton* m_upBtn = nullptr;
     QPushButton* m_downBtn = nullptr;

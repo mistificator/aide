@@ -21,8 +21,10 @@ public:
     void setResumable(bool resumable);
     void appendTrace(const QString& text);
     void setStateText(const QString& text);
+    void setCompletionStatus(bool success, const QString& message);
     void clearSessionView();
     void showStateTab();
+    void setGoalText(const QString& text);
 
 signals:
     void startRequested(const QString& goal, const QStringList& selectedSkills);
@@ -42,5 +44,6 @@ private:
     bool m_projectAvailable = false;
     bool m_running = false;
     bool m_resumable = false;
+    QString m_completionStatus;
     void updateButtons();
 };

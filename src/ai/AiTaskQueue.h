@@ -42,6 +42,8 @@ struct AiTask {
     QString previousOutput;
     QString contextReport;
     bool stream = true;
+    bool responseTruncated = false;
+    QString finishReason;
 
     // Метрики выполнения в реальном времени
     bool isThinking = false;
@@ -98,7 +100,8 @@ private slots:
     void onProviderProgress(const QString& taskId, int outputChunks, int thinkingChunks, qint64 elapsedMs, double tokPerSec);
     void onProviderThinkingState(const QString& taskId, bool isThinking);
     void onProviderTimedOut(const QString& taskId);
-    void onProviderFinished(const QString& taskId, const QString& fullText);
+    void onProviderFinished(const QString& taskId, const QString& fullText,
+                            bool responseTruncated, const QString& finishReason);
     void onProviderError(const QString& taskId, const QString& error);
 
 private:

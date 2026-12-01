@@ -7,6 +7,7 @@ class AppIcon {
 public:
     enum class ActionIcon {
         ProjectCustomPrompt,
+        AgentTaskWizard,
         ProjectSummaryRebuild,
         ProjectRecursiveSummary,
         FileCustomPrompt,

@@ -16,6 +16,7 @@
 #include "ProjectPromptResultDialog.h"
 #include "SkillSelectionComboBox.h"
 #include "../core/ConfigManager.h"
+#include "../core/ModelPresets.h"
 #include "../core/ProjectManager.h"
 #include "../core/SkillRegistry.h"
 #include "../editor/EditorTabWidget.h"
@@ -643,7 +644,7 @@ void MainWindow::setupMenus() {
     // 4.2. Project
     QMenuCompat* projectAiMenu = static_cast<QMenuCompat *>(aiMenu->addMenu("&Project"));
     m_actAgentSession = projectAiMenu->addAction(
-        AppIcon::actionIcon(AppIcon::ActionIcon::ProjectCustomPrompt),
+        AppIcon::actionIcon(AppIcon::ActionIcon::AgentTaskWizard),
         "Agent Session (Auto Context)...",
         QKeySequence("Ctrl+Shift+A"),
         this,
@@ -771,7 +772,17 @@ void MainWindow::setupConnections() {
     });
     connect(m_agentSession, &AgentSession::finished, this, [this](bool success, const QString& message) {
         m_agentDock->showStateTab();
+        m_agentDock->setCompletionStatus(success, message);
         m_agentDock->setResumable(m_agentSession->hasResumableSession());
+        if (success && m_agentSession->accessMode() != AgentTaskAccessMode::EditWithDiffApproval) {
+            const AgentTaskTemplate taskTemplate = AgentTaskTemplates::byId(m_agentSession->taskType());
+            auto* resultWindow = presentProjectPromptResult(
+                taskTemplate.displayName,
+                QStringLiteral("agent:") + m_agentSession->sessionId(),
+                {}, m_agentSession->goal(), false, false);
+            resultWindow->setWindowTitle(QStringLiteral("AI Agent Result — %1").arg(taskTemplate.displayName));
+            resultWindow->finalizeResponse(message);
+        }
         statusBar()->showMessage((success ? QStringLiteral("Agent session completed: ")
                                           : QStringLiteral("Agent session stopped: ")) + message.left(240),
                                  8000);
@@ -931,6 +942,11 @@ void MainWindow::setupConnections() {
     });
     connect(m_promptHistoryDock, &PromptHistoryDock::useProjectPromptRequested, this, [this](const QString& promptText) {
         onProjectCustomPrompt(promptText);
+    });
+    connect(m_promptHistoryDock, &PromptHistoryDock::useAgentPromptRequested, this, [this](const QString& promptText) {
+        m_agentDock->show();
+        m_agentDock->raise();
+        m_agentDock->setGoalText(promptText);
     });
 
     connect(m_projectFilterCombo, &QComboBox::currentIndexChanged, this, [this](int idx) {
@@ -1188,10 +1204,15 @@ void MainWindow::onModelsFetchedForStatus(quint64 requestId, const QStringList& 
         m_llmConnectRetryTimer.stop();
         m_llmConnectRetriesLeft = 0;
 
-        const auto cfg = ConfigManager::instance().aiConfig();
+        auto cfg = ConfigManager::instance().aiConfig();
         QString labelModel = cfg.modelName.trimmed();
         if (labelModel.isEmpty()) {
             labelModel = models.first();
+        }
+        if (cfg.contextWindowSource != QStringLiteral("manual")) {
+            cfg.contextWindow = ModelPresets::forModel(labelModel).contextWindow;
+            cfg.contextWindowSource = QStringLiteral("name");
+            ConfigManager::instance().setAiConfig(cfg);
         }
         if (labelModel.length() > 24) {
             labelModel = labelModel.left(22) + "..";
@@ -1883,7 +1904,7 @@ void MainWindow::onAgentStart(const QString& goal, const QStringList& selectedSk
             return;
         }
     }
-    ConfigManager::instance().setLastCustomPrompt(goal);
+    ConfigManager::instance().setLastCustomPrompt(wizard.goalText());
     m_agentDock->clearSessionView();
     m_agentSession->start(request, m_skillRegistry->buildContext(request.selectedSkills));
 }
@@ -2267,10 +2288,11 @@ ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString&
                                                                   const QString& taskId,
                                                                   const QString& systemPrompt,
                                                                   const QString& userPrompt,
-                                                                  bool appendProjectPromptTemplate) {
+                                                                  bool appendProjectPromptTemplate,
+                                                                  bool allowFollowUp) {
     auto* resWin = new ProjectPromptResultDialog(
-        promptTitle, m_projectMgr->projectRootPath(), taskId, systemPrompt, userPrompt, this);
-    m_projectPromptWindows.insert(taskId, resWin);
+        promptTitle, m_projectMgr->projectRootPath(), taskId, systemPrompt, userPrompt, this, allowFollowUp);
+    if (allowFollowUp) m_projectPromptWindows.insert(taskId, resWin);
 
     connect(resWin, &ProjectPromptResultDialog::cancelTaskRequested, m_taskQueue, &AiTaskQueue::cancelTaskById);
     connect(resWin, &ProjectPromptResultDialog::continueRequestTriggered, this,

@@ -162,7 +162,7 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
 AgentTaskRequest AgentTaskWizard::buildRequest() const {
     AgentTaskRequest value;
     value.taskType = m_templateCombo->currentData().toString();
-    value.goal = m_goalEdit->toPlainText().trimmed();
+    value.goal = goalText();
     value.expectedResult = m_expectedEdit->toPlainText().trimmed();
     value.actualResult = m_actualEdit->toPlainText().trimmed();
     value.acceptanceCriteria = m_acceptanceEdit->toPlainText().trimmed();
@@ -183,6 +183,10 @@ AgentTaskRequest AgentTaskWizard::request() const {
     AgentTaskRequest value = buildRequest();
     value.goal = AgentTaskTemplates::buildGoal(value);
     return value;
+}
+
+QString AgentTaskWizard::goalText() const {
+    return m_goalEdit->toPlainText().trimmed();
 }
 
 void AgentTaskWizard::applyTemplateDefaults() {

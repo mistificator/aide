@@ -15,6 +15,8 @@ private slots:
     void initTestCase();
     void readThenFinalPersistsJournal();
     void recoversFromInvalidModelResponse();
+    void continuesIncompleteJsonWithinSameStep();
+    void retriesTruncatedModelResponse();
     void detectsRepeatedActionLoop();
     void cancelAndResumeLatest();
     void pausesAtStepLimit();
@@ -33,6 +35,7 @@ void TestAgentSession::configure(FakeLlmServer& server) {
     config.modelName = QStringLiteral("agent-model");
     config.contextWindow = 8192;
     config.maxOutputCodeTokens = 256;
+    config.maxOutputAgentTokens = 256;
     config.timeoutSec = 5;
     ConfigManager::instance().setAiConfig(config);
     AiBehaviorConfig behavior = ConfigManager::instance().aiBehavior();
@@ -138,6 +141,91 @@ void TestAgentSession::recoversFromInvalidModelResponse() {
     QCOMPARE(events.size(), 2);
     QCOMPARE(events.first().toObject().value(QStringLiteral("action")).toString(), QStringLiteral("invalid_response"));
     QVERIFY(!events.first().toObject().value(QStringLiteral("success")).toBool());
+}
+
+void TestAgentSession::continuesIncompleteJsonWithinSameStep() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), "int main() {}\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    const QString partialResponse = QStringLiteral("{\"action\":\"final\",\"answer\":\"Recovered");
+    FakeHttpResponse incomplete;
+    incomplete.contentType = "application/x-ndjson";
+    incomplete.body = QJsonDocument(QJsonObject{
+        {QStringLiteral("response"), partialResponse},
+        {QStringLiteral("done_reason"), QStringLiteral("stop")}
+    }).toJson(QJsonDocument::Compact) + "\n";
+    server.enqueueResponse(incomplete);
+    FakeHttpResponse continuation;
+    continuation.contentType = "application/x-ndjson";
+    continuation.body = QJsonDocument(QJsonObject{
+        {QStringLiteral("response"), QStringLiteral(" JSON\"}")},
+        {QStringLiteral("done_reason"), QStringLiteral("stop")}
+    }).toJson(QJsonDocument::Compact) + "\n";
+    server.enqueueResponse(continuation);
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    queue.setLlmConnected(true);
+    session.start(request());
+    QVERIFY(finished.wait(15000));
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("Recovered JSON"));
+    QCOMPARE(server.requestCount(), 2);
+    QCOMPARE(server.requestCount(QStringLiteral("/api/generate")), 1);
+    QCOMPARE(server.requestCount(QStringLiteral("/api/chat")), 1);
+    const QJsonArray messages = QJsonDocument::fromJson(server.requests().at(1).body).object()
+                                    .value(QStringLiteral("messages")).toArray();
+    QCOMPARE(messages.size(), 4);
+    QCOMPARE(messages.at(2).toObject().value(QStringLiteral("role")).toString(), QStringLiteral("assistant"));
+    QCOMPARE(messages.at(2).toObject().value(QStringLiteral("content")).toString(), partialResponse);
+    QVERIFY(messages.at(3).toObject().value(QStringLiteral("content")).toString().contains(QStringLiteral("incomplete JSON")));
+    const QJsonObject journal = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object();
+    QCOMPARE(journal.value(QStringLiteral("step")).toInt(), 1);
+    const QJsonArray events = journal.value(QStringLiteral("events")).toArray();
+    QCOMPARE(events.size(), 1);
+    QCOMPARE(events.first().toObject().value(QStringLiteral("action")).toString(), QStringLiteral("final"));
+    QVERIFY(events.first().toObject().value(QStringLiteral("success")).toBool());
+}
+
+void TestAgentSession::retriesTruncatedModelResponse() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), "int main() {}\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    FakeHttpResponse truncated;
+    truncated.contentType = "application/x-ndjson";
+    truncated.body = R"({"response":"{\"action\":\"read_file\",\"arguments\":","done_reason":"length"})" "\n";
+    server.enqueueResponse(truncated);
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Recovered after truncation")}});
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    queue.setLlmConnected(true);
+    session.start(request());
+    QVERIFY(finished.wait(15000));
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("Recovered after truncation"));
+    QCOMPARE(server.requestCount(), 2);
+    const QJsonArray events = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object()
+                                  .value(QStringLiteral("events")).toArray();
+    QCOMPARE(events.size(), 2);
+    QCOMPARE(events.first().toObject().value(QStringLiteral("action")).toString(),
+             QStringLiteral("truncated_response"));
+    QVERIFY(session.displayState().startsWith(QStringLiteral("RESULT\nRecovered after truncation")));
 }
 
 void TestAgentSession::detectsRepeatedActionLoop() {

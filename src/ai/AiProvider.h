@@ -20,7 +20,8 @@ public:
                      bool stream,
                      const AiConnectionConfig& cfg,
                      int maxOutputTokensOverride = -1,
-                     const QVector<AiChatMessage>& history = {});
+                     const QVector<AiChatMessage>& history = {},
+                     bool allowTruncatedResponse = false);
     void abortActiveRequest();
 
 signals:
@@ -33,7 +34,8 @@ signals:
                          int thinkingTokens,
                          qint64 elapsedMs,
                          double tokensPerSec);
-    void requestFinished(const QString& taskId, const QString& fullResponse);
+    void requestFinished(const QString& taskId, const QString& fullResponse,
+                         bool responseTruncated, const QString& finishReason);
     void requestError(const QString& taskId, const QString& errorMessage);
     void requestTimedOut(const QString& taskId);
     void debugLog(const QString& category, const QString& summary, const QString& payload);
@@ -70,6 +72,7 @@ private:
     QString m_activeTaskId, m_accumulatedResponse;
     AiBackendType m_activeBackend = AiBackendType::Ollama;
     bool m_isStreaming = false, m_aborted = false;
+    bool m_allowTruncatedResponse = false;
     QByteArray m_streamBuffer;
     QString m_finishReason;
     bool m_responseTruncated = false;

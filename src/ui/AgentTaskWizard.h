@@ -21,6 +21,7 @@ public:
                     QWidget* parent = nullptr);
 
     AgentTaskRequest request() const;
+    QString goalText() const;
 
 private:
     void applyTemplateDefaults();

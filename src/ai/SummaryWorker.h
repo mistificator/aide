@@ -69,6 +69,7 @@ private:
         QString rollingSummary;
         QVector<QString> chunks;
         int nextChunk = 0;
+        int continuationCount = 0;
         int maxOutputTokens = 0;
         int contextWindow = 0;
         bool projectSummary = false;
@@ -84,6 +85,7 @@ private:
                              int maxOutputTokens,
                              int contextWindow);
     void enqueueNextSummaryChunk(const QString& key);
+    void enqueueSummaryContinuation(const QString& key, const AiTask& previousTask, const QString& partialSummary);
     void finishSummaryJob(const QString& key, const QString& finalSummary);
     void cancelSummaryJob(const QString& key);
     void updateTimerInterval();

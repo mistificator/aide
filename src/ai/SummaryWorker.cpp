@@ -255,6 +255,36 @@ void SummaryWorker::enqueueNextSummaryChunk(const QString& key) {
     m_summaryTaskJobs.insert(job.currentTaskId, key);
 }
 
+void SummaryWorker::enqueueSummaryContinuation(const QString& key,
+                                               const AiTask& previousTask,
+                                               const QString& partialSummary) {
+    auto it = m_summaryJobs.find(key);
+    if (it == m_summaryJobs.end() || partialSummary.trimmed().isEmpty()) return;
+    SummaryJob& job = it.value();
+
+    AiTask task;
+    task.priority = job.priority;
+    task.targetType = previousTask.targetType;
+    task.filePath = key;
+    task.fileSha256 = job.sha256;
+    task.llmModel = job.llmModel;
+    task.maxOutputTokens = job.maxOutputTokens;
+    task.contextWindow = job.contextWindow;
+    task.systemPrompt = previousTask.systemPrompt;
+    task.conversationHistory = previousTask.conversationHistory;
+    task.conversationHistory.append({QStringLiteral("user"), previousTask.userPrompt});
+    task.conversationHistory.append({QStringLiteral("assistant"), partialSummary});
+    task.userPrompt = m_projectMgr->projectMode() == ProjectMode::Documents
+                          ? QStringLiteral("The summary above stopped at the output limit. Continue from the exact stopping point and complete it. Output only the missing remainder; do not repeat or rewrite earlier text.")
+                          : QStringLiteral("The technical summary above stopped at the output limit. Continue from the exact stopping point and complete it. Preserve important APIs, dependencies and unresolved issues. Output only the missing remainder; do not repeat or rewrite earlier text.");
+    task.isContinuation = true;
+    task.appendToPreviousOutput = true;
+    task.previousOutput = partialSummary;
+    task.stream = true;
+    job.currentTaskId = m_taskQueue->enqueueTask(task);
+    m_summaryTaskJobs.insert(job.currentTaskId, key);
+}
+
 void SummaryWorker::finishSummaryJob(const QString& key, const QString& finalSummary) {
     if (!m_summaryJobs.contains(key)) return;
     const SummaryJob job = m_summaryJobs.take(key);
@@ -570,8 +600,17 @@ void SummaryWorker::onTaskCompleted(const AiTask& task, const QString& resultTex
     if (!jobKey.isEmpty()) {
         auto it = m_summaryJobs.find(jobKey);
         if (it == m_summaryJobs.end() || it->currentTaskId != task.taskId) return;
-        it->rollingSummary = resultText.trimmed();
+        if (task.responseTruncated && it->continuationCount == 0 && !resultText.trimmed().isEmpty()) {
+            ++it->continuationCount;
+            enqueueSummaryContinuation(jobKey, task, resultText);
+            return;
+        }
+        const QString completedSummary = (task.appendToPreviousOutput && !task.previousOutput.isEmpty())
+                                             ? (task.previousOutput + "\n" + resultText)
+                                             : resultText;
+        it->rollingSummary = completedSummary.trimmed();
         ++it->nextChunk;
+        it->continuationCount = 0;
         if (it->nextChunk < it->chunks.size()) {
             enqueueNextSummaryChunk(jobKey);
             return;

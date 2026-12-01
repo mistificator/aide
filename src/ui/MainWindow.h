@@ -110,7 +110,8 @@ private:
                                                           const QString& taskId,
                                                           const QString& systemPrompt,
                                                           const QString& userPrompt,
-                                                          bool appendProjectPromptTemplate);
+                                                          bool appendProjectPromptTemplate,
+                                                          bool allowFollowUp = true);
 
     void refreshProfileSelectors();
     void startLlmConnectionCheck(bool allowLocalStartupRetries = false);

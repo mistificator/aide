@@ -9,10 +9,13 @@
 #include <QTemporaryDir>
 #include <QTreeWidget>
 #include "core/ProjectManager.h"
+#include "ui/AgentDock.h"
 #include "ui/AgentTaskWizard.h"
+#include "ui/AppIcon.h"
 #include "ui/DiffViewerDialog.h"
 #include "ui/MarkdownRenderer.h"
 #include "ui/ProjectPromptResultDialog.h"
+#include "ui/PromptHistoryDock.h"
 #include "ui/RecursiveSummaryDialog.h"
 #include "ui/SkillSelectionComboBox.h"
 #include "testutils.h"
@@ -24,6 +27,9 @@ private slots:
     void markdownRenderingEscapesAndFormats();
     void skillSelectionAndRefresh();
     void wizardBuildsCompleteRequest();
+    void agentWizardHasDistinctIcon();
+    void taskWizardAcceptsEmptyGoal();
+    void agentGoalCanBeFilledFromHistory();
     void diffViewerShowsBeforeAndAfter();
     void promptResultStreamingModesAndSnippets();
     void projectFileSelectorPresets();
@@ -133,6 +139,7 @@ void TestUiHelpers::wizardBuildsCompleteRequest() {
     }
     QVERIFY(goal && expected && actual && acceptance && constraints);
     goal->setPlainText(QStringLiteral("Fix incorrect return value"));
+    QCOMPARE(wizard.goalText(), QStringLiteral("Fix incorrect return value"));
     expected->setPlainText(QStringLiteral("Returns zero"));
     actual->setPlainText(QStringLiteral("Returns one"));
     acceptance->setPlainText(QStringLiteral("Existing API unchanged"));
@@ -163,6 +170,51 @@ void TestUiHelpers::wizardBuildsCompleteRequest() {
                                         QStringLiteral("No broad refactor"), QStringLiteral("src/core")}) {
         QVERIFY(result.goal.contains(expectedText));
     }
+}
+
+void TestUiHelpers::agentWizardHasDistinctIcon() {
+    const QImage wizard = AppIcon::renderActionPixmap(AppIcon::ActionIcon::AgentTaskWizard, 32).toImage();
+    const QImage prompt = AppIcon::renderActionPixmap(AppIcon::ActionIcon::ProjectCustomPrompt, 32).toImage();
+    QVERIFY(!wizard.isNull());
+    QVERIFY(wizard != prompt);
+}
+
+void TestUiHelpers::taskWizardAcceptsEmptyGoal() {
+    AgentDock agent;
+    agent.setProjectAvailable(true);
+    QSignalSpy started(&agent, &AgentDock::startRequested);
+    QPushButton* wizardButton = nullptr;
+    for (QPushButton* button : agent.findChildren<QPushButton*>()) {
+        if (button->text() == QStringLiteral("Task Wizard...")) wizardButton = button;
+    }
+    QVERIFY(wizardButton);
+    QVERIFY(wizardButton->isEnabled());
+    wizardButton->click();
+    QCOMPARE(started.size(), 1);
+    QVERIFY(started.first().at(0).toString().isEmpty());
+}
+
+void TestUiHelpers::agentGoalCanBeFilledFromHistory() {
+    PromptHistoryItem item;
+    item.text = QStringLiteral("Improve the agent history integration");
+    ConfigManager::instance().setPromptHistory({item});
+    PromptHistoryDock history;
+    AgentDock agent;
+    QSignalSpy useAgent(&history, &PromptHistoryDock::useAgentPromptRequested);
+    connect(&history, &PromptHistoryDock::useAgentPromptRequested, &agent, &AgentDock::setGoalText);
+    auto* useAgentButton = history.findChild<QPushButton*>(QStringLiteral("useAgentPromptButton"));
+    QVERIFY(useAgentButton);
+    QVERIFY(useAgentButton->isEnabled());
+    useAgentButton->click();
+    QCOMPARE(useAgent.size(), 1);
+    QCOMPARE(useAgent.first().first().toString(), item.text);
+    QPlainTextEdit* goal = nullptr;
+    for (QPlainTextEdit* edit : agent.findChildren<QPlainTextEdit*>()) {
+        if (edit->placeholderText().startsWith(QStringLiteral("Describe a focused project task"))) goal = edit;
+    }
+    QVERIFY(goal);
+    QCOMPARE(goal->toPlainText(), item.text);
+    ConfigManager::instance().setPromptHistory({});
 }
 
 void TestUiHelpers::diffViewerShowsBeforeAndAfter() {
@@ -225,6 +277,14 @@ void TestUiHelpers::promptResultStreamingModesAndSnippets() {
     dialog.appendStreamChunk(QStringLiteral("\nAdditional answer"));
     dialog.markFailedOrCancelled(QStringLiteral("Synthetic cancellation"));
     QVERIFY(dialog.findChildren<QLabel*>().size() > 0);
+
+    ProjectPromptResultDialog agentResult(QStringLiteral("Explore Project"), project.path(),
+                                          QStringLiteral("agent:1"), {}, QStringLiteral("Inspect"), nullptr, false);
+    agentResult.finalizeResponse(QStringLiteral("## Findings\n\nNo issues found."));
+    agentResult.beginFollowUpStream(QStringLiteral("unexpected"), QStringLiteral("Follow-up"), false);
+    QCOMPARE(agentResult.taskId(), QStringLiteral("agent:1"));
+    agentResult.setDisplaySubMode(MarkdownDisplaySubMode::RenderedMarkdown);
+    QCOMPARE(agentResult.displaySubMode(), MarkdownDisplaySubMode::RenderedMarkdown);
 
     ProjectPromptResultDialog embedded(project.path());
     QCOMPARE(embedded.viewerMode(), MarkdownViewerMode::MarkdownDocumentViewer);

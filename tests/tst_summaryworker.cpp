@@ -14,6 +14,7 @@ private slots:
     void initTestCase();
     void chunkedFileAndProjectSummary();
     void continuationUsesHistoryAndAppends();
+    void automaticallyContinuesTruncatedSummaryOnce();
     void batchSchedulingAndAutoSummaryFilter();
     void failedSummaryClearsPendingState();
 
@@ -155,6 +156,52 @@ void TestSummaryWorker::continuationUsesHistoryAndAppends() {
     const QJsonObject request = QJsonDocument::fromJson(server.lastRequest().body).object();
     QVERIFY(request.value(QStringLiteral("messages")).toArray().last().toObject()
                 .value(QStringLiteral("content")).toString().contains(QStringLiteral("Add architecture note")));
+}
+
+void TestSummaryWorker::automaticallyContinuesTruncatedSummaryOnce() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QByteArray content("int value = 1;\n");
+    QVERIFY(TestUtils::writeFile(temp.filePath("value.cpp"), content));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    FakeHttpResponse truncated;
+    truncated.contentType = "application/x-ndjson";
+    truncated.body = QJsonDocument(QJsonObject{{QStringLiteral("response"), QStringLiteral("Purpose: stores one value")},
+                                                {QStringLiteral("done_reason"), QStringLiteral("length")}})
+                         .toJson(QJsonDocument::Compact) + "\n";
+    server.enqueueResponse(truncated);
+    FakeHttpResponse truncatedAgain;
+    truncatedAgain.contentType = "application/x-ndjson";
+    truncatedAgain.body = QJsonDocument(QJsonObject{{QStringLiteral("response"), QStringLiteral("and exposes it through the value API.")},
+                                                     {QStringLiteral("done_reason"), QStringLiteral("length")}})
+                              .toJson(QJsonDocument::Compact) + "\n";
+    server.enqueueResponse(truncatedAgain);
+    enqueueAnswer(server, QStringLiteral("This response must not be requested."));
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    SummaryWorker worker(&project, &queue);
+    queue.setLlmConnected(true);
+    worker.forceRebuildFileSummary(temp.filePath("value.cpp"), content, 64, 2048);
+    QVERIFY(TestUtils::waitUntil([&] {
+        return project.fileContext(QStringLiteral("value.cpp")).summaryCreated && queue.isIdle();
+    }));
+    QCOMPARE(server.requestCount(), 2);
+    QCOMPARE(project.fileContext(QStringLiteral("value.cpp")).aiSummary,
+             QStringLiteral("Purpose: stores one value\nand exposes it through the value API."));
+    QCOMPARE(server.lastRequest().path, QStringLiteral("/api/chat"));
+    const QJsonArray messages = QJsonDocument::fromJson(server.lastRequest().body).object()
+                                    .value(QStringLiteral("messages")).toArray();
+    QVERIFY(messages.size() >= 2);
+    QCOMPARE(messages[messages.size() - 2].toObject().value(QStringLiteral("role")).toString(),
+             QStringLiteral("assistant"));
+    QCOMPARE(messages[messages.size() - 2].toObject().value(QStringLiteral("content")).toString(),
+             QStringLiteral("Purpose: stores one value"));
+    QVERIFY(messages.last().toObject().value(QStringLiteral("content")).toString()
+                .contains(QStringLiteral("missing remainder")));
 }
 
 void TestSummaryWorker::batchSchedulingAndAutoSummaryFilter() {

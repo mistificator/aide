@@ -42,6 +42,7 @@ struct AiConnectionConfig {
     double topP = 0.9;
     int maxOutputCodeTokens = 8192;
     int maxOutputSummaryTokens = 1024;
+    int maxOutputAgentTokens = 8192;
     int contextWindow = 32768;
     QString contextWindowSource = QStringLiteral("preset");
     int timeoutSec = 120;

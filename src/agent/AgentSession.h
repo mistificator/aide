@@ -28,6 +28,10 @@ public:
     bool hasResumableSession() const;
     QString displayState() const;
     QString sessionFilePath() const { return m_sessionFilePath; }
+    QString sessionId() const { return m_sessionId; }
+    QString taskType() const { return m_taskType; }
+    QString goal() const { return m_goal; }
+    AgentTaskAccessMode accessMode() const { return m_accessMode; }
 
 signals:
     void traceAppended(const QString& line);
@@ -46,8 +50,10 @@ private:
     void enqueueNextStep();
     void finish(bool success, const QString& message, const QString& status);
     void appendEvent(const AgentEvent& event);
-    void processModelResponse(const QString& response);
+    void processModelResponse(const QString& response, const AiTask& task);
+    void enqueueIncompleteJsonContinuation(const AiTask& previousTask, const QString& partialResponse);
     QString buildSystemPrompt(const QString& skillsContext) const;
+    QString progressReport(const QString& reason) const;
     QString sessionDirectory() const;
     QString latestSessionFile() const;
     bool saveSession();
@@ -60,6 +66,7 @@ private:
     WorkspaceTools* m_tools = nullptr;
     bool m_running = false;
     int m_invalidResponses = 0;
+    bool m_jsonContinuationAttempted = false;
     QString m_currentTaskId;
     QString m_pendingToolRequestId;
     QString m_pendingAction;

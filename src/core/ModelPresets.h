@@ -9,6 +9,7 @@ struct ModelPreset {
     int contextWindow = 32768;
     int maxOutputCodeTokens = 4096;
     int maxOutputSummaryTokens = 1024;
+    int maxOutputAgentTokens = 8192;
 };
 
 class ModelPresets {
