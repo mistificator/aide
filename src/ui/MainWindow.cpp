@@ -767,7 +767,16 @@ void MainWindow::setupConnections() {
     connect(m_agentSession, &AgentSession::stateChanged, this, [this]() {
         m_agentDock->setStateText(m_agentSession->displayState());
     });
-    connect(m_agentSession, &AgentSession::runningChanged, this, [this](bool) {
+    connect(m_agentSession, &AgentSession::runningChanged, this, [this](bool running) {
+        if (!running && ConfigManager::instance().aiBehavior().autoSummaryMode != AutoSummaryMode::None) {
+            for (int i = 0; i < m_tabWidget->count(); ++i) {
+                if (auto* ed = m_tabWidget->editorAt(i); ed && !ed->filePath().isEmpty()) {
+                    m_summaryWorker->checkAndScheduleFileSummary(ed->filePath(), ed->toPlainText().toUtf8());
+                }
+            }
+        }
+        m_taskQueue->setBackgroundTasksPaused(running);
+        m_summaryWorker->setAgentSessionRunning(running);
         refreshAgentSessionUi();
     });
     connect(m_agentSession, &AgentSession::finished, this, [this](bool success, const QString& message) {
@@ -906,12 +915,17 @@ void MainWindow::setupConnections() {
     });
 
     connect(m_taskQueue, &AiTaskQueue::queueStatusChanged, this, [this](int high, int low, bool busy) {
+        const QList<AiTask> foreground = m_taskQueue->highQueueTasks();
+        const int agents = static_cast<int>(std::count_if(foreground.begin(), foreground.end(), [](const AiTask& task) {
+            return task.priority == TaskPriority::Medium_AgentStep;
+        }));
+        const int users = high - agents;
         if (!busy && high == 0 && low == 0) {
             m_queueStatusBtn->setText("AI: Idle");
         } else if (!m_taskQueue->isLlmConnected() && !busy) {
-            m_queueStatusBtn->setText(QString("AI: Waiting for LLM (User: %1 | Bg: %2)").arg(high).arg(low));
+            m_queueStatusBtn->setText(QString("AI: Waiting for LLM (User: %1 | Agent: %2 | Bg: %3)").arg(users).arg(agents).arg(low));
         } else {
-            m_queueStatusBtn->setText(QString("AI: Busy (User: %1 | Background: %2)").arg(high).arg(low));
+            m_queueStatusBtn->setText(QString("AI: Busy (User: %1 | Agent: %2 | Background: %3)").arg(users).arg(agents).arg(low));
         }
     });
 

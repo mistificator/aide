@@ -18,13 +18,15 @@ public:
     SummaryWorker(ProjectManager* projMgr, AiTaskQueue* queue, QObject* parent = nullptr);
     void cancelProjectWork();
     void resumeProjectWork();
+    void setAgentSessionRunning(bool running);
 
 public slots:
     void checkAndScheduleFileSummary(const QString& filePath, const QByteArray& content);
     void forceRebuildFileSummary(const QString& filePath,
                                  const QByteArray& content,
                                  int maxOutputTokensOverride = 0,
-                                 int contextWindowOverride = 0);
+                                 int contextWindowOverride = 0,
+                                 TaskPriority priority = TaskPriority::High_UserAction);
     int scheduleFileSummariesBatch(const QVector<BatchFileSummaryItem>& items,
                                    int maxOutputTokensOverride = 0,
                                    int contextWindowOverride = 0);
@@ -58,6 +60,7 @@ private:
     struct DeferredScopeLimits {
         int maxOutputTokens = 0;
         int contextWindow = 0;
+        TaskPriority priority = TaskPriority::High_UserAction;
     };
 
     struct SummaryJob {
@@ -92,7 +95,8 @@ private:
     void scheduleNextDirtyProjectSummaryIfIdle();
     void scheduleReadyDeferredProjectSummaries();
     bool areDependenciesReadyForScope(const QString& subRel) const;
-    void enqueueProjectSummaryNow(const QString& subRel, int maxOutputTokensOverride, int contextWindowOverride);
+    void enqueueProjectSummaryNow(const QString& subRel, int maxOutputTokensOverride, int contextWindowOverride,
+                                  TaskPriority priority);
     bool hasPendingFileSummariesForScope(const QString& subRel) const;
     QString buildSystemPromptForNode(const QString& subprojectRel) const;
     QString promptTemplate(const QString& actionKey) const;
@@ -104,7 +108,9 @@ private:
     AiTaskQueue* m_taskQueue = nullptr;
     QTimer m_projectRebuildTimer;
     QMap<QString, DeferredScopeLimits> m_deferredProjectScopes;
+    QMap<QString, BatchFileSummaryItem> m_deferredAgentFileSummaries;
     QMap<QString, SummaryJob> m_summaryJobs;
     QMap<QString, QString> m_summaryTaskJobs;
     bool m_projectWorkSuspended = false;
+    bool m_agentSessionRunning = false;
 };

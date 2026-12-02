@@ -43,6 +43,7 @@ SummaryWorker::SummaryWorker(ProjectManager* projMgr, AiTaskQueue* queue, QObjec
                 });
         connect(m_projectMgr, &ProjectManager::projectClosed, this, [this]() {
             m_deferredProjectScopes.clear();
+            m_deferredAgentFileSummaries.clear();
             m_summaryJobs.clear();
             m_summaryTaskJobs.clear();
         });
@@ -54,6 +55,7 @@ SummaryWorker::SummaryWorker(ProjectManager* projMgr, AiTaskQueue* queue, QObjec
 void SummaryWorker::cancelProjectWork() {
     m_projectWorkSuspended = true;
     m_deferredProjectScopes.clear();
+    m_deferredAgentFileSummaries.clear();
     if (m_taskQueue) m_taskQueue->cancelAllProjectTasks();
     m_summaryJobs.clear();
     m_summaryTaskJobs.clear();
@@ -61,6 +63,20 @@ void SummaryWorker::cancelProjectWork() {
 
 void SummaryWorker::resumeProjectWork() {
     m_projectWorkSuspended = false;
+}
+
+void SummaryWorker::setAgentSessionRunning(bool running) {
+    if (m_agentSessionRunning == running) return;
+    m_agentSessionRunning = running;
+    if (running) return;
+
+    const QMap<QString, BatchFileSummaryItem> deferred = m_deferredAgentFileSummaries;
+    m_deferredAgentFileSummaries.clear();
+    for (const BatchFileSummaryItem& item : deferred) {
+        checkAndScheduleFileSummary(item.filePath, item.content);
+    }
+    scheduleReadyDeferredProjectSummaries();
+    QTimer::singleShot(0, this, &SummaryWorker::scheduleNextDirtyProjectSummaryIfIdle);
 }
 
 QString SummaryWorker::makeProjectSummaryTaskKey(const QString& subprojectRel) {
@@ -158,6 +174,10 @@ void SummaryWorker::checkAndScheduleFileSummary(const QString& filePath, const Q
     }
 
     QString relPath = m_projectMgr->toRelativePath(filePath);
+    if (m_agentSessionRunning) {
+        m_deferredAgentFileSummaries.insert(relPath, {filePath, content});
+        return;
+    }
     if (m_taskQueue->hasPendingOrActiveTask(TaskTargetType::FileSummary, relPath)) {
         return;
     }
@@ -172,7 +192,7 @@ void SummaryWorker::checkAndScheduleFileSummary(const QString& filePath, const Q
         return;
     }
 
-    forceRebuildFileSummary(filePath, content);
+    forceRebuildFileSummary(filePath, content, 0, 0, TaskPriority::Low_BackgroundSummary);
 }
 
 void SummaryWorker::startChunkedSummary(const QString& key,
@@ -308,7 +328,8 @@ void SummaryWorker::cancelSummaryJob(const QString& key) {
 void SummaryWorker::forceRebuildFileSummary(const QString& filePath,
                                             const QByteArray& content,
                                             int maxOutputTokensOverride,
-                                            int contextWindowOverride) {
+                                            int contextWindowOverride,
+                                            TaskPriority priority) {
     if (m_projectWorkSuspended || filePath.isEmpty() || content.trimmed().isEmpty() || !m_projectMgr) return;
 
     const auto& cfg = ConfigManager::instance().aiConfig();
@@ -318,7 +339,7 @@ void SummaryWorker::forceRebuildFileSummary(const QString& filePath,
     const int maxTokens = maxOutputTokensOverride > 0 ? maxOutputTokensOverride : cfg.maxOutputSummaryTokens;
     const int contextWindow = contextWindowOverride > 0 ? contextWindowOverride : cfg.contextWindow;
     startChunkedSummary(relPath, ownerSubRel, sha256, QString::fromUtf8(content), false,
-                        TaskPriority::Low_BackgroundSummary, maxTokens, contextWindow);
+                        priority, maxTokens, contextWindow);
 }
 
 int SummaryWorker::scheduleFileSummariesBatch(const QVector<BatchFileSummaryItem>& items,
@@ -339,7 +360,7 @@ int SummaryWorker::scheduleFileSummariesBatch(const QVector<BatchFileSummaryItem
         const QString ownerSubRel = m_projectMgr->owningProjectRelPathForFile(relPath);
         const QString sha256 = ProjectManager::computeSha256(item.content);
         startChunkedSummary(relPath, ownerSubRel, sha256, QString::fromUtf8(item.content), false,
-                            TaskPriority::Low_BackgroundSummary, maxTokens, ctxWindow);
+                            TaskPriority::High_UserAction, maxTokens, ctxWindow);
         ++scheduled;
     }
     m_projectMgr->endBatchUpdate();
@@ -398,8 +419,10 @@ void SummaryWorker::continueFileSummary(const QString& filePath,
 
 void SummaryWorker::enqueueProjectSummaryNow(const QString& subRel,
                                              int maxOutputTokensOverride,
-                                             int contextWindowOverride) {
-    if (m_projectWorkSuspended || !m_projectMgr || !m_projectMgr->hasOpenProject()) return;
+                                             int contextWindowOverride,
+                                             TaskPriority priority) {
+    if (m_projectWorkSuspended || (m_agentSessionRunning && priority == TaskPriority::Low_BackgroundSummary) ||
+        !m_projectMgr || !m_projectMgr->hasOpenProject()) return;
     const QString digest = m_projectMgr->buildAggregatedFilesDigest(subRel);
     if (digest.trimmed().isEmpty()) return;
 
@@ -409,7 +432,7 @@ void SummaryWorker::enqueueProjectSummaryNow(const QString& subRel,
     const int maxTokens = maxOutputTokensOverride > 0 ? maxOutputTokensOverride : cfg.maxOutputSummaryTokens;
     const int contextWindow = contextWindowOverride > 0 ? contextWindowOverride : cfg.contextWindow;
     startChunkedSummary(taskKey, subRel, {}, digest, true,
-                        TaskPriority::Low_BackgroundSummary, maxTokens, contextWindow);
+                        priority, maxTokens, contextWindow);
 }
 
 void SummaryWorker::scheduleReadyDeferredProjectSummaries() {
@@ -424,9 +447,11 @@ void SummaryWorker::scheduleReadyDeferredProjectSummaries() {
     });
 
     for (const QString& scopeRel : keys) {
+        const DeferredScopeLimits lim = m_deferredProjectScopes.value(scopeRel);
+        if (m_agentSessionRunning && lim.priority == TaskPriority::Low_BackgroundSummary) continue;
         if (areDependenciesReadyForScope(scopeRel)) {
-            const DeferredScopeLimits lim = m_deferredProjectScopes.take(scopeRel);
-            enqueueProjectSummaryNow(scopeRel, lim.maxOutputTokens, lim.contextWindow);
+            m_deferredProjectScopes.remove(scopeRel);
+            enqueueProjectSummaryNow(scopeRel, lim.maxOutputTokens, lim.contextWindow, lim.priority);
         }
     }
 }
@@ -472,7 +497,8 @@ void SummaryWorker::forceRebuildProjectSummary(int maxOutputTokensOverride,
 
         if (needsBuild) {
             m_projectMgr->markProjectSummaryDirty(currentScope, false);
-            m_deferredProjectScopes.insert(currentScope, {maxOutputTokensOverride, contextWindowOverride});
+            m_deferredProjectScopes.insert(currentScope, {maxOutputTokensOverride, contextWindowOverride,
+                                                          TaskPriority::High_UserAction});
             return true;
         }
         return false;
@@ -532,7 +558,8 @@ void SummaryWorker::continueProjectSummary(const QString& followUpInstruction,
 }
 
 void SummaryWorker::scheduleNextDirtyProjectSummaryIfIdle() {
-    if (m_projectWorkSuspended || !m_projectMgr || !m_projectMgr->hasOpenProject() || !m_taskQueue) return;
+    if (m_projectWorkSuspended || m_agentSessionRunning || !m_projectMgr ||
+        !m_projectMgr->hasOpenProject() || !m_taskQueue) return;
 
     if (!m_deferredProjectScopes.isEmpty()) {
         scheduleReadyDeferredProjectSummaries();
@@ -557,7 +584,7 @@ void SummaryWorker::scheduleNextDirtyProjectSummaryIfIdle() {
         }
         const QString digest = m_projectMgr->buildAggregatedFilesDigest(subRel);
         if (!digest.trimmed().isEmpty()) {
-            enqueueProjectSummaryNow(subRel, 0, 0);
+            enqueueProjectSummaryNow(subRel, 0, 0, TaskPriority::Low_BackgroundSummary);
             return;
         }
     }

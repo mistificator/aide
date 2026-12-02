@@ -119,7 +119,7 @@ void TestAiTaskQueue::priorityAndRealProviderIntegration() {
     FakeLlmServer server;
     QVERIFY(server.start());
     configureServer(server);
-    for (const char* answer : {"high", "low"}) {
+    for (const char* answer : {"user", "agent", "low"}) {
         server.enqueueJson({{QStringLiteral("response"), QString::fromLatin1(answer)}});
     }
     AiProvider provider;
@@ -127,17 +127,28 @@ void TestAiTaskQueue::priorityAndRealProviderIntegration() {
     QSignalSpy started(&queue, &AiTaskQueue::taskStarted);
     QSignalSpy completed(&queue, &AiTaskQueue::taskCompleted);
     queue.enqueueTask(task(QStringLiteral("low"), TaskPriority::Low_BackgroundSummary));
-    queue.enqueueTask(task(QStringLiteral("high")));
-    QCOMPARE(queue.batchTotalCount(), 2);
+    queue.enqueueTask(task(QStringLiteral("agent"), TaskPriority::Medium_AgentStep));
+    queue.enqueueTask(task(QStringLiteral("user")));
+    QCOMPARE(queue.batchTotalCount(), 3);
+    QCOMPARE(queue.highQueueTasks().at(0).taskId, QStringLiteral("user"));
+    QCOMPARE(queue.highQueueTasks().at(1).taskId, QStringLiteral("agent"));
+    queue.setBackgroundTasksPaused(true);
     queue.setLlmConnected(true);
-    QVERIFY(TestUtils::waitUntil([&] { return completed.size() == 2 && queue.isIdle(); }));
+    QVERIFY(TestUtils::waitUntil([&] { return completed.size() == 2 && !queue.isProcessing(); }));
     QCOMPARE(started.size(), 2);
-    QCOMPARE(started[0].at(0).value<AiTask>().taskId, QStringLiteral("high"));
-    QCOMPARE(started[1].at(0).value<AiTask>().taskId, QStringLiteral("low"));
-    QCOMPARE(completed[0].at(1).toString(), QStringLiteral("high"));
-    QCOMPARE(completed[1].at(1).toString(), QStringLiteral("low"));
-    QCOMPARE(queue.batchCompletedCount(), 2);
+    QCOMPARE(started[0].at(0).value<AiTask>().taskId, QStringLiteral("user"));
+    QCOMPARE(started[1].at(0).value<AiTask>().taskId, QStringLiteral("agent"));
+    QCOMPARE(completed[0].at(1).toString(), QStringLiteral("user"));
+    QCOMPARE(completed[1].at(1).toString(), QStringLiteral("agent"));
+    QCOMPARE(queue.lowQueueTasks().size(), 1);
     QCOMPARE(server.requestCount(QStringLiteral("/api/generate")), 2);
+    queue.setBackgroundTasksPaused(false);
+    QVERIFY(TestUtils::waitUntil([&] { return completed.size() == 3 && queue.isIdle(); }));
+    QCOMPARE(started.size(), 3);
+    QCOMPARE(started[2].at(0).value<AiTask>().taskId, QStringLiteral("low"));
+    QCOMPARE(completed[2].at(1).toString(), QStringLiteral("low"));
+    QCOMPARE(queue.batchCompletedCount(), 3);
+    QCOMPARE(server.requestCount(QStringLiteral("/api/generate")), 3);
     QVERIFY(queue.totalBatchElapsedMs() >= 0);
     queue.setLlmConnected(false);
     QVERIFY(!queue.isLlmConnected());

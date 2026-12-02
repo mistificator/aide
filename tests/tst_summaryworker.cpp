@@ -8,6 +8,8 @@
 #include "fakellmserver.h"
 #include "testutils.h"
 
+Q_DECLARE_METATYPE(AiTask)
+
 class TestSummaryWorker : public QObject {
     Q_OBJECT
 private slots:
@@ -16,6 +18,8 @@ private slots:
     void continuationUsesHistoryAndAppends();
     void automaticallyContinuesTruncatedSummaryOnce();
     void batchSchedulingAndAutoSummaryFilter();
+    void manualSummariesAreUserTasks();
+    void automaticSummariesWaitForAgentSession();
     void failedSummaryClearsPendingState();
 
 private:
@@ -50,6 +54,7 @@ void TestSummaryWorker::enqueueAnswer(FakeLlmServer& server, const QString& answ
 }
 
 void TestSummaryWorker::initTestCase() {
+    qRegisterMetaType<AiTask>();
     QVERIFY(m_home.isValid());
     TestUtils::setIsolatedHome(m_home.path());
     QVERIFY(ConfigManager::instance().initializeStorage());
@@ -235,6 +240,79 @@ void TestSummaryWorker::batchSchedulingAndAutoSummaryFilter() {
     worker.forceRebuildFileSummary(temp.filePath("a.cpp"), "changed", 64, 2048);
     QVERIFY(queue.isIdle());
     worker.resumeProjectWork();
+}
+
+void TestSummaryWorker::manualSummariesAreUserTasks() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString filePath = temp.filePath("value.cpp");
+    const QByteArray content("int value = 1;\n");
+    QVERIFY(TestUtils::writeFile(filePath, content));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    SummaryWorker worker(&project, &queue);
+
+    worker.forceRebuildFileSummary(filePath, content, 64, 2048);
+    QCOMPARE(queue.highQueueTasks().size(), 1);
+    QVERIFY(queue.highQueueTasks().first().priority == TaskPriority::High_UserAction);
+    queue.cancelAllTasks();
+
+    QCOMPARE(worker.scheduleFileSummariesBatch({{filePath, content}}, 64, 2048), 1);
+    QCOMPARE(queue.highQueueTasks().size(), 1);
+    QVERIFY(queue.highQueueTasks().first().priority == TaskPriority::High_UserAction);
+    queue.cancelAllTasks();
+
+    project.updateFileSummary(QStringLiteral("value.cpp"), ProjectManager::computeSha256(content),
+                              QStringLiteral("summary-model"), QStringLiteral("Existing summary"));
+    worker.forceRebuildProjectSummary(64, 2048);
+    QCOMPARE(queue.highQueueTasks().size(), 1);
+    QCOMPARE(queue.highQueueTasks().first().targetType, TaskTargetType::ProjectSummary);
+    QVERIFY(queue.highQueueTasks().first().priority == TaskPriority::High_UserAction);
+    queue.cancelAllTasks();
+}
+
+void TestSummaryWorker::automaticSummariesWaitForAgentSession() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString filePath = temp.filePath("value.cpp");
+    const QByteArray initialContent("int value = 1;\n");
+    const QByteArray latestContent("int value = 2;\n");
+    QVERIFY(TestUtils::writeFile(filePath, initialContent));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    AiBehaviorConfig behavior = ConfigManager::instance().aiBehavior();
+    behavior.autoSummaryMode = AutoSummaryMode::FilesAndProject;
+    ConfigManager::instance().setAiBehavior(behavior);
+    enqueueAnswer(server, QStringLiteral("Latest file summary"));
+    enqueueAnswer(server, QStringLiteral("Regenerated project summary"));
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    SummaryWorker worker(&project, &queue);
+    QSignalSpy started(&queue, &AiTaskQueue::taskStarted);
+    queue.setLlmConnected(true);
+    worker.setAgentSessionRunning(true);
+    worker.checkAndScheduleFileSummary(filePath, initialContent);
+    worker.checkAndScheduleFileSummary(filePath, latestContent);
+    QVERIFY(queue.isIdle());
+    QCOMPARE(server.requestCount(), 0);
+
+    worker.setAgentSessionRunning(false);
+    QVERIFY(TestUtils::waitUntil([&] {
+        return project.projectSummary() == QStringLiteral("Regenerated project summary") && queue.isIdle();
+    }));
+    QCOMPARE(server.requestCount(), 2);
+    QCOMPARE(project.fileContext(QStringLiteral("value.cpp")).aiSummary, QStringLiteral("Latest file summary"));
+    QCOMPARE(project.fileContext(QStringLiteral("value.cpp")).sha256, ProjectManager::computeSha256(latestContent));
+    QCOMPARE(started.size(), 2);
+    QCOMPARE(started.at(0).at(0).value<AiTask>().targetType, TaskTargetType::FileSummary);
+    QCOMPARE(started.at(1).at(0).value<AiTask>().targetType, TaskTargetType::ProjectSummary);
+    QVERIFY(started.at(0).at(0).value<AiTask>().priority == TaskPriority::Low_BackgroundSummary);
+    QVERIFY(started.at(1).at(0).value<AiTask>().priority == TaskPriority::Low_BackgroundSummary);
 }
 
 void TestSummaryWorker::failedSummaryClearsPendingState() {

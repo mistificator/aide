@@ -12,6 +12,7 @@ class AiProvider;
 
 enum class TaskPriority {
     High_UserAction,
+    Medium_AgentStep,
     Low_BackgroundSummary
 };
 
@@ -61,6 +62,7 @@ public:
 
     void setLlmConnected(bool connected);
     bool isLlmConnected() const { return m_isLlmConnected; }
+    void setBackgroundTasksPaused(bool paused);
 
     QString enqueueTask(const AiTask& inputTask);
     void enqueueTasksBatch(const QVector<AiTask>& inputTasks);
@@ -107,6 +109,7 @@ private slots:
 private:
     static int estimateExpectedTokens(const AiTask& task);
     void prepareTaskDefaults(AiTask& task) const;
+    void insertForegroundTask(const AiTask& task);
     void startBatchTimerIfNeeded();
     void finalizeBatchTimerIfIdle();
     void emitStatus();
@@ -116,6 +119,7 @@ private:
     QQueue<AiTask> m_lowQueue;
     bool m_isProcessing = false;
     bool m_isLlmConnected = false;
+    bool m_backgroundTasksPaused = false;
     AiTask m_currentTask;
 
     QElapsedTimer m_batchTimer;

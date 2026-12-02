@@ -317,7 +317,7 @@ void AgentSession::enqueueNextStep() {
     }
 
     AiTask task;
-    task.priority = TaskPriority::High_UserAction;
+    task.priority = TaskPriority::Medium_AgentStep;
     task.targetType = TaskTargetType::AgentStep;
     task.filePath = QStringLiteral("[Agent Session %1]").arg(m_sessionId);
     task.maxOutputTokens = prepared.maxOutputTokens;

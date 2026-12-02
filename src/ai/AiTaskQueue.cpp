@@ -27,6 +27,15 @@ void AiTaskQueue::setLlmConnected(bool connected) {
     }
 }
 
+void AiTaskQueue::setBackgroundTasksPaused(bool paused) {
+    if (m_backgroundTasksPaused == paused) return;
+    m_backgroundTasksPaused = paused;
+    emitStatus();
+    if (!paused && !m_isProcessing && m_isLlmConnected) {
+        QTimer::singleShot(0, this, &AiTaskQueue::processNext);
+    }
+}
+
 int AiTaskQueue::estimateExpectedTokens(const AiTask& task) {
     const int promptTok = (task.userPrompt.length() + 3) / 4;
     int est = 512;
@@ -74,6 +83,17 @@ void AiTaskQueue::prepareTaskDefaults(AiTask& task) const {
         task.contextWindow = cfg.contextWindow;
     }
     task.expectedTokens = estimateExpectedTokens(task);
+}
+
+void AiTaskQueue::insertForegroundTask(const AiTask& task) {
+    int index = m_highQueue.size();
+    if (task.priority == TaskPriority::High_UserAction) {
+        index = 0;
+        while (index < m_highQueue.size() && m_highQueue[index].priority == TaskPriority::High_UserAction) {
+            ++index;
+        }
+    }
+    m_highQueue.insert(index, task);
 }
 
 void AiTaskQueue::startBatchTimerIfNeeded() {
@@ -135,14 +155,14 @@ QString AiTaskQueue::enqueueTask(const AiTask& inputTask) {
         startBatchTimerIfNeeded();
     }
 
-    if (task.priority == TaskPriority::High_UserAction) {
+    if (task.priority != TaskPriority::Low_BackgroundSummary) {
         if (task.targetEditor) {
             QString waitMsg = !m_isLlmConnected
                                   ? "Waiting for LLM connection..."
                                   : ((m_isProcessing || !m_highQueue.isEmpty()) ? "Queued..." : "Generating...");
             task.targetEditor->setAiBusy(true, waitMsg);
         }
-        m_highQueue.enqueue(task);
+        insertForegroundTask(task);
     } else {
         for (auto& existing : m_lowQueue) {
             if (existing.targetType == task.targetType &&
@@ -186,12 +206,12 @@ void AiTaskQueue::enqueueTasksBatch(const QVector<AiTask>& inputTasks) {
         AiTask task = rawTask;
         prepareTaskDefaults(task);
 
-        if (task.priority == TaskPriority::High_UserAction) {
+        if (task.priority != TaskPriority::Low_BackgroundSummary) {
             if (task.targetEditor) {
                 task.targetEditor->setAiBusy(
                     true, m_isLlmConnected ? "Queued..." : "Waiting for LLM connection...");
             }
-            m_highQueue.enqueue(std::move(task));
+            insertForegroundTask(task);
         } else {
             const QString key = QString::number(static_cast<int>(task.targetType))
             + QLatin1Char(':') + task.filePath.toLower();
@@ -428,7 +448,7 @@ void AiTaskQueue::processNext() {
 
     if (!m_highQueue.isEmpty()) {
         m_currentTask = m_highQueue.dequeue();
-    } else if (!m_lowQueue.isEmpty()) {
+    } else if (!m_lowQueue.isEmpty() && !m_backgroundTasksPaused) {
         m_currentTask = m_lowQueue.dequeue();
     } else {
         finalizeBatchTimerIfIdle();
