@@ -1,3 +1,4 @@
+// src/ui/AgentTaskWizard.cpp
 #include "AgentTaskWizard.h"
 #include "SkillSelectionComboBox.h"
 #include "../core/SkillRegistry.h"
@@ -6,15 +7,45 @@
 #include <QDir>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScreen>
 #include <QScrollArea>
 #include <QSpinBox>
 #include <QVBoxLayout>
+
+namespace {
+bool isValidRelativeScopeInput(const QString& rawInput, QString* outNormalized = nullptr) {
+    const QString trimmed = rawInput.trimmed();
+    if (trimmed.isEmpty()) {
+        if (outNormalized) outNormalized->clear();
+        return true;
+    }
+
+    QString slashesNormalized = trimmed;
+    slashesNormalized.replace('\\', '/');
+    if (QDir::isAbsolutePath(trimmed) || slashesNormalized.startsWith('/')) {
+        return false;
+    }
+
+    QString clean = QDir::cleanPath(slashesNormalized).replace('\\', '/');
+    while (clean.startsWith(QStringLiteral("./"))) clean.remove(0, 2);
+    if (clean == QStringLiteral(".")) clean.clear();
+
+    if (clean == QStringLiteral("..") || clean.startsWith(QStringLiteral("../")) ||
+        clean.contains(QStringLiteral("/../")) || QDir::isAbsolutePath(clean) ||
+        clean.startsWith('/')) {
+        return false;
+    }
+    if (outNormalized) *outNormalized = clean;
+    return true;
+}
+} // namespace
 
 AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
                                  const QString& activeFileRel,
@@ -23,7 +54,15 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
                                  QWidget* parent)
     : QDialog(parent), m_activeFileRel(activeFileRel) {
     setWindowTitle(QStringLiteral("Agent Task Wizard"));
-    resize(850, 850);
+
+    QSize initialSize(780, 680);
+    if (QScreen* targetScreen = parent && parent->screen() ? parent->screen() : QGuiApplication::primaryScreen()) {
+        const QRect avail = targetScreen->availableGeometry();
+        initialSize.setWidth(qBound(560, qMin(820, avail.width() * 85 / 100), avail.width() - 40));
+        initialSize.setHeight(qBound(500, qMin(760, avail.height() * 88 / 100), avail.height() - 40));
+    }
+    resize(initialSize);
+
     auto* outerLayout = new QVBoxLayout(this);
     auto* intro = new QLabel(
         QStringLiteral("Choose a workflow, fill only the relevant fields, review the generated task, then start. "
@@ -112,10 +151,10 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     executionForm->addRow(QStringLiteral("Optional skills:"), m_skillCombo);
     layout->addWidget(executionGroup);
 
-    layout->addWidget(new QLabel(QStringLiteral("Generated task preview (sent as pinned goal and constraints):"), page));
+    layout->addWidget(new QLabel(QStringLiteral("Generated task preview (execution policy + pinned goal):"), page));
     m_previewEdit = new QPlainTextEdit(page);
     m_previewEdit->setReadOnly(true);
-    m_previewEdit->setMinimumHeight(210);
+    m_previewEdit->setMinimumHeight(180);
     layout->addWidget(m_previewEdit);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, this);
@@ -136,7 +175,9 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
             m_modeCombo->currentData().toInt() == static_cast<int>(AgentTaskAccessMode::EditWithDiffApproval));
         updatePreview();
     });
+    connect(m_maxStepsSpin, &QSpinBox::valueChanged, this, &AgentTaskWizard::updatePreview);
     connect(m_maxChangedFilesSpin, &QSpinBox::valueChanged, this, &AgentTaskWizard::updatePreview);
+    connect(m_skillCombo, &SkillSelectionComboBox::selectionChanged, this, &AgentTaskWizard::updatePreview);
     connect(activeFileButton, &QPushButton::clicked, this, [this]() { m_scopeEdit->setText(m_activeFileRel); });
     connect(rootButton, &QPushButton::clicked, this, [this]() { m_scopeEdit->clear(); });
     connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
@@ -145,11 +186,9 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
                                  QStringLiteral("Enter a focused goal before starting."));
             return;
         }
-        const QString cleanScope = QDir::cleanPath(m_scopeEdit->text().trimmed()).replace('\\', '/');
-        if (QDir::isAbsolutePath(cleanScope) || cleanScope == QStringLiteral("..") ||
-            cleanScope.startsWith(QStringLiteral("../"))) {
+        if (!isValidRelativeScopeInput(m_scopeEdit->text())) {
             QMessageBox::warning(this, QStringLiteral("Agent Task Wizard"),
-                                 QStringLiteral("Scope must be a project-relative file or directory without '..'."));
+                                 QStringLiteral("Scope must be a project-relative file or directory without leading '/' or '..'."));
             return;
         }
         accept();
@@ -167,8 +206,11 @@ AgentTaskRequest AgentTaskWizard::buildRequest() const {
     value.actualResult = m_actualEdit->toPlainText().trimmed();
     value.acceptanceCriteria = m_acceptanceEdit->toPlainText().trimmed();
     value.constraints = m_constraintsEdit->toPlainText().trimmed();
-    value.scope = QDir::cleanPath(m_scopeEdit->text().trimmed()).replace('\\', '/');
-    if (value.scope == QStringLiteral(".")) value.scope.clear();
+
+    QString normalizedScope;
+    if (isValidRelativeScopeInput(m_scopeEdit->text(), &normalizedScope)) {
+        value.scope = normalizedScope;
+    }
     value.activeFileRel = m_activeFileRel;
     value.selectedSkills = m_skillCombo->selectedSkillNames();
     value.accessMode = static_cast<AgentTaskAccessMode>(m_modeCombo->currentData().toInt());
@@ -204,5 +246,24 @@ void AgentTaskWizard::applyTemplateDefaults() {
 
 void AgentTaskWizard::updatePreview() {
     if (m_updatingDefaults) return;
-    m_previewEdit->setPlainText(AgentTaskTemplates::buildGoal(buildRequest()));
+    const AgentTaskRequest req = buildRequest();
+    const bool validScope = isValidRelativeScopeInput(m_scopeEdit->text());
+    const QString scopeLabel = !validScope
+                                   ? QStringLiteral("INVALID (must be project-relative without leading '/' or '..')")
+                                   : (req.scope.isEmpty() ? QStringLiteral("entire project root") : req.scope);
+
+    QStringList policyLines{
+        QStringLiteral("[Execution Policy — enforced by system prompt & workspace tools]"),
+        QStringLiteral("Access mode: %1").arg(AgentTaskTemplates::accessModeName(req.accessMode)),
+        QStringLiteral("Authorized scope: %1").arg(scopeLabel),
+        QStringLiteral("Max steps: %1 | Max changed files: %2")
+            .arg(req.maxSteps)
+            .arg(req.maxChangedFiles)
+    };
+    if (!req.selectedSkills.isEmpty()) {
+        policyLines.append(QStringLiteral("Selected skills: %1").arg(req.selectedSkills.join(QStringLiteral(", "))));
+    }
+    policyLines.append(QStringLiteral("------------------------------------------------------------"));
+    policyLines.append(AgentTaskTemplates::buildGoal(req));
+    m_previewEdit->setPlainText(policyLines.join(QLatin1Char('\n')));
 }

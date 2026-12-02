@@ -332,7 +332,6 @@ void AiProvider::processStreamToken(const QString& tokenChunk, bool isExplicitRe
                     const QString openStr = QString::fromLatin1(tp.open);
                     const int idx = m_thinkParseBuffer.indexOf(openStr, 0, Qt::CaseInsensitive);
                     if (idx >= 0 && (bestOpenIdx < 0 || idx < bestOpenIdx)) {
-                        // Принимаем <think> только если до него не более пары пробелов/переносов
                         if (m_thinkParseBuffer.left(idx).trimmed().isEmpty()) {
                             bestOpenIdx = idx;
                             matchedOpenTag = openStr;
@@ -678,31 +677,46 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
     QJsonObject payload;
 
     if (m_activeCfg.backend == AiBackendType::Ollama) {
-        // Всегда используем /api/chat для единообразного применения chat-template и поля thinking
-        url = QUrl(base + "/api/chat");
-        QJsonArray msgs;
-        if (!m_activeSystemPrompt.trimmed().isEmpty()) {
-            msgs.append(QJsonObject{{"role", "system"}, {"content", m_activeSystemPrompt}});
-        }
-        for (const auto& msg : m_activeHistory) {
-            if (!msg.content.isEmpty()) {
-                msgs.append(QJsonObject{{"role", msg.role}, {"content", msg.content}});
+        if (m_activeHistory.isEmpty()) {
+            url = QUrl(base + "/api/generate");
+            payload = {
+                {"model", m_activeCfg.modelName},
+                {"system", m_activeSystemPrompt},
+                {"prompt", m_activeUserPrompt},
+                {"stream", m_isStreaming},
+                {"options", QJsonObject{
+                                {"temperature", effectiveTemp},
+                                {"top_p", m_activeCfg.topP},
+                                {"num_predict", maxTokens},
+                                {"num_ctx", m_activeCfg.contextWindow}
+                            }}
+            };
+        } else {
+            url = QUrl(base + "/api/chat");
+            QJsonArray msgs;
+            if (!m_activeSystemPrompt.trimmed().isEmpty()) {
+                msgs.append(QJsonObject{{"role", "system"}, {"content", m_activeSystemPrompt}});
             }
+            for (const auto& msg : m_activeHistory) {
+                if (!msg.content.isEmpty()) {
+                    msgs.append(QJsonObject{{"role", msg.role}, {"content", msg.content}});
+                }
+            }
+            if (!m_activeUserPrompt.isEmpty()) {
+                msgs.append(QJsonObject{{"role", "user"}, {"content", m_activeUserPrompt}});
+            }
+            payload = {
+                {"model", m_activeCfg.modelName},
+                {"messages", msgs},
+                {"stream", m_isStreaming},
+                {"options", QJsonObject{
+                                {"temperature", effectiveTemp},
+                                {"top_p", m_activeCfg.topP},
+                                {"num_predict", maxTokens},
+                                {"num_ctx", m_activeCfg.contextWindow}
+                            }}
+            };
         }
-        if (!m_activeUserPrompt.isEmpty()) {
-            msgs.append(QJsonObject{{"role", "user"}, {"content", m_activeUserPrompt}});
-        }
-        payload = {
-            {"model", m_activeCfg.modelName},
-            {"messages", msgs},
-            {"stream", m_isStreaming},
-            {"options", QJsonObject{
-                            {"temperature", effectiveTemp},
-                            {"top_p", m_activeCfg.topP},
-                            {"num_predict", maxTokens},
-                            {"num_ctx", m_activeCfg.contextWindow}
-                        }}
-        };
         if (enableJsonFormat) {
             payload.insert(QStringLiteral("format"), QStringLiteral("json"));
             m_jsonFormatUsedInCurrentAttempt = true;

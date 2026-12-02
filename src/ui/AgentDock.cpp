@@ -51,10 +51,10 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
     m_activityView = new QPlainTextEdit(m_tabs);
     m_activityView->setReadOnly(true);
     m_activityView->document()->setMaximumBlockCount(3000);
-    m_activityView->setLineWrapMode(QPlainTextEdit::NoWrap);
+    m_activityView->setLineWrapMode(QPlainTextEdit::WidgetWidth);
     m_stateView = new QPlainTextEdit(m_tabs);
     m_stateView->setReadOnly(true);
-    m_stateView->setLineWrapMode(QPlainTextEdit::NoWrap);
+    m_stateView->setLineWrapMode(QPlainTextEdit::WidgetWidth);
     m_tabs->addTab(m_activityView, QStringLiteral("Activity"));
     m_tabs->addTab(m_stateView, QStringLiteral("State / Result"));
     layout->addWidget(m_tabs, 1);
@@ -89,7 +89,7 @@ void AgentDock::updateButtons() {
     else if (!m_projectAvailable) m_statusLabel->setText(QStringLiteral("Open a project to start an agent session."));
     else if (!m_completionStatus.isEmpty()) m_statusLabel->setText(m_completionStatus);
     else m_statusLabel->setText(m_resumable ? QStringLiteral("Ready. An unfinished session can be resumed.")
-                                            : QStringLiteral("Ready for a new session."));
+                                           : QStringLiteral("Ready for a new session."));
 }
 
 void AgentDock::setProjectAvailable(bool available) {
@@ -109,12 +109,27 @@ void AgentDock::setResumable(bool resumable) {
 }
 
 void AgentDock::appendTrace(const QString& text) {
+    QScrollBar* bar = m_activityView->verticalScrollBar();
+    const int prevValue = bar ? bar->value() : 0;
+    const bool wasAtBottom = !bar || (bar->value() >= bar->maximum() - 4);
+
     m_activityView->appendPlainText(text + QStringLiteral("\n"));
-    m_activityView->verticalScrollBar()->setValue(m_activityView->verticalScrollBar()->maximum());
+
+    if (bar) {
+        bar->setValue(wasAtBottom ? bar->maximum() : qMin(prevValue, bar->maximum()));
+    }
 }
 
 void AgentDock::setStateText(const QString& text) {
+    if (m_stateView->toPlainText() == text) return;
+    QScrollBar* bar = m_stateView->verticalScrollBar();
+    const int prevValue = bar ? bar->value() : 0;
+
     m_stateView->setPlainText(text);
+
+    if (bar) {
+        bar->setValue(qMin(prevValue, bar->maximum()));
+    }
 }
 
 void AgentDock::setCompletionStatus(bool success, const QString& message) {
@@ -126,6 +141,7 @@ void AgentDock::clearSessionView() {
     m_completionStatus.clear();
     m_activityView->clear();
     m_stateView->clear();
+    updateButtons();
 }
 
 void AgentDock::showStateTab() {

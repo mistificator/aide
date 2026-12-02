@@ -4,8 +4,10 @@
 #include <QString>
 #include <QStringList>
 #include <QMap>
+#include <QHash>
 #include <QSet>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QTimer>
 #include <functional>
 #include "ConfigManager.h"
@@ -143,6 +145,8 @@ private:
     QString parentSubprojectRel(const QString& subRel) const;
     QString owningStorageNodeForRelPath(const QString& relPath) const;
     void ensureVirtualSubprojectChain(const QString& dirRel);
+    void markSelfWriteDir(const QString& absFilePath) const;
+    bool isSelfWriteSuppressed(const QString& absDirPath) const;
 
     static QString defaultAideFilePathForDir(const QString& absDirPath);
     static QString findExistingAideFileInDir(const QString& absDirPath);
@@ -162,6 +166,8 @@ private:
     QStringList m_allProjectFiles;              // все неигнорируемые файлы проекта (relPath) для быстрого поиска
     QFileSystemWatcher* m_fsWatcher = nullptr;
     QTimer m_watchDebounceTimer;
+    mutable QElapsedTimer m_selfWriteClock;
+    mutable QHash<QString, qint64> m_suppressedWatchDirs;
     bool m_reconciling = false;
     int m_batchDepth = 0;
     bool m_batchProjectDirty = false;

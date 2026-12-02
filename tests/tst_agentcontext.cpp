@@ -85,7 +85,8 @@ void TestAgentContext::preparationChoosesSmallerBudgetWithoutMutatingJournal() {
         QStringLiteral("Required system prompt"), state, 4096, 128);
     QVERIFY(result.context.fits);
     QVERIFY(result.compactionLevel > 0);
-    QCOMPARE(result.maxDetailedEvents, 0);
+    QVERIFY(result.maxDetailedEvents > 0);
+    QVERIFY(result.maxDetailedEvents < state.events.size());
     QVERIFY(result.context.userPrompt.contains(state.goal));
     QVERIFY(result.context.report.contains(QStringLiteral("Prompt ~")));
     QCOMPARE(state.events.size(), 30);

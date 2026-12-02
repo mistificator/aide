@@ -14,6 +14,24 @@
 #include <algorithm>
 
 namespace {
+constexpr qint64 kSelfWriteSuppressMs = 1000;
+
+QString normalizedWatchKey(const QString& path) {
+    QString clean = QDir::cleanPath(path).replace('\\', '/');
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    clean = clean.toLower();
+#endif
+    return clean;
+}
+
+bool isCanonicalPathInsideRoot(const QString& canonicalPath, const QString& canonicalRoot) {
+    if (canonicalRoot.isEmpty() || canonicalPath.isEmpty()) return true;
+    const QString cleanPath = QDir::cleanPath(canonicalPath).replace('\\', '/');
+    const QString cleanRoot = QDir::cleanPath(canonicalRoot).replace('\\', '/');
+    return cleanPath.compare(cleanRoot, Qt::CaseInsensitive) == 0 ||
+           cleanPath.startsWith(cleanRoot + '/', Qt::CaseInsensitive);
+}
+
 struct FastIgnoreMatcher {
     QSet<QString> exactDirs;
     QVector<QRegularExpression> wildcardDirs;
@@ -103,6 +121,7 @@ QString wikiFileNameForSourceFile(const QString& sourceFileName) {
 ProjectManager::ProjectManager(QObject* parent)
     : QObject(parent),
     m_fsWatcher(new QFileSystemWatcher(this)) {
+    m_selfWriteClock.start();
     m_watchDebounceTimer.setSingleShot(true);
     m_watchDebounceTimer.setInterval(650);
     connect(&m_watchDebounceTimer, &QTimer::timeout, this, [this]() {
@@ -110,13 +129,17 @@ ProjectManager::ProjectManager(QObject* parent)
             reconcileProjectStructure(nullptr, true);
         }
     });
-    connect(m_fsWatcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString&) {
-        if (hasOpenProject() && !m_reconciling && m_batchDepth == 0) {
-            m_watchDebounceTimer.start();
-        }
+    connect(m_fsWatcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString& dirPath) {
+        if (!hasOpenProject() || m_reconciling || m_batchDepth != 0) return;
+        if (isSelfWriteSuppressed(dirPath)) return;
+        m_watchDebounceTimer.start();
     });
     connect(m_fsWatcher, &QFileSystemWatcher::fileChanged, this, [this](const QString& path) {
         if (!hasOpenProject() || m_reconciling || m_batchDepth != 0) return;
+        const bool exists = QFileInfo::exists(path);
+        if (exists && !m_fsWatcher->files().contains(path)) {
+            m_fsWatcher->addPath(path);
+        }
         const bool agentsChanged = QFileInfo(path).fileName().compare(
                                        QStringLiteral("AGENTS.md"), Qt::CaseInsensitive) == 0;
         const QString rel = toRelativePath(path);
@@ -129,8 +152,29 @@ ProjectManager::ProjectManager(QObject* parent)
         } else if (agentsChanged) {
             emit projectContextChanged();
         }
-        m_watchDebounceTimer.start();
+        if (!exists) {
+            m_watchDebounceTimer.start();
+        }
     });
+}
+
+void ProjectManager::markSelfWriteDir(const QString& absFilePath) const {
+    if (!m_selfWriteClock.isValid() || absFilePath.isEmpty()) return;
+    const QString key = normalizedWatchKey(QFileInfo(absFilePath).absolutePath());
+    if (!key.isEmpty()) {
+        m_suppressedWatchDirs.insert(key, m_selfWriteClock.elapsed() + kSelfWriteSuppressMs);
+    }
+}
+
+bool ProjectManager::isSelfWriteSuppressed(const QString& absDirPath) const {
+    if (!m_selfWriteClock.isValid() || m_suppressedWatchDirs.isEmpty()) return false;
+    const qint64 now = m_selfWriteClock.elapsed();
+    const QString key = normalizedWatchKey(absDirPath);
+    auto it = m_suppressedWatchDirs.find(key);
+    if (it == m_suppressedWatchDirs.end()) return false;
+    if (now <= it.value()) return true;
+    m_suppressedWatchDirs.erase(it);
+    return false;
 }
 
 QString ProjectManager::computeSha256(const QByteArray& data) {
@@ -312,7 +356,6 @@ QStringList ProjectManager::subprojectRelPaths() const {
     for (auto it = m_nodes.constBegin(); it != m_nodes.constEnd(); ++it) {
         const QString& rel = it.key();
         if (rel.isEmpty()) continue;
-        // Включаем только те подпроекты, которые реально проиндексированы, имеют саммари/промпт или собственный .aide файл
         if (isSubprojectDir(rel)) {
             out.append(rel);
         }
@@ -465,7 +508,7 @@ bool ProjectManager::loadNodeFromDisk(const QString& subRel,
         if (!f.open(QIODevice::ReadOnly)) {
             if (outError) {
                 *outError = QString("Cannot read %1: %2")
-                                .arg(QDir::toNativeSeparators(aidePath), f.errorString());
+                .arg(QDir::toNativeSeparators(aidePath), f.errorString());
             }
             return false;
         }
@@ -474,7 +517,7 @@ bool ProjectManager::loadNodeFromDisk(const QString& subRel,
         if (f.error() != QFileDevice::NoError) {
             if (outError) {
                 *outError = QString("Cannot read %1: %2")
-                                .arg(QDir::toNativeSeparators(aidePath), f.errorString());
+                .arg(QDir::toNativeSeparators(aidePath), f.errorString());
             }
             return false;
         }
@@ -497,7 +540,7 @@ bool ProjectManager::loadNodeFromDisk(const QString& subRel,
             (root.contains("virtual_subprojects") && !root["virtual_subprojects"].isObject())) {
             if (outError) {
                 *outError = QString("Invalid project file %1: 'files' and 'virtual_subprojects' must be JSON objects.")
-                                .arg(QDir::toNativeSeparators(aidePath));
+                .arg(QDir::toNativeSeparators(aidePath));
             }
             return false;
         }
@@ -662,10 +705,13 @@ bool ProjectManager::saveNodeToDisk(const ProjectNodeData& storageNode) const {
     }
     root["files"] = filesObj;
 
+    markSelfWriteDir(storageNode.aideFilePath);
     QSaveFile sf(storageNode.aideFilePath);
     if (!sf.open(QIODevice::WriteOnly | QIODevice::Text)) return false;
     sf.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-    return sf.commit();
+    const bool committed = sf.commit();
+    markSelfWriteDir(storageNode.aideFilePath);
+    return committed;
 }
 
 bool ProjectManager::saveProjectFile() {
@@ -684,15 +730,13 @@ bool ProjectManager::saveProjectFile() {
 }
 
 void ProjectManager::rebuildWatcherPaths() {
-    const QStringList oldDirs = m_fsWatcher->directories();
-    if (!oldDirs.isEmpty()) {
-        m_fsWatcher->removePaths(oldDirs);
+    if (!hasOpenProject()) {
+        const QStringList oldDirs = m_fsWatcher->directories();
+        if (!oldDirs.isEmpty()) m_fsWatcher->removePaths(oldDirs);
+        const QStringList oldFiles = m_fsWatcher->files();
+        if (!oldFiles.isEmpty()) m_fsWatcher->removePaths(oldFiles);
+        return;
     }
-    const QStringList oldFiles = m_fsWatcher->files();
-    if (!oldFiles.isEmpty()) {
-        m_fsWatcher->removePaths(oldFiles);
-    }
-    if (!hasOpenProject()) return;
 
     QStringList dirsToWatch;
     QStringList filesToWatch;
@@ -702,7 +746,7 @@ void ProjectManager::rebuildWatcherPaths() {
         if (!dir.exists()) return;
         dirsToWatch.append(QDir::cleanPath(absDirPath));
         const QString agentsPath = dir.filePath(QStringLiteral("AGENTS.md"));
-        if (QFileInfo::exists(agentsPath)) filesToWatch.append(agentsPath);
+        if (QFileInfo::exists(agentsPath)) filesToWatch.append(QDir::cleanPath(agentsPath));
 
         const QFileInfoList subDirs = dir.entryInfoList(
             QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden,
@@ -714,16 +758,27 @@ void ProjectManager::rebuildWatcherPaths() {
     };
     collectDirs(collectDirs, m_rootPath);
     for (auto it = m_files.constBegin(); it != m_files.constEnd(); ++it) {
-        const QString sourcePath = toAbsolutePath(it.key());
+        const QString sourcePath = QDir::cleanPath(toAbsolutePath(it.key()));
         if (QFileInfo::exists(sourcePath)) filesToWatch.append(sourcePath);
     }
-    filesToWatch.removeDuplicates();
 
-    if (!dirsToWatch.isEmpty()) {
-        m_fsWatcher->addPaths(dirsToWatch);
+    dirsToWatch.removeDuplicates();
+    filesToWatch.removeDuplicates();
+    dirsToWatch.sort();
+    filesToWatch.sort();
+
+    QStringList currentDirs = m_fsWatcher->directories();
+    QStringList currentFiles = m_fsWatcher->files();
+    currentDirs.sort();
+    currentFiles.sort();
+
+    if (currentDirs != dirsToWatch) {
+        if (!currentDirs.isEmpty()) m_fsWatcher->removePaths(currentDirs);
+        if (!dirsToWatch.isEmpty()) m_fsWatcher->addPaths(dirsToWatch);
     }
-    if (!filesToWatch.isEmpty()) {
-        m_fsWatcher->addPaths(filesToWatch);
+    if (currentFiles != filesToWatch) {
+        if (!currentFiles.isEmpty()) m_fsWatcher->removePaths(currentFiles);
+        if (!filesToWatch.isEmpty()) m_fsWatcher->addPaths(filesToWatch);
     }
 }
 
@@ -735,6 +790,7 @@ bool ProjectManager::openProjectFolder(const QString& folderPath,
     if (!dir.exists()) return false;
 
     const QString cleanRoot = QDir::cleanPath(dir.absolutePath());
+    const QString canonicalRoot = QFileInfo(cleanRoot).canonicalFilePath();
     const QString prevRoot = m_rootPath;
     const auto prevNodes = m_nodes;
     const auto prevFiles = m_files;
@@ -747,6 +803,8 @@ bool ProjectManager::openProjectFolder(const QString& folderPath,
         m_reconciling = false;
     };
 
+    m_watchDebounceTimer.stop();
+    m_suppressedWatchDirs.clear();
     m_reconciling = true;
     m_rootPath = cleanRoot;
     m_nodes.clear();
@@ -795,6 +853,12 @@ bool ProjectManager::openProjectFolder(const QString& folderPath,
                     subDirs.append(fi);
                 }
             } else {
+                if (fi.isSymLink()) {
+                    if (!fi.exists() || !fi.isFile() ||
+                        !isCanonicalPathInsideRoot(fi.canonicalFilePath(), canonicalRoot)) {
+                        continue;
+                    }
+                }
                 const QString suffix = fi.suffix();
                 if (suffix.compare(QStringLiteral("aide"), Qt::CaseInsensitive) == 0) {
                     if (foundAideInDir.isEmpty()) {
@@ -895,6 +959,7 @@ void ProjectManager::reconcileProjectStructure(const ProgressCallback& progressC
     };
 
     const FastIgnoreMatcher matcher = FastIgnoreMatcher::fromConfig();
+    const QString canonicalRoot = QFileInfo(m_rootPath).canonicalFilePath();
 
     bool subsModified = false;
     for (auto it = m_nodes.begin(); it != m_nodes.end();) {
@@ -948,10 +1013,18 @@ void ProjectManager::reconcileProjectStructure(const ProgressCallback& progressC
                     if (efi.isSymLink() || matcher.isDirIgnored(efi.fileName())) continue;
                     const QString childRel = relPrefix.isEmpty() ? efi.fileName() : (relPrefix + '/' + efi.fileName());
                     self(self, efi.absoluteFilePath(), childRel);
-                } else if (efi.suffix().compare(QStringLiteral("aide"), Qt::CaseInsensitive) != 0) {
-                    const QString fileRel = relPrefix.isEmpty() ? efi.fileName() : (relPrefix + '/' + efi.fileName());
-                    scannedFiles.append(fileRel);
-                    ++foundFiles;
+                } else {
+                    if (efi.isSymLink()) {
+                        if (!efi.exists() || !efi.isFile() ||
+                            !isCanonicalPathInsideRoot(efi.canonicalFilePath(), canonicalRoot)) {
+                            continue;
+                        }
+                    }
+                    if (efi.suffix().compare(QStringLiteral("aide"), Qt::CaseInsensitive) != 0) {
+                        const QString fileRel = relPrefix.isEmpty() ? efi.fileName() : (relPrefix + '/' + efi.fileName());
+                        scannedFiles.append(fileRel);
+                        ++foundFiles;
+                    }
                 }
             }
         };
@@ -1012,9 +1085,13 @@ void ProjectManager::reconcileProjectStructure(const ProgressCallback& progressC
 
 void ProjectManager::closeProject() {
     if (!hasOpenProject()) return;
+    m_watchDebounceTimer.stop();
     saveProjectFile();
-    const QStringList watched = m_fsWatcher->directories();
-    if (!watched.isEmpty()) m_fsWatcher->removePaths(watched);
+    const QStringList watchedDirs = m_fsWatcher->directories();
+    if (!watchedDirs.isEmpty()) m_fsWatcher->removePaths(watchedDirs);
+    const QStringList watchedFiles = m_fsWatcher->files();
+    if (!watchedFiles.isEmpty()) m_fsWatcher->removePaths(watchedFiles);
+    m_suppressedWatchDirs.clear();
     m_rootPath.clear();
     m_nodes.clear();
     m_files.clear();
@@ -1082,6 +1159,7 @@ bool ProjectManager::removeSubproject(const QString& dirPath) {
         return false;
     }
 
+    markSelfWriteDir(aidePath);
     if (QFile::exists(aidePath) && !QFile::remove(aidePath)) {
         restorePreviousState();
         return false;
@@ -1486,6 +1564,8 @@ void ProjectManager::removeFileSummary(const QString& filePathOrRel) {
 bool ProjectManager::renameProjectFile(const QString& oldAbsPath, const QString& newAbsPath) {
     if (!hasOpenProject()) return false;
     m_reconciling = true;
+    markSelfWriteDir(oldAbsPath);
+    markSelfWriteDir(newAbsPath);
     if (!QFile::rename(oldAbsPath, newAbsPath)) {
         m_reconciling = false;
         return false;
@@ -1519,6 +1599,7 @@ bool ProjectManager::renameProjectFile(const QString& oldAbsPath, const QString&
         markProjectSummaryDirty(newOwner, true);
     }
     saveProjectFile();
+    rebuildWatcherPaths();
     m_reconciling = false;
 
     emit fileRenamedInProject(oldRel, newRel, newAbsPath);
@@ -1535,6 +1616,7 @@ bool ProjectManager::deleteProjectFile(const QString& absPath) {
     const QString storageRel = owningStorageNodeForRelPath(rel);
 
     m_reconciling = true;
+    markSelfWriteDir(absPath);
     if (!QFile::remove(absPath)) {
         m_reconciling = false;
         return false;
@@ -1544,6 +1626,7 @@ bool ProjectManager::deleteProjectFile(const QString& absPath) {
     m_allProjectFiles.removeAll(rel);
     markProjectSummaryDirty(owner, true);
     if (m_nodes.contains(storageRel)) saveNodeToDisk(m_nodes[storageRel]);
+    rebuildWatcherPaths();
     m_reconciling = false;
 
     emit fileRemovedFromProject(rel, absPath);
@@ -1875,7 +1958,7 @@ QString ProjectManager::buildEffectiveSystemContext(const QString& filePath) con
                     sections << QString(documentMode
                                             ? "=== SECTION OVERVIEW (%1) ===\n%2"
                                             : "=== SUBPROJECT SUMMARY (%1) ===\n%2")
-                    .arg(subRel, subSum);
+                                    .arg(subRel, subSum);
                 }
             }
         }

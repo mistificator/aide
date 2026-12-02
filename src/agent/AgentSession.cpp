@@ -27,6 +27,20 @@ struct ExtractedJsonAction {
     QString parseError;
 };
 
+QString cleanRelativePathOrEmpty(const QString& rawPath) {
+    QString trimmed = rawPath.trimmed();
+    if (trimmed.isEmpty() || QDir::isAbsolutePath(trimmed)) return {};
+    trimmed.replace('\\', '/');
+    if (trimmed.startsWith('/')) return {};
+    QString clean = QDir::cleanPath(trimmed).replace('\\', '/');
+    while (clean.startsWith(QStringLiteral("./"))) clean.remove(0, 2);
+    if (clean == QStringLiteral(".") || clean == QStringLiteral("..") ||
+        clean.startsWith(QStringLiteral("../")) || clean.startsWith('/')) {
+        return {};
+    }
+    return clean;
+}
+
 QStringList findBalancedObjects(const QString& text, int scanFrom, bool* outHasUnclosed) {
     QStringList results;
     int depth = 0;
@@ -74,7 +88,7 @@ QStringList findBalancedObjects(const QString& text, int scanFrom, bool* outHasU
 }
 
 QString repairJsonCandidate(const QString& candidate) {
-    // Pass 1: escape raw control characters (\n, \r, \t) inside string literals
+    // Pass 1: escape raw control characters (\n, \r, \t, < 0x20) inside string literals
     QString step1;
     step1.reserve(candidate.size() + 32);
     bool inString = false;
@@ -104,7 +118,7 @@ QString repairJsonCandidate(const QString& candidate) {
                 step1.append(QLatin1Char('\\'));
                 step1.append(QLatin1Char('u'));
                 step1.append(QString::number(static_cast<unsigned int>(ch.unicode()), 16)
-                                 .rightJustified(4, QChar(u'0')));
+                                 .rightJustified(4, QLatin1Char('0')));
             } else {
                 step1.append(ch);
             }
@@ -341,45 +355,61 @@ int AgentSession::detectRepeatedActionStep(const QString& signature) const {
         return m_recentActions.last().step;
     }
 
-    // 2. Period-2 cycle (A -> B -> A -> [B]) or Period-3 cycle (A -> B -> C -> A -> B -> [C])
-    for (int period : {2, 3}) {
-        if (m_recentActions.size() >= period * 2 - 1) {
-            bool cycleMatches = (m_recentActions[m_recentActions.size() - period].signature == signature);
-            for (int k = 1; cycleMatches && k < period; ++k) {
-                const int idxRecent = m_recentActions.size() - k;
-                const int idxPrev = idxRecent - period;
-                if (m_recentActions[idxRecent].signature != m_recentActions[idxPrev].signature) {
-                    cycleMatches = false;
-                }
-            }
-            if (cycleMatches) {
-                return m_recentActions[m_recentActions.size() - period].step;
-            }
+    const int n = m_recentActions.size();
+
+    // 2. Period-2 cycle completing 3 full cycles: A, B, A, B, A -> [B]
+    if (n >= 5) {
+        auto seqAt = [&](int idx) -> const QString& {
+            return (idx < 5) ? m_recentActions[n - 5 + idx].signature : signature;
+        };
+        if (seqAt(0) == seqAt(2) && seqAt(2) == seqAt(4) &&
+            seqAt(1) == seqAt(3) && seqAt(3) == seqAt(5)) {
+            return m_recentActions[n - 2].step;
         }
     }
 
-    // 3. Same exact call repeated within the last 6 actions, or already called >= 2 times since last edit
+    // 3. Period-3 cycle repeating into a 3rd cycle: A, B, C, A, B, C -> [A]
+    if (n >= 6) {
+        auto seqAt = [&](int idx) -> const QString& {
+            return (idx < 6) ? m_recentActions[n - 6 + idx].signature : signature;
+        };
+        if (seqAt(0) == seqAt(3) && seqAt(3) == seqAt(6) &&
+            seqAt(1) == seqAt(4) && seqAt(2) == seqAt(5)) {
+            return m_recentActions[n - 3].step;
+        }
+    }
+
+    // 4. Same exact call repeated >= 4 times with no intervening file edits
     int occurrences = 0;
     int lastMatchIdx = -1;
-    for (int i = 0; i < m_recentActions.size(); ++i) {
+    for (int i = 0; i < n; ++i) {
         if (m_recentActions[i].signature == signature) {
             ++occurrences;
             lastMatchIdx = i;
         }
     }
-    if (lastMatchIdx >= 0) {
-        const int distance = m_recentActions.size() - lastMatchIdx;
-        if (distance <= 6 || occurrences >= 2) {
-            return m_recentActions[lastMatchIdx].step;
-        }
+    if (occurrences >= 4 && lastMatchIdx >= 0) {
+        return m_recentActions[lastMatchIdx].step;
     }
     return 0;
 }
 
 QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
-    QString instructions = m_projectManager
-                               ? m_projectManager->buildInheritedInstructionContext()
-                               : QString();
+    QString instructions;
+    if (m_projectManager) {
+        const QString targetRel = !m_scope.isEmpty() ? m_scope : m_activeFileRel;
+        QString subprojectRel;
+        if (!targetRel.isEmpty() && m_projectManager->hasOpenProject()) {
+            const QString absTarget = m_projectManager->toAbsolutePath(targetRel);
+            if (QFileInfo(absTarget).isDir()) {
+                subprojectRel = m_projectManager->toRelativePath(absTarget);
+            } else {
+                subprojectRel = m_projectManager->owningProjectRelPathForFile(targetRel);
+            }
+        }
+        instructions = m_projectManager->buildInheritedInstructionContext(subprojectRel, targetRel);
+    }
+
     QStringList sections;
     sections.append(QStringLiteral(
         "You are the coding agent inside AIDE. Work incrementally on large projects with a small context. "
@@ -392,6 +422,7 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         "{\"action\":\"final\",\"answer\":\"concise final report with files and line references\"}\n"
         "Rules: use exact project-relative paths returned by search_files or read_file. The path src/main.cpp is only an example; never use a literal relative/ directory. "
         "Search before reading broadly. Read at most 400 lines per call. The outline is heuristic, so inspect exact source lines before relying on details. "
+        "read_file adds display prefixes such as '     10: ' to source lines; omit those prefixes when quoting or patching source and preserve actual source whitespace and newlines. "
         "Never return partial JSON; complete the entire action within the response. "
         "Do not request terminal, shell, build, test, MCP or external tools. The user performs build and test validation. "
         "Do not repeat an action that already returned the needed information; reuse KNOWN FILES and recent results. "
@@ -402,7 +433,7 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         sections.append(QStringLiteral(
                             "EDIT ACTION: {\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"unique exact fragment\",\"new_text\":\"complete replacement fragment\"}}\n"
                             "Edit rules: read exact source lines before editing. apply_patch requires the current whole-file SHA256 returned by read_file (or KNOWN FILES) and a unique old_text fragment. "
-                            "read_file adds display prefixes such as '     10: ' to source lines; omit those prefixes from old_text and new_text and preserve the actual source whitespace and newlines. "
+                            "Omit read_file display prefixes from both old_text and new_text and preserve the actual source whitespace and newlines. "
                             "Use the smallest unique contiguous old_text fragment; never resend the whole file or a large function. Split broad refactoring into several small patch actions. "
                             "Always include path in every apply_patch call, including retries, and copy it from the FILE line returned by read_file. "
                             "You may modify at most %1 unique file(s). Every patch requires separate user diff approval and modifies only an unsaved editor buffer; never claim it was saved to disk.")
@@ -434,10 +465,9 @@ void AgentSession::start(const AgentTaskRequest& request, const QString& skillsC
     if (m_running || request.goal.trimmed().isEmpty() || !m_projectManager || !m_projectManager->hasOpenProject()) return;
     m_sessionId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     m_goal = request.goal.trimmed();
-    m_activeFileRel = request.activeFileRel;
+    m_activeFileRel = cleanRelativePathOrEmpty(request.activeFileRel);
     m_taskType = request.taskType;
-    m_scope = QDir::cleanPath(request.scope).replace('\\', '/');
-    if (m_scope == QStringLiteral(".")) m_scope.clear();
+    m_scope = cleanRelativePathOrEmpty(request.scope);
     m_accessMode = request.accessMode;
     m_maxChangedFiles = m_accessMode == AgentTaskAccessMode::EditWithDiffApproval
                             ? qBound(1, request.maxChangedFiles, 100)
@@ -550,9 +580,9 @@ bool AgentSession::loadSession(const QString& filePath) {
     m_sessionFilePath = filePath;
     m_sessionId = root["session_id"].toString();
     m_goal = root["goal"].toString();
-    m_activeFileRel = root["active_file"].toString();
+    m_activeFileRel = cleanRelativePathOrEmpty(root["active_file"].toString());
     m_taskType = root["task_type"].toString(QStringLiteral("explore"));
-    m_scope = root["scope"].toString();
+    m_scope = cleanRelativePathOrEmpty(root["scope"].toString());
     m_accessMode = root.contains("access_mode")
                        ? static_cast<AgentTaskAccessMode>(qBound(0, root["access_mode"].toInt(), 2))
                        : AgentTaskAccessMode::EditWithDiffApproval;
@@ -726,20 +756,15 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
     const ExtractedJsonAction extracted = extractActionJson(response);
 
     if (!extracted.parsed) {
-        if (task.responseTruncated && task.finishReason == QStringLiteral("thinking_length")) {
-            recordInvalidResponse(
-                QStringLiteral("truncated_response"),
-                QStringLiteral("The model exhausted its output token limit during internal reasoning before emitting any JSON action. "
-                               "Keep internal reasoning very brief and immediately output one compact JSON action."),
-                QStringLiteral("The model repeatedly exhausted its output limit during reasoning without returning an action."));
-            return;
-        }
-        if (extracted.hasIncompleteObject && !m_jsonContinuationAttempted) {
-            if (enqueueIncompleteJsonContinuation(task, response)) {
+        if (task.responseTruncated) {
+            if (task.finishReason == QStringLiteral("thinking_length")) {
+                recordInvalidResponse(
+                    QStringLiteral("truncated_response"),
+                    QStringLiteral("The model exhausted its output token limit during internal reasoning before emitting any JSON action. "
+                                   "Keep internal reasoning very brief and immediately output one compact JSON action."),
+                    QStringLiteral("The model repeatedly exhausted its output limit during reasoning without returning an action."));
                 return;
             }
-        }
-        if (task.responseTruncated) {
             recordInvalidResponse(
                 QStringLiteral("truncated_response"),
                 QString("The model reached its output limit (%1) before completing one valid JSON action. "
@@ -748,6 +773,11 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
                          clip(response, 1000)),
                 QStringLiteral("The model repeatedly reached its output limit without returning a complete action."));
             return;
+        }
+        if (extracted.hasIncompleteObject && !m_jsonContinuationAttempted) {
+            if (enqueueIncompleteJsonContinuation(task, response)) {
+                return;
+            }
         }
         recordInvalidResponse(
             QStringLiteral("invalid_response"),
@@ -835,7 +865,7 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
     const int repeatedStep = detectRepeatedActionStep(signature);
     if (repeatedStep > 0) {
         ++m_loopWarnings;
-        if (m_loopWarnings >= 3) {
+        if (m_loopWarnings >= 2) {
             finish(false,
                    progressReport(QStringLiteral("Stopped a repeated-action loop: ") + clip(signature, 500)),
                    QStringLiteral("error"));

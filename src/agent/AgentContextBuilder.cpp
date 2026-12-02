@@ -141,16 +141,6 @@ QString AgentContextBuilder::compactActionArguments(const QJsonObject& arguments
                                QStringLiteral("expected_sha256")}) {
         if (arguments.contains(key)) compact[key] = arguments[key];
     }
-    if (arguments.contains(QStringLiteral("old_text"))) {
-        const QString oldText = arguments.value(QStringLiteral("old_text")).toString();
-        compact[QStringLiteral("old_text_chars")] = oldText.size();
-        compact[QStringLiteral("old_text_preview")] =
-            oldText.size() > 80 ? oldText.left(80) + QStringLiteral("...") : oldText;
-    }
-    if (arguments.contains(QStringLiteral("new_text"))) {
-        compact[QStringLiteral("new_text_chars")] =
-            arguments.value(QStringLiteral("new_text")).toString().size();
-    }
     return QString::fromUtf8(QJsonDocument(compact).toJson(QJsonDocument::Compact));
 }
 
@@ -206,7 +196,7 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
             lines.append(QString("- %1: %2").arg(it.key()).arg(it.value()));
         }
         if (!oldFailures.isEmpty()) {
-            lines.append(QStringLiteral("Recent earlier failures to avoid repeating:"));
+            lines.append(QStringLiteral("Earlier failures to avoid repeating:"));
             lines.append(oldFailures);
         }
     }
@@ -252,13 +242,11 @@ AgentContextPreparation AgentContextBuilder::prepare(const QString& systemPrompt
     };
     const CompactionLevel levels[] = {
         {24, 5000, 1800},
-        {16, 4000, 1400},
-        {10, 3200, 1100},
+        {12, 3600, 1200},
         {6,  2400, 800},
-        {4,  1800, 600},
-        {2,  1200, 400},
-        {1,  800,  240},
-        {1,  350,  160},
+        {3,  1500, 500},
+        {2,  900,  350},
+        {1,  500,  200},
         {0,  0,    0}
     };
 
@@ -282,18 +270,17 @@ AgentContextPreparation AgentContextBuilder::prepare(const QString& systemPrompt
 
     AgentContextPreparation result;
     // Проход 1: сжимаем историю, сохраняя минимум 1 детальный шаг и здоровый запас вывода
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 6; ++i) {
         result = tryLevel(i, preferredMinOutput);
         if (result.context.fits) return result;
     }
 
-    // Проход 2: при тесном окне контекста ослабляем минимальный порог вывода,
-    // но всё ещё стараемся сохранить последний шаг до перехода на уровень 0
-    for (int i = 6; i < 9; ++i) {
+    // Проход 2: при тесном окне контекста ослабляем минимальный порог вывода
+    for (int i = 4; i < 7; ++i) {
         result = tryLevel(i, emergencyMinOutput);
         if (result.context.fits) return result;
     }
 
-    // Крайний аварийный уровень (events = 0, minOutput = 64)
-    return tryLevel(8, 64);
+    // Крайний аварийный уровень (index = 6, events = 0, minOutput = 64)
+    return tryLevel(6, 64);
 }

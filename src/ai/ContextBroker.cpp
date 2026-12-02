@@ -55,13 +55,14 @@ ContextPreparation ContextBroker::prepare(const QString& systemPrompt,
     if (result.maxOutputTokens < requiredOutput) {
         result.maxOutputTokens = 0;
         result.error = QString(
-                           "The current system and user prompts require approximately %1 tokens, "
-                           "leaving %2 token(s) for output (minimum required: %3) in the configured %4-token context window. "
-                           "Use Agent mode, reduce fixed instructions/context, or select a larger context window.")
+                           "The current system and user prompts require approximately %1 tokens. "
+                           "They do not fit the configured %2-token context window with a response reserve "
+                           "(available: %3, minimum required: %4). "
+                           "Use Agent mode or reduce the selected source context instead of only increasing model limits.")
                            .arg(result.estimatedPromptTokens)
+                           .arg(contextWindow)
                            .arg(qMax(0, availableOutput))
-                           .arg(requiredOutput)
-                           .arg(contextWindow);
+                           .arg(requiredOutput);
         return result;
     }
 

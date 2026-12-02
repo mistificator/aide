@@ -18,6 +18,15 @@ struct SkillDefinition {
     QString instructions;
     QString filePath;
     SkillScope scope = SkillScope::User;
+
+    bool operator==(const SkillDefinition& other) const {
+        return name == other.name &&
+               description == other.description &&
+               instructions == other.instructions &&
+               filePath == other.filePath &&
+               scope == other.scope;
+    }
+    bool operator!=(const SkillDefinition& other) const { return !(*this == other); }
 };
 
 class SkillRegistry : public QObject {
@@ -36,7 +45,10 @@ signals:
     void skillsChanged();
 
 private:
-    void scanSkillsRoot(const QString& rootPath, SkillScope scope);
+    void onWatchedDirectoryChanged(const QString& path);
+    void scanSkillsRoot(const QString& rootPath,
+                        SkillScope scope,
+                        QMap<QString, SkillDefinition>& outByKey) const;
     void rebuildWatchPaths();
 
     QString m_projectRootPath;

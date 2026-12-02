@@ -92,5 +92,15 @@ QString AgentTaskTemplates::buildGoal(const AgentTaskRequest& request) {
     if (!request.constraints.trimmed().isEmpty()) {
         sections.append(QStringLiteral("USER CONSTRAINTS (DO NOT RELAX OR DROP):\n%1").arg(request.constraints.trimmed()));
     }
+    sections.append(QStringLiteral("ACCESS MODE: %1").arg(accessModeName(request.accessMode)));
+    sections.append(QStringLiteral("AUTHORIZED SCOPE: %1")
+                        .arg(request.scope.trimmed().isEmpty() ? QStringLiteral("entire project root")
+                                                               : request.scope.trimmed()));
+    if (request.accessMode != AgentTaskAccessMode::EditWithDiffApproval) {
+        sections.append(QStringLiteral("Do not use apply_patch. Return findings and, when useful, a concrete ordered plan in the final response."));
+    } else {
+        sections.append(QStringLiteral("You may change at most %1 unique file(s), only through individually approved unsaved-buffer diffs. Do not save files to disk.")
+                            .arg(request.maxChangedFiles));
+    }
     return sections.join(QStringLiteral("\n\n"));
 }

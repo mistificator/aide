@@ -70,6 +70,36 @@
 #include <QSignalBlocker>
 #include <algorithm>
 
+namespace {
+bool clampOutputLimitsForContextWindow(AiConnectionConfig& cfg) {
+    const int safeMaxCode = qBound(512, cfg.contextWindow / 2, 16384);
+    const int safeMaxAgent = qBound(256, cfg.contextWindow / 4, 8192);
+    const int safeMaxSummary = qBound(256, cfg.contextWindow / 4, 4096);
+
+    const int nextCode = qMin(cfg.maxOutputCodeTokens, safeMaxCode);
+    const int nextAgent = qMin(cfg.maxOutputAgentTokens, safeMaxAgent);
+    const int nextSummary = qMin(cfg.maxOutputSummaryTokens, safeMaxSummary);
+
+    const bool changed = (nextCode != cfg.maxOutputCodeTokens) ||
+                         (nextAgent != cfg.maxOutputAgentTokens) ||
+                         (nextSummary != cfg.maxOutputSummaryTokens);
+    cfg.maxOutputCodeTokens = nextCode;
+    cfg.maxOutputAgentTokens = nextAgent;
+    cfg.maxOutputSummaryTokens = nextSummary;
+    return changed;
+}
+
+bool isValidProjectRelativePath(const QString& relPath) {
+    const QString clean = QDir::cleanPath(relPath.trimmed()).replace('\\', '/');
+    if (clean.isEmpty() || clean == QStringLiteral(".") || clean == QStringLiteral("..") ||
+        clean.startsWith(QStringLiteral("../")) || clean.startsWith('/') ||
+        QDir::isAbsolutePath(relPath)) {
+        return false;
+    }
+    return true;
+}
+} // namespace
+
 class ProjectTreeModel : public QFileSystemModel {
 public:
     ProjectTreeModel(ProjectManager* pm, QObject* parent = nullptr) : QFileSystemModel(parent), m_pm(pm) {}
@@ -667,7 +697,6 @@ void MainWindow::setupMenus() {
     m_actGitReview->setToolTip("Read-only AI review of uncommitted changes, the last commit, or two selected commits");
     m_actGitReview->setEnabled(false);
     connect(projectAiMenu, &QMenu::aboutToShow, this, [this]() {
-        refreshGitAvailability();
         updateAiActionsState();
     });
 
@@ -1224,9 +1253,20 @@ void MainWindow::onModelsFetchedForStatus(quint64 requestId, const QStringList& 
             labelModel = models.first();
         }
         if (cfg.contextWindowSource != QStringLiteral("manual")) {
-            cfg.contextWindow = ModelPresets::forModel(labelModel).contextWindow;
-            cfg.contextWindowSource = QStringLiteral("name");
-            ConfigManager::instance().setAiConfig(cfg);
+            const ModelPreset detected = ModelPresets::forModel(labelModel);
+            bool configModified = false;
+            if (cfg.contextWindow != detected.contextWindow ||
+                cfg.contextWindowSource != QStringLiteral("name")) {
+                cfg.contextWindow = detected.contextWindow;
+                cfg.contextWindowSource = QStringLiteral("name");
+                configModified = true;
+            }
+            if (clampOutputLimitsForContextWindow(cfg)) {
+                configModified = true;
+            }
+            if (configModified) {
+                ConfigManager::instance().setAiConfig(cfg);
+            }
         }
         if (labelModel.length() > 24) {
             labelModel = labelModel.left(22) + "..";
@@ -1279,9 +1319,18 @@ void MainWindow::onModelContextDetected(quint64 requestId, const QString& modelN
     const QString expectedModel = cfg.modelName.trimmed();
     if ((!expectedModel.isEmpty() && modelName != expectedModel) ||
         cfg.contextWindowSource == QStringLiteral("manual")) return;
-    cfg.contextWindow = qBound(1024, contextWindow, 1048576);
+
+    const int boundedContext = qBound(1024, contextWindow, 1048576);
+    bool configModified = (cfg.contextWindow != boundedContext) ||
+                          (cfg.contextWindowSource != QStringLiteral("api"));
+    cfg.contextWindow = boundedContext;
     cfg.contextWindowSource = QStringLiteral("api");
-    configManager.setAiConfig(cfg);
+    if (clampOutputLimitsForContextWindow(cfg)) {
+        configModified = true;
+    }
+    if (configModified) {
+        configManager.setAiConfig(cfg);
+    }
 }
 
 void MainWindow::onLocalLlmProcessStateChanged() {
@@ -1729,7 +1778,10 @@ bool MainWindow::verifyAndAdjustContextLimits(const QString& taskTitle,
         inOutMaxOutputTokens = outSpin->value();
         if (saveProfileCheck->isChecked()) {
             AiConnectionConfig updatedCfg = ConfigManager::instance().aiConfig();
-            updatedCfg.contextWindow = inOutContextWindow;
+            if (updatedCfg.contextWindow != inOutContextWindow) {
+                updatedCfg.contextWindow = inOutContextWindow;
+                updatedCfg.contextWindowSource = QStringLiteral("manual");
+            }
             if (isSummaryTask) {
                 updatedCfg.maxOutputSummaryTokens = inOutMaxOutputTokens;
             } else {
@@ -1742,11 +1794,15 @@ bool MainWindow::verifyAndAdjustContextLimits(const QString& taskTitle,
 }
 
 bool MainWindow::prepareContinuationTask(AiTask& task) {
+    const int minOut = qBound(64, task.maxOutputTokens, 512);
+    const bool allowHistoryDrop = !task.appendToPreviousOutput;
     auto prepared = ContextBroker::prepare(task.systemPrompt,
                                            task.conversationHistory,
                                            task.userPrompt,
                                            task.contextWindow,
-                                           task.maxOutputTokens);
+                                           task.maxOutputTokens,
+                                           minOut,
+                                           allowHistoryDrop);
     if (!prepared.fits) {
         QMessageBox::warning(this, "Continuation Context Too Large", prepared.error);
         return false;
@@ -1755,6 +1811,7 @@ bool MainWindow::prepareContinuationTask(AiTask& task) {
     task.conversationHistory = prepared.history;
     task.userPrompt = prepared.userPrompt;
     task.maxOutputTokens = prepared.maxOutputTokens;
+    task.minOutputTokens = qBound(64, prepared.maxOutputTokens, 512);
     task.contextReport = prepared.report;
     if (prepared.droppedHistoryMessages > 0) {
         statusBar()->showMessage(
@@ -1903,14 +1960,24 @@ void MainWindow::onAgentStart(const QString& goal, const QStringList& selectedSk
     if (!m_projectMgr->hasOpenProject() || m_agentSession->isRunning()) return;
     m_agentDock->show();
     m_agentDock->raise();
+
     QString activeFileRel;
     if (auto* editor = m_tabWidget->currentEditor(); editor && !editor->filePath().isEmpty()) {
-        activeFileRel = m_projectMgr->toRelativePath(editor->filePath());
+        const QString candidateRel = m_projectMgr->toRelativePath(editor->filePath());
+        if (isValidProjectRelativePath(candidateRel)) {
+            activeFileRel = candidateRel;
+        }
     }
+
     AgentTaskWizard wizard(goal, activeFileRel, selectedSkills, m_skillRegistry->skills(), this);
     if (wizard.exec() != QDialog::Accepted) return;
     AgentTaskRequest request = wizard.request();
     if (!request.scope.isEmpty()) {
+        if (!isValidProjectRelativePath(request.scope)) {
+            QMessageBox::warning(this, QStringLiteral("Agent Task Wizard"),
+                                 QStringLiteral("The authorized scope must stay inside the project: %1").arg(request.scope));
+            return;
+        }
         const QFileInfo scopeInfo(m_projectMgr->toAbsolutePath(request.scope));
         if (!scopeInfo.exists()) {
             QMessageBox::warning(this, QStringLiteral("Agent Task Wizard"),
@@ -1918,9 +1985,19 @@ void MainWindow::onAgentStart(const QString& goal, const QStringList& selectedSk
             return;
         }
     }
+
     ConfigManager::instance().setLastCustomPrompt(wizard.goalText());
     m_agentDock->clearSessionView();
     m_agentSession->start(request, m_skillRegistry->buildContext(request.selectedSkills));
+
+    if (!m_taskQueue->isLlmConnected()) {
+        if (m_llmConnState == LlmConnectionState::Disconnected) {
+            startLlmConnectionCheck(true);
+        }
+        m_agentDock->appendTrace(QStringLiteral(
+            "LLM is not connected yet. Testing connection; Step 1 will start automatically once the LLM status turns green."));
+        statusBar()->showMessage(QStringLiteral("Agent queued — waiting for LLM connection..."), 5000);
+    }
 }
 
 void MainWindow::onGitReview() {
@@ -1947,18 +2024,20 @@ void MainWindow::onGitReview() {
 
     const auto cfg = ConfigManager::instance().aiConfig();
     const int requestedOutput = qBound(256, qMin(cfg.maxOutputCodeTokens, 4096), 4096);
+    const int preferredMinOutput = qBound(256, requestedOutput / 2, 1024);
     const QString promptHeader = QStringLiteral(
-        "Review the following Git changes.\nRange: %1\nOnly the opened project directory is included.\n\n")
+                                     "Review the following Git changes.\nRange: %1\nOnly the opened project directory is included.\n\n")
                                      .arg(review.description);
     QString boundedDiff = review.diff;
     ContextPreparation prepared;
     bool contextLimited = false;
     for (int attempt = 0; attempt < 9; ++attempt) {
         const QString coverageNote = (review.truncated || contextLimited)
-                                         ? QStringLiteral("\n\n[INCOMPLETE DIFF: review only the visible changes and explicitly report incomplete coverage.]\n")
-                                         : QString();
+        ? QStringLiteral("\n\n[INCOMPLETE DIFF: review only the visible changes and explicitly report incomplete coverage.]\n")
+        : QString();
+        const int minOut = (attempt < 7) ? preferredMinOutput : 256;
         prepared = ContextBroker::prepare(systemPrompt, {}, promptHeader + boundedDiff + coverageNote,
-                                          cfg.contextWindow, requestedOutput);
+                                          cfg.contextWindow, requestedOutput, minOut, false);
         if (prepared.fits) break;
         const int maxChars = qMax(3000, boundedDiff.size() / 2);
         int cut = boundedDiff.lastIndexOf(QStringLiteral("\ndiff --git "), maxChars);
@@ -1980,6 +2059,7 @@ void MainWindow::onGitReview() {
     task.filePath = QStringLiteral("[Git Review: %1]").arg(review.description);
     task.llmModel = cfg.llmIdentifier();
     task.maxOutputTokens = prepared.maxOutputTokens;
+    task.minOutputTokens = qBound(64, prepared.maxOutputTokens, 512);
     task.contextWindow = cfg.contextWindow;
     task.systemPrompt = systemPrompt;
     task.userPrompt = prepared.userPrompt;
@@ -2001,6 +2081,15 @@ void MainWindow::onAgentResume() {
     if (!m_agentSession->resumeLatest()) {
         QMessageBox::information(this, "Resume Agent Session", "No valid unfinished session was found for this project.");
         refreshAgentSessionUi();
+        return;
+    }
+    if (!m_taskQueue->isLlmConnected()) {
+        if (m_llmConnState == LlmConnectionState::Disconnected) {
+            startLlmConnectionCheck(true);
+        }
+        m_agentDock->appendTrace(QStringLiteral(
+            "LLM is not connected yet. Testing connection; resumed step will start automatically once the LLM status turns green."));
+        statusBar()->showMessage(QStringLiteral("Agent resumed — waiting for LLM connection..."), 5000);
     }
 }
 
@@ -2120,7 +2209,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
     };
     updateSystemPrompt();
     const QString mdSuffix = ConfigManager::instance().promptTemplate("ProjectCustomPrompt", m_projectMgr->projectMode());
-    const int projSummaryChars = m_projectMgr->projectSummary().length();
+    const int projSummaryTokens = ContextBroker::estimateTextTokens(m_projectMgr->projectSummary());
 
     auto updateLiveContextEstimate = [&]() {
         auto mode = static_cast<ProjectCustomPromptContextMode>(ctxCombo->currentData().toInt());
@@ -2144,15 +2233,17 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
                                           : "File selection is inactive in '1. Project Summary Only' mode.");
         }
 
-        qint64 estProjCtxChars = 0;
-        if (usesProjSum) estProjCtxChars += projSummaryChars;
-        if (usesFiles) estProjCtxChars += selBytes + (selCount * 96);
+        int estProjCtxTokens = 0;
+        if (usesProjSum) estProjCtxTokens += projSummaryTokens;
+        if (usesFiles) estProjCtxTokens += static_cast<int>((selBytes + (selCount * 96) + 2) / 3);
 
-        QString customInst = promptEdit->toPlainText().trimmed();
-        qint64 totalChars = sysPrompt.length() + customInst.length() + mdSuffix.length() + estProjCtxChars;
-        int promptTok = static_cast<int>((totalChars + 3) / 4) + 128;
-        int recOutTok = qMax(2048, qMin(16384, promptTok / 3));
-        int reqCtxTok = promptTok + recOutTok;
+        const QString customInst = promptEdit->toPlainText().trimmed();
+        const int promptTok = ContextBroker::estimateTextTokens(sysPrompt) +
+                              ContextBroker::estimateTextTokens(customInst) +
+                              ContextBroker::estimateTextTokens(mdSuffix) +
+                              estProjCtxTokens + 64;
+        const int recOutTok = qMax(2048, qMin(16384, promptTok / 3));
+        const int reqCtxTok = promptTok + recOutTok;
 
         const auto& aiCfg = ConfigManager::instance().aiConfig();
         bool exceedsCtx = (reqCtxTok > aiCfg.contextWindow);
@@ -2247,7 +2338,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
         const auto& cfg = ConfigManager::instance().aiConfig();
         int maxTokens = cfg.maxOutputCodeTokens;
         int ctxWindow = cfg.contextWindow;
-        int promptTokens = (sysPrompt.length() + fullUserPrompt.length() + 3) / 4;
+        int promptTokens = ContextBroker::estimateMessagesTokens(sysPrompt, {}, fullUserPrompt);
         int minRecOutput = qMax(2048, qMin(16384, promptTokens / 3));
 
         if (!verifyAndAdjustContextLimits("Custom Prompt for Project",
@@ -2798,8 +2889,8 @@ void MainWindow::onOpenFolder() {
 }
 
 void MainWindow::onCloseAllProjects() {
-    if (m_agentSession) m_agentSession->cancel();
     if (!m_tabWidget->closeAllDocuments()) return;
+    if (m_agentSession) m_agentSession->cancel();
     m_summaryWorker->cancelProjectWork();
     m_projectMgr->closeProject();
     m_tabWidget->setProjectRootPath({});
@@ -2916,7 +3007,7 @@ void MainWindow::onEditorAiAction(CodeEditor* editor,
     int maxTokens = cfg.maxOutputCodeTokens;
     int ctxWindow = cfg.contextWindow;
 
-    int targetCodeTokens = (selectedText.length() + 3) / 4;
+    int targetCodeTokens = ContextBroker::estimateTextTokens(selectedText);
     int minRecOutput = (action == AiEditAction::ExplainCode)
                            ? 2048
                            : qMax(1024, targetCodeTokens + 512);
@@ -3229,11 +3320,14 @@ void MainWindow::dropEvent(QDropEvent* event) {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    if (!m_tabWidget->closeAllDocuments()) {
+        event->ignore();
+        return;
+    }
     if (m_agentSession) m_agentSession->cancel();
     ConfigManager::instance().setWindowGeometryAndState(saveGeometry(), saveState());
     m_projectMgr->saveProjectFile();
-    if (m_tabWidget->closeAllDocuments()) event->accept();
-    else event->ignore();
+    event->accept();
 }
 
 void MainWindow::removeSingleFileSummary(const QString& filePath) {
