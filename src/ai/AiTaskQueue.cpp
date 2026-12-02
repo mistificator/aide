@@ -37,7 +37,7 @@ void AiTaskQueue::setBackgroundTasksPaused(bool paused) {
 }
 
 int AiTaskQueue::estimateExpectedTokens(const AiTask& task) {
-    const int promptTok = (task.userPrompt.length() + 3) / 4;
+    const int promptTok = ContextBroker::estimateTextTokens(task.userPrompt);
     int est = 512;
     switch (task.targetType) {
     case TaskTargetType::FileSummary:
@@ -78,6 +78,9 @@ void AiTaskQueue::prepareTaskDefaults(AiTask& task) const {
                                          : (task.targetType == TaskTargetType::AgentStep
                                                 ? cfg.maxOutputAgentTokens
                                                 : cfg.maxOutputCodeTokens);
+    }
+    if (task.minOutputTokens < 64) {
+        task.minOutputTokens = 64;
     }
     if (task.contextWindow <= 0) {
         task.contextWindow = cfg.contextWindow;
@@ -170,6 +173,7 @@ QString AiTaskQueue::enqueueTask(const AiTask& inputTask) {
                 existing.fileSha256 = task.fileSha256;
                 existing.llmModel = task.llmModel;
                 existing.maxOutputTokens = task.maxOutputTokens;
+                existing.minOutputTokens = task.minOutputTokens;
                 existing.contextWindow = task.contextWindow;
                 existing.systemPrompt = task.systemPrompt;
                 existing.userPrompt = task.userPrompt;
@@ -221,6 +225,7 @@ void AiTaskQueue::enqueueTasksBatch(const QVector<AiTask>& inputTasks) {
                 existing.fileSha256 = task.fileSha256;
                 existing.llmModel = task.llmModel;
                 existing.maxOutputTokens = task.maxOutputTokens;
+                existing.minOutputTokens = task.minOutputTokens;
                 existing.contextWindow = task.contextWindow;
                 existing.systemPrompt = task.systemPrompt;
                 existing.userPrompt = task.userPrompt;
@@ -465,14 +470,21 @@ void AiTaskQueue::processNext() {
     m_currentTask.tokensPerSec = 0.0;
     emitStatus();
 
+    const int minOutput = qMax(64, m_currentTask.minOutputTokens);
+    const bool allowHistoryDrop = !m_currentTask.isContinuation;
     auto prepared = ContextBroker::prepare(m_currentTask.systemPrompt,
                                            m_currentTask.conversationHistory,
                                            m_currentTask.userPrompt,
                                            m_currentTask.contextWindow,
-                                           m_currentTask.maxOutputTokens);
+                                           m_currentTask.maxOutputTokens,
+                                           minOutput,
+                                           allowHistoryDrop);
     if (!prepared.fits) {
         AiTask failed = m_currentTask;
         m_isProcessing = false;
+        if (failed.targetEditor) {
+            failed.targetEditor->setAiBusy(false);
+        }
         emit taskFailed(failed, prepared.error);
         finalizeBatchTimerIfIdle();
         emitStatus();
@@ -503,6 +515,15 @@ void AiTaskQueue::processNext() {
         cfg.contextWindow = m_currentTask.contextWindow;
     }
 
+    AiRequestOptions options;
+    options.allowTruncatedResponse =
+        (m_currentTask.targetType == TaskTargetType::AgentStep ||
+         m_currentTask.targetType == TaskTargetType::FileSummary ||
+         m_currentTask.targetType == TaskTargetType::ProjectSummary);
+    options.expectJsonObject = m_currentTask.expectJsonObject && !m_currentTask.isContinuation;
+    options.isContinuation = m_currentTask.isContinuation;
+    options.temperatureOverride = m_currentTask.temperatureOverride;
+
     m_provider->sendRequest(m_currentTask.taskId,
                             m_currentTask.systemPrompt,
                             m_currentTask.userPrompt,
@@ -510,9 +531,7 @@ void AiTaskQueue::processNext() {
                             cfg,
                             m_currentTask.maxOutputTokens,
                             m_currentTask.conversationHistory,
-                            m_currentTask.targetType == TaskTargetType::AgentStep ||
-                                m_currentTask.targetType == TaskTargetType::FileSummary ||
-                                m_currentTask.targetType == TaskTargetType::ProjectSummary);
+                            options);
 }
 
 void AiTaskQueue::onProviderChunk(const QString& taskId, const QString& chunk) {
@@ -560,7 +579,7 @@ void AiTaskQueue::onProviderFinished(const QString& taskId, const QString& fullT
         }
     }
 
-    const QString completedText = finished.targetType == TaskTargetType::AgentStep
+    const QString completedText = (finished.targetType == TaskTargetType::AgentStep || finished.isContinuation)
                                       ? fullText
                                       : fullText.trimmed();
     emit taskCompleted(finished, completedText);

@@ -24,5 +24,7 @@ public:
                                       const QVector<AiChatMessage>& history,
                                       const QString& userPrompt,
                                       int contextWindow,
-                                      int requestedOutputTokens);
+                                      int requestedOutputTokens,
+                                      int minOutputTokens = 64,
+                                      bool allowHistoryDrop = true);
 };

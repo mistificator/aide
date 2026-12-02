@@ -1,3 +1,4 @@
+// src/agent/AgentTaskTemplates.cpp
 #include "AgentTaskTemplates.h"
 #include "../core/ConfigManager.h"
 
@@ -27,7 +28,7 @@ QVector<AgentTaskTemplate> AgentTaskTemplates::all() {
         {QStringLiteral("docs"), QStringLiteral("Documentation"),
          QStringLiteral("Explain code or update existing documentation with verified references."),
          prompts[QStringLiteral("AgentDocumentation")].toString(),
-         AgentTaskAccessMode::ReadOnly, 16, 2},
+         AgentTaskAccessMode::EditWithDiffApproval, 16, 2},
         {QStringLiteral("tests"), QStringLiteral("Draft Tests"),
          QStringLiteral("Prepare test cases and test code without running external tools or modifying source."),
          prompts[QStringLiteral("AgentDraftTests")].toString(),
@@ -40,10 +41,11 @@ QVector<AgentTaskTemplate> AgentTaskTemplates::all() {
 }
 
 AgentTaskTemplate AgentTaskTemplates::byId(const QString& id) {
-    for (const auto& taskTemplate : all()) {
+    const QVector<AgentTaskTemplate> templates = all();
+    for (const auto& taskTemplate : templates) {
         if (taskTemplate.id == id) return taskTemplate;
     }
-    return all().first();
+    return templates.first();
 }
 
 QString AgentTaskTemplates::promptKeyForTaskType(const QString& taskType) {
@@ -68,12 +70,16 @@ QString AgentTaskTemplates::accessModeName(AgentTaskAccessMode mode) {
 
 QString AgentTaskTemplates::buildGoal(const AgentTaskRequest& request) {
     const AgentTaskTemplate taskTemplate = byId(request.taskType);
-    const QString workflow = ConfigManager::instance().promptTemplate(promptKeyForTaskType(taskTemplate.id));
+    const QString workflow = ConfigManager::instance()
+                                 .promptTemplate(promptKeyForTaskType(taskTemplate.id))
+                                 .trimmed();
     QStringList sections{
         QStringLiteral("TASK TYPE: %1").arg(taskTemplate.displayName),
-        QStringLiteral("PRIMARY GOAL:\n%1").arg(request.goal.trimmed()),
-        QStringLiteral("WORKFLOW:\n%1").arg(workflow)
+        QStringLiteral("PRIMARY GOAL:\n%1").arg(request.goal.trimmed())
     };
+    if (!workflow.isEmpty()) {
+        sections.append(QStringLiteral("WORKFLOW:\n%1").arg(workflow));
+    }
     if (!request.expectedResult.trimmed().isEmpty()) {
         sections.append(QStringLiteral("EXPECTED RESULT / BEHAVIOR:\n%1").arg(request.expectedResult.trimmed()));
     }
@@ -85,16 +91,6 @@ QString AgentTaskTemplates::buildGoal(const AgentTaskRequest& request) {
     }
     if (!request.constraints.trimmed().isEmpty()) {
         sections.append(QStringLiteral("USER CONSTRAINTS (DO NOT RELAX OR DROP):\n%1").arg(request.constraints.trimmed()));
-    }
-    sections.append(QStringLiteral("ACCESS MODE: %1").arg(accessModeName(request.accessMode)));
-    sections.append(QStringLiteral("AUTHORIZED SCOPE: %1")
-                        .arg(request.scope.trimmed().isEmpty() ? QStringLiteral("entire project root")
-                                                               : request.scope.trimmed()));
-    if (request.accessMode != AgentTaskAccessMode::EditWithDiffApproval) {
-        sections.append(QStringLiteral("Do not use apply_patch. Return findings and, when useful, a concrete ordered plan in the final response."));
-    } else {
-        sections.append(QStringLiteral("You may change at most %1 unique file(s), only through individually approved unsaved-buffer diffs. Do not save files to disk.")
-                            .arg(request.maxChangedFiles));
     }
     return sections.join(QStringLiteral("\n\n"));
 }

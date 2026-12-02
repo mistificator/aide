@@ -3,15 +3,18 @@
 #include <QObject>
 #include <QJsonObject>
 #include <QMap>
+#include <QPointer>
 #include <QSet>
 #include <QStringList>
 
+class QDialog;
 class ProjectManager;
 class EditorTabWidget;
 
 struct WorkspaceToolResult {
     bool success = false;
     bool cancelled = false;
+    bool userRejected = false;
     QString content;
     QJsonObject data;
 };
@@ -26,8 +29,10 @@ class WorkspaceTools : public QObject {
     Q_OBJECT
 public:
     WorkspaceTools(ProjectManager* projectManager, EditorTabWidget* tabs, QObject* parent = nullptr);
+    ~WorkspaceTools() override;
 
     void setAccessPolicy(const WorkspaceAccessPolicy& policy, const QStringList& alreadyChangedFiles = {});
+    void cancelPending();
     void execute(const QString& requestId, const QString& name, const QJsonObject& arguments);
     static QStringList names();
 
@@ -49,4 +54,7 @@ private:
     EditorTabWidget* m_tabs = nullptr;
     WorkspaceAccessPolicy m_accessPolicy;
     QSet<QString> m_changedPaths;
+    QPointer<QDialog> m_activeDiffDialog;
+    quint64 m_policyGeneration = 0;
+    bool m_activeRequestCancelled = false;
 };

@@ -130,8 +130,9 @@ LocalLlmProcessManager::LocalLlmProcessManager(QObject* parent)
 
     connect(m_process, &QProcess::readyReadStandardOutput, this, [this]() {
         if (!m_process) return;
-        const QString out = QString::fromLocal8Bit(m_process->readAllStandardOutput()).trimmed();
-        if (!out.isEmpty()) {
+        const QByteArray raw = m_process->readAllStandardOutput();
+        if (!raw.isEmpty()) {
+            const QString out = QString::fromLocal8Bit(raw);
             const QString exeName = QFileInfo(m_launchedExecPath).fileName();
             emit debugLog("LLM_STDOUT",
                           QString("%1 [stdout] (PID: %2)").arg(exeName).arg(m_process->processId()),
@@ -141,8 +142,9 @@ LocalLlmProcessManager::LocalLlmProcessManager(QObject* parent)
 
     connect(m_process, &QProcess::readyReadStandardError, this, [this]() {
         if (!m_process) return;
-        const QString err = QString::fromLocal8Bit(m_process->readAllStandardError()).trimmed();
-        if (!err.isEmpty()) {
+        const QByteArray raw = m_process->readAllStandardError();
+        if (!raw.isEmpty()) {
+            const QString err = QString::fromLocal8Bit(raw);
             const QString exeName = QFileInfo(m_launchedExecPath).fileName();
             emit debugLog("LLM_STDERR",
                           QString("%1 [stderr] (PID: %2)").arg(exeName).arg(m_process->processId()),
@@ -171,6 +173,20 @@ LocalLlmProcessManager::LocalLlmProcessManager(QObject* parent)
             this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
                 if (m_killFallbackTimer) m_killFallbackTimer->stop();
                 const QString exeName = QFileInfo(m_launchedExecPath).fileName();
+                if (m_process) {
+                    const QByteArray remOut = m_process->readAllStandardOutput();
+                    if (!remOut.isEmpty()) {
+                        emit debugLog("LLM_STDOUT",
+                                      QString("%1 [stdout] (PID: %2)").arg(exeName).arg(m_process->processId()),
+                                      QString::fromLocal8Bit(remOut));
+                    }
+                    const QByteArray remErr = m_process->readAllStandardError();
+                    if (!remErr.isEmpty()) {
+                        emit debugLog("LLM_STDERR",
+                                      QString("%1 [stderr] (PID: %2)").arg(exeName).arg(m_process->processId()),
+                                      QString::fromLocal8Bit(remErr));
+                    }
+                }
                 emit debugLog("LOCAL_LLM",
                               QString("Process finished: %1 (exit code: %2, status: %3)")
                                   .arg(exeName)

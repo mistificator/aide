@@ -5,8 +5,8 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QMap>
-#include <QRegularExpression>
 #include <QUrl>
+#include <algorithm>
 
 namespace {
 struct ThinkTagPair {
@@ -20,6 +20,11 @@ constexpr ThinkTagPair kThinkTagPairs[] = {
     {"<thought>", "</thought>"},
     {"<|begin_of_thought|>", "<|end_of_thought|>"}
 };
+
+int estimateUtf8Tokens(qint64 utf8Bytes) {
+    if (utf8Bytes <= 0) return 0;
+    return static_cast<int>(std::max<qint64>(1, (utf8Bytes + 2) / 3));
+}
 
 int contextLengthFromObject(const QJsonObject& object) {
     static const QStringList directKeys = {
@@ -44,6 +49,14 @@ int contextLengthFromObject(const QJsonObject& object) {
         }
     }
     return 0;
+}
+
+bool startsWithJsonOrFence(const QString& text) {
+    int i = 0;
+    while (i < text.size() && text[i].isSpace()) ++i;
+    if (i >= text.size()) return false;
+    return text[i] == QLatin1Char('{') || text[i] == QLatin1Char('[') ||
+           text.mid(i, 3) == QStringLiteral("```");
 }
 } // namespace
 
@@ -70,6 +83,21 @@ void AiProvider::cleanupActiveReply() {
         m_currentReply->deleteLater();
         m_currentReply = nullptr;
     }
+}
+
+void AiProvider::resetActiveRequestState() {
+    m_activeTaskId.clear();
+    m_activeSystemPrompt.clear();
+    m_activeUserPrompt.clear();
+    m_activeHistory.clear();
+    m_streamBuffer.clear();
+    m_thinkParseBuffer.clear();
+    m_inThinkTag = false;
+    m_inlineThinkEnabled = true;
+    m_stripLeadingWhitespaceAfterThink = false;
+    m_activeThinkCloseTag.clear();
+    m_jsonFormatUsedInCurrentAttempt = false;
+    m_jsonModeFallbackAttempted = false;
 }
 
 void AiProvider::recordFirstTokenIfNeeded() {
@@ -123,11 +151,21 @@ void AiProvider::extractApiUsageAndTimings(const QJsonObject& obj) {
 
 void AiProvider::extractFinishState(const QJsonObject& obj) {
     QString reason = obj["done_reason"].toString();
+    if (reason.isEmpty()) {
+        reason = obj["finish_reason"].toString();
+    }
     if (obj.contains("choices") && obj["choices"].isArray()) {
         const auto choices = obj["choices"].toArray();
         if (!choices.isEmpty()) {
             const QString choiceReason = choices.first().toObject()["finish_reason"].toString();
             if (!choiceReason.isEmpty()) reason = choiceReason;
+        }
+    }
+    if (reason.isEmpty() && obj.contains("results") && obj["results"].isArray()) {
+        const auto results = obj["results"].toArray();
+        if (!results.isEmpty()) {
+            const QString resReason = results.first().toObject()["finish_reason"].toString();
+            if (!resReason.isEmpty()) reason = resReason;
         }
     }
     if (reason.isEmpty()) return;
@@ -147,6 +185,7 @@ QString AiProvider::responseErrorText(const QByteArray& rawResponse) const {
         if (!message.isEmpty()) return message;
     }
     if (error.isString() && !error.toString().isEmpty()) return error.toString();
+    if (root["detail"].isString() && !root["detail"].toString().isEmpty()) return root["detail"].toString();
     return {};
 }
 
@@ -204,6 +243,11 @@ void AiProvider::emitCleanChunk(const QString& cleanChunk) {
     }
     ++m_outputChunks;
     m_accumulatedResponse += cleanChunk;
+    // Как только начался реальный JSON или блок кода, отключаем поиск инлайн <think>-тегов,
+    // чтобы не повредить исходники, содержащие строковые литералы <think>/</think>.
+    if (m_inlineThinkEnabled && startsWithJsonOrFence(m_accumulatedResponse)) {
+        m_inlineThinkEnabled = false;
+    }
     emit streamChunkReceived(m_activeTaskId, cleanChunk);
     emitLiveProgress();
 }
@@ -224,6 +268,11 @@ void AiProvider::processStreamToken(const QString& tokenChunk, bool isExplicitRe
     }
     if (tokenChunk.isEmpty()) return;
 
+    if (!m_inlineThinkEnabled) {
+        emitCleanChunk(tokenChunk);
+        return;
+    }
+
     m_thinkParseBuffer += tokenChunk;
 
     while (!m_thinkParseBuffer.isEmpty()) {
@@ -236,6 +285,7 @@ void AiProvider::processStreamToken(const QString& tokenChunk, bool isExplicitRe
                 m_inThinkTag = false;
                 m_activeThinkCloseTag.clear();
                 m_stripLeadingWhitespaceAfterThink = true;
+                m_inlineThinkEnabled = false;
                 setThinkingState(false);
                 emitLiveProgress();
                 continue;
@@ -260,56 +310,69 @@ void AiProvider::processStreamToken(const QString& tokenChunk, bool isExplicitRe
         } else {
             if (m_stripLeadingWhitespaceAfterThink) {
                 int i = 0;
-                while (i < m_thinkParseBuffer.length() &&
-                       (m_thinkParseBuffer[i] == '\n' || m_thinkParseBuffer[i] == '\r' ||
-                        m_thinkParseBuffer[i] == ' '  || m_thinkParseBuffer[i] == '\t')) {
+                while (i < m_thinkParseBuffer.length() && m_thinkParseBuffer[i].isSpace()) {
                     ++i;
                 }
                 if (i > 0) m_thinkParseBuffer.remove(0, i);
                 if (m_thinkParseBuffer.isEmpty()) break;
                 m_stripLeadingWhitespaceAfterThink = false;
-            }
-
-            int bestOpenIdx = -1;
-            QString matchedOpenTag;
-            QString matchedCloseTag;
-            for (const auto& tp : kThinkTagPairs) {
-                QString openStr = QString::fromLatin1(tp.open);
-                int idx = m_thinkParseBuffer.indexOf(openStr, 0, Qt::CaseInsensitive);
-                if (idx >= 0 && (bestOpenIdx < 0 || idx < bestOpenIdx)) {
-                    bestOpenIdx = idx;
-                    matchedOpenTag = openStr;
-                    matchedCloseTag = QString::fromLatin1(tp.close);
-                }
-            }
-
-            if (bestOpenIdx >= 0) {
-                QString before = m_thinkParseBuffer.left(bestOpenIdx);
-                if (!before.trimmed().isEmpty() || !m_accumulatedResponse.isEmpty()) {
-                    emitCleanChunk(before);
-                }
-                m_thinkParseBuffer.remove(0, bestOpenIdx + matchedOpenTag.length());
-                m_inThinkTag = true;
-                m_activeThinkCloseTag = matchedCloseTag;
-                setThinkingState(true);
-                emitLiveProgress();
-                continue;
-            }
-
-            for (const auto& tp : kThinkTagPairs) {
-                QString closeStr = QString::fromLatin1(tp.close);
-                int strayClose = m_thinkParseBuffer.indexOf(closeStr, 0, Qt::CaseInsensitive);
-                if (strayClose >= 0) {
-                    m_thinkingChars += strayClose;
-                    ++m_thinkingChunks;
-                    m_thinkParseBuffer.remove(0, strayClose + closeStr.length());
-                    m_stripLeadingWhitespaceAfterThink = true;
-                    setThinkingState(false);
-                    emitLiveProgress();
+                if (!m_inlineThinkEnabled) {
+                    emitCleanChunk(m_thinkParseBuffer);
+                    m_thinkParseBuffer.clear();
                     break;
                 }
             }
-            if (m_stripLeadingWhitespaceAfterThink) continue;
+
+            // Открывающий тег размышлений ищем только пока ещё не выдан основной ответ
+            if (m_accumulatedResponse.isEmpty()) {
+                int bestOpenIdx = -1;
+                QString matchedOpenTag;
+                QString matchedCloseTag;
+                for (const auto& tp : kThinkTagPairs) {
+                    const QString openStr = QString::fromLatin1(tp.open);
+                    const int idx = m_thinkParseBuffer.indexOf(openStr, 0, Qt::CaseInsensitive);
+                    if (idx >= 0 && (bestOpenIdx < 0 || idx < bestOpenIdx)) {
+                        // Принимаем <think> только если до него не более пары пробелов/переносов
+                        if (m_thinkParseBuffer.left(idx).trimmed().isEmpty()) {
+                            bestOpenIdx = idx;
+                            matchedOpenTag = openStr;
+                            matchedCloseTag = QString::fromLatin1(tp.close);
+                        }
+                    }
+                }
+                if (bestOpenIdx >= 0) {
+                    m_thinkParseBuffer.remove(0, bestOpenIdx + matchedOpenTag.length());
+                    m_inThinkTag = true;
+                    m_activeThinkCloseTag = matchedCloseTag;
+                    setThinkingState(true);
+                    emitLiveProgress();
+                    continue;
+                }
+            }
+
+            // Закрывающий тег без открывающего (если шаблон чата сам открыл <think> в промпте):
+            // срабатывает только до начала JSON-ответа
+            if (!m_accumulatedResponse.contains(QStringLiteral("\"action\"")) &&
+                !startsWithJsonOrFence(m_accumulatedResponse)) {
+                bool foundStrayClose = false;
+                for (const auto& tp : kThinkTagPairs) {
+                    const QString closeStr = QString::fromLatin1(tp.close);
+                    const int strayClose = m_thinkParseBuffer.indexOf(closeStr, 0, Qt::CaseInsensitive);
+                    if (strayClose >= 0) {
+                        m_thinkingChars += m_accumulatedResponse.length() + strayClose;
+                        ++m_thinkingChunks;
+                        m_accumulatedResponse.clear();
+                        m_thinkParseBuffer.remove(0, strayClose + closeStr.length());
+                        m_stripLeadingWhitespaceAfterThink = true;
+                        m_inlineThinkEnabled = false;
+                        setThinkingState(false);
+                        emitLiveProgress();
+                        foundStrayClose = true;
+                        break;
+                    }
+                }
+                if (foundStrayClose) continue;
+            }
 
             if (m_accumulatedResponse.isEmpty() &&
                 m_thinkParseBuffer.trimmed().isEmpty() &&
@@ -319,20 +382,34 @@ void AiProvider::processStreamToken(const QString& tokenChunk, bool isExplicitRe
 
             int keepSuffix = 0;
             for (const auto& tp : kThinkTagPairs) {
-                QString openStr = QString::fromLatin1(tp.open);
-                int maxCheck = qMin(m_thinkParseBuffer.length(), openStr.length() - 1);
-                for (int len = maxCheck; len >= 1; --len) {
-                    if (openStr.startsWith(m_thinkParseBuffer.right(len), Qt::CaseInsensitive)) {
+                const QString openStr = QString::fromLatin1(tp.open);
+                const QString closeStr = QString::fromLatin1(tp.close);
+                if (m_accumulatedResponse.isEmpty()) {
+                    int maxOpen = qMin(m_thinkParseBuffer.length(), openStr.length() - 1);
+                    for (int len = maxOpen; len >= 1; --len) {
+                        if (openStr.startsWith(m_thinkParseBuffer.right(len), Qt::CaseInsensitive)) {
+                            keepSuffix = qMax(keepSuffix, len);
+                            break;
+                        }
+                    }
+                }
+                int maxClose = qMin(m_thinkParseBuffer.length(), closeStr.length() - 1);
+                for (int len = maxClose; len >= 1; --len) {
+                    if (closeStr.startsWith(m_thinkParseBuffer.right(len), Qt::CaseInsensitive)) {
                         keepSuffix = qMax(keepSuffix, len);
                         break;
                     }
                 }
             }
 
-            int emitLen = m_thinkParseBuffer.length() - keepSuffix;
+            const int emitLen = m_thinkParseBuffer.length() - keepSuffix;
             if (emitLen > 0) {
                 emitCleanChunk(m_thinkParseBuffer.left(emitLen));
                 m_thinkParseBuffer.remove(0, emitLen);
+                if (!m_inlineThinkEnabled && !m_thinkParseBuffer.isEmpty()) {
+                    emitCleanChunk(m_thinkParseBuffer);
+                    m_thinkParseBuffer.clear();
+                }
             }
             break;
         }
@@ -341,7 +418,7 @@ void AiProvider::processStreamToken(const QString& tokenChunk, bool isExplicitRe
 
 void AiProvider::flushRemainingParseBuffer() {
     if (!m_inThinkTag && !m_thinkParseBuffer.isEmpty()) {
-        if (!m_accumulatedResponse.isEmpty() || !m_thinkParseBuffer.trimmed().isEmpty()) {
+        if (m_activeOptions.isContinuation || !m_accumulatedResponse.isEmpty() || !m_thinkParseBuffer.trimmed().isEmpty()) {
             emitCleanChunk(m_thinkParseBuffer);
         }
     }
@@ -352,41 +429,69 @@ void AiProvider::flushRemainingParseBuffer() {
     setThinkingState(false);
 }
 
-QString AiProvider::stripThinkingBlocks(const QString& text) {
+QString AiProvider::stripThinkingBlocks(const QString& text, bool trimResult) {
     QString out = text;
-    static const QRegularExpression rxThink(
-        R"((?:<think>[\s\S]*?</think>|<thinking>[\s\S]*?</thinking>|<thought>[\s\S]*?</thought>|<\|begin_of_thought\|>[\s\S]*?<\|end_of_thought\|>)\s*)",
-        QRegularExpression::CaseInsensitiveOption);
-    out.remove(rxThink);
-    return out.trimmed();
+    while (true) {
+        int lead = 0;
+        while (lead < out.size() && out[lead].isSpace()) ++lead;
+
+        bool stripped = false;
+        for (const auto& tp : kThinkTagPairs) {
+            const QString openStr = QString::fromLatin1(tp.open);
+            const QString closeStr = QString::fromLatin1(tp.close);
+            if (out.mid(lead, openStr.length()).compare(openStr, Qt::CaseInsensitive) == 0) {
+                const int closeIdx = out.indexOf(closeStr, lead + openStr.length(), Qt::CaseInsensitive);
+                if (closeIdx >= 0) {
+                    out.remove(0, closeIdx + closeStr.length());
+                } else {
+                    out.clear();
+                }
+                stripped = true;
+                break;
+            }
+        }
+        if (!stripped) break;
+    }
+
+    // Если открывающий тег был в шаблоне промпта, убираем всё до первого закрывающего тега,
+    // но только если до него ещё не начался JSON-объект
+    if (!startsWithJsonOrFence(out) && !out.contains(QStringLiteral("\"action\""))) {
+        for (const auto& tp : kThinkTagPairs) {
+            const QString closeStr = QString::fromLatin1(tp.close);
+            const int closeIdx = out.indexOf(closeStr, 0, Qt::CaseInsensitive);
+            if (closeIdx >= 0) {
+                out.remove(0, closeIdx + closeStr.length());
+                break;
+            }
+        }
+    }
+
+    if (trimResult) return out.trimmed();
+    int lead = 0;
+    while (lead < out.size() && (out[lead] == '\n' || out[lead] == '\r')) ++lead;
+    return lead > 0 ? out.mid(lead) : out;
 }
 
 void AiProvider::abortActiveRequest() {
     m_aborted = true;
-    QString cancelledTaskId = m_activeTaskId;
+    const QString cancelledTaskId = m_activeTaskId;
     if (!cancelledTaskId.isEmpty()) {
         emit debugLog("CANCEL", formatRequestStatsSummary("cancelled by user"), formatRequestStatsDetails());
     }
     setThinkingState(false);
-    m_activeTaskId.clear();
-    m_streamBuffer.clear();
-    m_thinkParseBuffer.clear();
-    m_inThinkTag = false;
+    resetActiveRequestState();
     cleanupActiveReply();
 }
 
 void AiProvider::onTimeoutTriggered() {
     if (m_activeTaskId.isEmpty()) return;
-    QString timedOutTaskId = m_activeTaskId;
+    const QString timedOutTaskId = m_activeTaskId;
     emit debugLog("TIMEOUT",
                   formatRequestStatsSummary(QString("timed out (%1 ms)").arg(m_activeTimeoutMs)),
                   formatRequestStatsDetails());
     m_aborted = true;
     setThinkingState(false);
-    m_activeTaskId.clear();
-    m_streamBuffer.clear();
-    m_thinkParseBuffer.clear();
-    m_inThinkTag = false;
+    resetActiveRequestState();
     cleanupActiveReply();
     emit requestTimedOut(timedOutTaskId);
 }
@@ -493,33 +598,70 @@ void AiProvider::sendRequest(const QString& taskId,
                              int maxOutputTokensOverride,
                              const QVector<AiChatMessage>& history,
                              bool allowTruncatedResponse) {
+    AiRequestOptions options;
+    options.allowTruncatedResponse = allowTruncatedResponse;
+    sendRequest(taskId, systemPrompt, userPrompt, stream, cfg, maxOutputTokensOverride, history, options);
+}
+
+void AiProvider::sendRequest(const QString& taskId,
+                             const QString& systemPrompt,
+                             const QString& userPrompt,
+                             bool stream,
+                             const AiConnectionConfig& cfg,
+                             int maxOutputTokensOverride,
+                             const QVector<AiChatMessage>& history,
+                             const AiRequestOptions& options) {
     if (m_currentReply) {
         cleanupActiveReply();
     }
     m_activeTaskId = taskId;
     m_activeBackend = cfg.backend;
     m_isStreaming = stream;
-    m_allowTruncatedResponse = allowTruncatedResponse;
+    m_activeOptions = options;
+    m_activeSystemPrompt = systemPrompt;
+    m_activeUserPrompt = userPrompt;
+    m_activeHistory = history;
+    m_activeCfg = cfg;
+    m_activeMaxTokensOverride = maxOutputTokensOverride;
+    m_jsonModeFallbackAttempted = false;
+
+    const bool useJsonMode = options.expectJsonObject && !options.isContinuation;
+    dispatchCurrentRequest(useJsonMode);
+}
+
+void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
     m_aborted = false;
     m_streamBuffer.clear();
     m_accumulatedResponse.clear();
     m_finishReason.clear();
     m_responseTruncated = false;
+    m_jsonFormatUsedInCurrentAttempt = false;
 
     m_isThinking = false;
+    m_inlineThinkEnabled = !m_activeOptions.isContinuation;
     m_inThinkTag = false;
     m_stripLeadingWhitespaceAfterThink = false;
     m_activeThinkCloseTag.clear();
     m_thinkParseBuffer.clear();
 
-    m_activeTimeoutMs = qMax(5, cfg.timeoutSec) * 1000;
-    int maxTokens = (maxOutputTokensOverride > 0) ? maxOutputTokensOverride : cfg.maxOutputCodeTokens;
+    m_activeTimeoutMs = qMax(5, m_activeCfg.timeoutSec) * 1000;
+    const int maxTokens = (m_activeMaxTokensOverride > 0)
+                              ? m_activeMaxTokensOverride
+                              : m_activeCfg.maxOutputCodeTokens;
     m_maxOutputTokens = maxTokens;
 
+    const double effectiveTemp = (m_activeOptions.temperatureOverride >= 0.0)
+                                     ? m_activeOptions.temperatureOverride
+                                     : m_activeCfg.temperature;
+
+    qint64 promptBytes = m_activeSystemPrompt.toUtf8().size() + m_activeUserPrompt.toUtf8().size();
     int historyChars = 0;
-    for (const auto& m : history) historyChars += m.content.length();
-    m_promptChars = systemPrompt.length() + historyChars + userPrompt.length();
-    m_estimatedPromptTokens = (m_promptChars + 3) / 4;
+    for (const auto& m : m_activeHistory) {
+        historyChars += m.content.length();
+        promptBytes += m.content.toUtf8().size();
+    }
+    m_promptChars = m_activeSystemPrompt.length() + historyChars + m_activeUserPrompt.length();
+    m_estimatedPromptTokens = estimateUtf8Tokens(promptBytes);
     m_ttftMs = -1;
     m_thinkingChunks = 0;
     m_thinkingChars = 0;
@@ -529,107 +671,106 @@ void AiProvider::sendRequest(const QString& taskId,
     m_apiTokensPerSec = 0.0;
     m_requestTimer.start();
 
-    QString base = cfg.endpointUrl.trimmed();
+    QString base = m_activeCfg.endpointUrl.trimmed();
     while (base.endsWith('/')) base.chop(1);
 
     QUrl url;
     QJsonObject payload;
 
-    if (cfg.backend == AiBackendType::Ollama) {
-        if (history.isEmpty()) {
-            url = QUrl(base + "/api/generate");
-            payload = {
-                {"model", cfg.modelName},
-                {"system", systemPrompt},
-                {"prompt", userPrompt},
-                {"stream", stream},
-                {"options", QJsonObject{
-                                {"temperature", cfg.temperature},
-                                {"top_p", cfg.topP},
-                                {"num_predict", maxTokens},
-                                {"num_ctx", cfg.contextWindow}
-                            }}
-            };
-        } else {
-            url = QUrl(base + "/api/chat");
-            QJsonArray msgs;
-            if (!systemPrompt.trimmed().isEmpty()) {
-                msgs.append(QJsonObject{{"role", "system"}, {"content", systemPrompt}});
-            }
-            for (const auto& msg : history) {
-                if (!msg.content.isEmpty()) {
-                    msgs.append(QJsonObject{{"role", msg.role}, {"content", msg.content}});
-                }
-            }
-            if (!userPrompt.isEmpty()) {
-                msgs.append(QJsonObject{{"role", "user"}, {"content", userPrompt}});
-            }
-            payload = {
-                {"model", cfg.modelName},
-                {"messages", msgs},
-                {"stream", stream},
-                {"options", QJsonObject{
-                                {"temperature", cfg.temperature},
-                                {"top_p", cfg.topP},
-                                {"num_predict", maxTokens},
-                                {"num_ctx", cfg.contextWindow}
-                            }}
-            };
-        }
-    } else if (cfg.backend == AiBackendType::KoboldCpp && !base.endsWith("/v1", Qt::CaseInsensitive)) {
-        url = QUrl(base + (stream ? "/api/extra/generate/stream" : "/api/v1/generate"));
-        QStringList combinedParts;
-        if (!systemPrompt.trimmed().isEmpty()) combinedParts << systemPrompt.trimmed();
-        for (const auto& msg : history) {
-            QString roleHdr = (msg.role == "assistant") ? "### Assistant:" : "### User:";
-            combinedParts << (roleHdr + "\n" + msg.content);
-        }
-        if (!userPrompt.isEmpty()) {
-            combinedParts << (history.isEmpty() ? userPrompt : ("### User:\n" + userPrompt + "\n\n### Assistant:\n"));
-        }
-        payload = {
-            {"prompt", combinedParts.join("\n\n")},
-            {"temperature", cfg.temperature},
-            {"top_p", cfg.topP},
-            {"max_length", maxTokens},
-            {"max_context_length", cfg.contextWindow}
-        };
-    } else {
-        url = QUrl(buildOpenAiEndpoint(base, "/chat/completions"));
+    if (m_activeCfg.backend == AiBackendType::Ollama) {
+        // Всегда используем /api/chat для единообразного применения chat-template и поля thinking
+        url = QUrl(base + "/api/chat");
         QJsonArray msgs;
-        if (!systemPrompt.isEmpty()) {
-            msgs.append(QJsonObject{{"role", "system"}, {"content", systemPrompt}});
+        if (!m_activeSystemPrompt.trimmed().isEmpty()) {
+            msgs.append(QJsonObject{{"role", "system"}, {"content", m_activeSystemPrompt}});
         }
-        for (const auto& msg : history) {
+        for (const auto& msg : m_activeHistory) {
             if (!msg.content.isEmpty()) {
                 msgs.append(QJsonObject{{"role", msg.role}, {"content", msg.content}});
             }
         }
-        if (!userPrompt.isEmpty()) {
-            msgs.append(QJsonObject{{"role", "user"}, {"content", userPrompt}});
+        if (!m_activeUserPrompt.isEmpty()) {
+            msgs.append(QJsonObject{{"role", "user"}, {"content", m_activeUserPrompt}});
         }
         payload = {
-            {"model", cfg.modelName},
+            {"model", m_activeCfg.modelName},
             {"messages", msgs},
-            {"stream", stream},
-            {"temperature", cfg.temperature},
-            {"top_p", cfg.topP},
+            {"stream", m_isStreaming},
+            {"options", QJsonObject{
+                            {"temperature", effectiveTemp},
+                            {"top_p", m_activeCfg.topP},
+                            {"num_predict", maxTokens},
+                            {"num_ctx", m_activeCfg.contextWindow}
+                        }}
+        };
+        if (enableJsonFormat) {
+            payload.insert(QStringLiteral("format"), QStringLiteral("json"));
+            m_jsonFormatUsedInCurrentAttempt = true;
+        }
+    } else if (m_activeCfg.backend == AiBackendType::KoboldCpp && !base.endsWith("/v1", Qt::CaseInsensitive)) {
+        url = QUrl(base + (m_isStreaming ? "/api/extra/generate/stream" : "/api/v1/generate"));
+        QStringList combinedParts;
+        if (!m_activeSystemPrompt.trimmed().isEmpty()) combinedParts << m_activeSystemPrompt.trimmed();
+        for (const auto& msg : m_activeHistory) {
+            QString roleHdr = (msg.role == "assistant") ? "### Assistant:" : "### User:";
+            combinedParts << (roleHdr + "\n" + msg.content);
+        }
+        if (!m_activeUserPrompt.isEmpty()) {
+            combinedParts << (m_activeHistory.isEmpty()
+                              ? m_activeUserPrompt
+                              : ("### User:\n" + m_activeUserPrompt + "\n\n### Assistant:\n"));
+        }
+        payload = {
+            {"prompt", combinedParts.join("\n\n")},
+            {"temperature", effectiveTemp},
+            {"top_p", m_activeCfg.topP},
+            {"max_length", maxTokens},
+            {"max_context_length", m_activeCfg.contextWindow}
+        };
+    } else {
+        url = QUrl(buildOpenAiEndpoint(base, "/chat/completions"));
+        QJsonArray msgs;
+        if (!m_activeSystemPrompt.isEmpty()) {
+            msgs.append(QJsonObject{{"role", "system"}, {"content", m_activeSystemPrompt}});
+        }
+        for (const auto& msg : m_activeHistory) {
+            if (!msg.content.isEmpty()) {
+                msgs.append(QJsonObject{{"role", msg.role}, {"content", msg.content}});
+            }
+        }
+        if (!m_activeUserPrompt.isEmpty()) {
+            msgs.append(QJsonObject{{"role", "user"}, {"content", m_activeUserPrompt}});
+        }
+        payload = {
+            {"model", m_activeCfg.modelName},
+            {"messages", msgs},
+            {"stream", m_isStreaming},
+            {"temperature", effectiveTemp},
+            {"top_p", m_activeCfg.topP},
             {"max_tokens", maxTokens}
         };
+        if (enableJsonFormat) {
+            payload.insert(QStringLiteral("response_format"),
+                           QJsonObject{{QStringLiteral("type"), QStringLiteral("json_object")}});
+            m_jsonFormatUsedInCurrentAttempt = true;
+        }
     }
 
     QNetworkRequest req(url);
     req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
-    if (!cfg.apiKey.isEmpty())
-        req.setRawHeader("Authorization", ("Bearer " + cfg.apiKey).toUtf8());
+    if (!m_activeCfg.apiKey.isEmpty())
+        req.setRawHeader("Authorization", ("Bearer " + m_activeCfg.apiKey).toUtf8());
 
     QByteArray jsonBytes = QJsonDocument(payload).toJson(QJsonDocument::Indented);
     emit debugLog("REQUEST",
-                  QString("POST %1 [Task: %2, Stream: %3, History: %4 msg, Prompt: ~%5 tok, MaxTokens: %6]")
-                      .arg(url.toString(), taskId, stream ? "true" : "false")
-                      .arg(history.size())
+                  QString("POST %1 [Task: %2, Stream: %3, JsonMode: %4, History: %5 msg, Prompt: ~%6 tok, MaxTokens: %7, Temp: %8]")
+                      .arg(url.toString(), m_activeTaskId,
+                           m_isStreaming ? "true" : "false",
+                           m_jsonFormatUsedInCurrentAttempt ? "on" : "off")
+                      .arg(m_activeHistory.size())
                       .arg(m_estimatedPromptTokens)
-                      .arg(maxTokens),
+                      .arg(maxTokens)
+                      .arg(effectiveTemp, 0, 'f', 2),
                   QString::fromUtf8(jsonBytes));
 
     m_currentReply = m_netManager.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
@@ -728,26 +869,29 @@ void AiProvider::parseSseStreamChunk(const QByteArray& rawData) {
     }
 }
 
-QString AiProvider::extractNonStreamText(AiBackendType backend, const QJsonObject& obj) {
+QString AiProvider::extractNonStreamText(AiBackendType backend,
+                                         const QJsonObject& obj,
+                                         const AiRequestOptions& options) {
+    QString raw;
     if (backend == AiBackendType::Ollama) {
         if (obj.contains("message")) {
-            return stripThinkingBlocks(obj["message"].toObject()["content"].toString());
+            raw = obj["message"].toObject()["content"].toString();
+        } else {
+            raw = obj["response"].toString();
         }
-        return stripThinkingBlocks(obj["response"].toString());
-    }
-    if (obj.contains("results")) {
+    } else if (obj.contains("results")) {
         auto arr = obj["results"].toArray();
-        if (!arr.isEmpty()) return stripThinkingBlocks(arr[0].toObject()["text"].toString());
-    }
-    if (obj.contains("choices")) {
+        if (!arr.isEmpty()) raw = arr[0].toObject()["text"].toString();
+    } else if (obj.contains("choices")) {
         auto arr = obj["choices"].toArray();
         if (!arr.isEmpty()) {
             auto c = arr[0].toObject();
-            if (c.contains("message")) return stripThinkingBlocks(c["message"].toObject()["content"].toString());
-            return stripThinkingBlocks(c["text"].toString());
+            if (c.contains("message")) raw = c["message"].toObject()["content"].toString();
+            else raw = c["text"].toString();
         }
     }
-    return {};
+    if (options.isContinuation) return raw;
+    return stripThinkingBlocks(raw, !options.expectJsonObject);
 }
 
 void AiProvider::onReplyFinished() {
@@ -763,32 +907,65 @@ void AiProvider::onReplyFinished() {
         return;
     }
 
-    QString taskId = m_activeTaskId;
+    const QString taskId = m_activeTaskId;
 
     if (reply->error() != QNetworkReply::NoError) {
+        const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QByteArray errorRaw = reply->readAll();
-        const QString detailedError = responseErrorText(errorRaw.isEmpty() ? m_streamBuffer : errorRaw);
-        QString errStr = detailedError.isEmpty() ? reply->errorString()
-                                                 : reply->errorString() + ": " + detailedError;
+        const QByteArray combinedError = errorRaw.isEmpty() ? m_streamBuffer : errorRaw;
+        const QString detailedError = responseErrorText(combinedError);
+
+        // Автоматический откат JSON-формата для серверов, не поддерживающих format / response_format
+        if (m_jsonFormatUsedInCurrentAttempt && !m_jsonModeFallbackAttempted &&
+            (httpStatus == 400 || httpStatus == 422) &&
+            m_outputChunks == 0 && m_thinkingChunks == 0) {
+            m_jsonModeFallbackAttempted = true;
+            emit debugLog("RETRY",
+                          QString("Task %1: server rejected structured JSON format (HTTP %2); retrying without format/response_format.")
+                              .arg(taskId)
+                              .arg(httpStatus),
+                          detailedError.isEmpty() ? QString::fromUtf8(combinedError) : detailedError);
+            reply->deleteLater();
+            dispatchCurrentRequest(false);
+            return;
+        }
+
+        const QString errStr = detailedError.isEmpty()
+                                   ? reply->errorString()
+                                   : reply->errorString() + ": " + detailedError;
         emit debugLog("ERROR",
                       formatRequestStatsSummary("failed: " + errStr),
-                      formatRequestStatsDetails() + "\n" + QString::fromUtf8(errorRaw.isEmpty() ? m_streamBuffer : errorRaw));
+                      formatRequestStatsDetails() + "\n" + QString::fromUtf8(combinedError));
         setThinkingState(false);
-        m_activeTaskId.clear();
+        resetActiveRequestState();
         reply->deleteLater();
         emit requestError(taskId, errStr);
         return;
     }
 
-    QByteArray remaining = reply->readAll();
+    const QByteArray remaining = reply->readAll();
+    bool endedInsideThinking = m_inThinkTag;
     if (!m_isStreaming) {
         recordFirstTokenIfNeeded();
         m_streamBuffer.append(remaining);
         auto obj = QJsonDocument::fromJson(m_streamBuffer).object();
         extractApiUsageAndTimings(obj);
         extractFinishState(obj);
-        m_accumulatedResponse = extractNonStreamText(m_activeBackend, obj);
-        m_outputChunks = qMax(1, (m_accumulatedResponse.length() + 3) / 4);
+        if (m_activeBackend == AiBackendType::Ollama && obj.contains("message")) {
+            const QString thinkStr = obj["message"].toObject()["thinking"].toString();
+            if (!thinkStr.isEmpty()) m_thinkingChars += thinkStr.length();
+        } else if (obj.contains("choices") && obj["choices"].isArray()) {
+            const auto arr = obj["choices"].toArray();
+            if (!arr.isEmpty()) {
+                const auto msg = arr[0].toObject()["message"].toObject();
+                const QString thinkStr = !msg["reasoning_content"].toString().isEmpty()
+                                             ? msg["reasoning_content"].toString()
+                                             : msg["reasoning"].toString();
+                if (!thinkStr.isEmpty()) m_thinkingChars += thinkStr.length();
+            }
+        }
+        m_accumulatedResponse = extractNonStreamText(m_activeBackend, obj, m_activeOptions);
+        m_outputChunks = qMax(1, estimateUtf8Tokens(m_accumulatedResponse.toUtf8().size()));
         emit debugLog("RESPONSE",
                       QString("Task %1 completed (%2 bytes)").arg(taskId).arg(m_streamBuffer.size()),
                       QString::fromUtf8(m_streamBuffer));
@@ -801,6 +978,7 @@ void AiProvider::onReplyFinished() {
             if (m_activeBackend == AiBackendType::Ollama) parseOllamaStreamChunk("\n");
             else parseSseStreamChunk("\n");
         }
+        endedInsideThinking = m_inThinkTag;
         flushRemainingParseBuffer();
         emit debugLog("RESPONSE",
                       QString("Stream Task %1 finished (%2 chars)")
@@ -808,13 +986,24 @@ void AiProvider::onReplyFinished() {
                       m_accumulatedResponse);
     }
 
+    // Если модель потратила весь лимит на размышления и не выдала ни одного символа ответа
+    if (m_responseTruncated && m_accumulatedResponse.trimmed().isEmpty() &&
+        (endedInsideThinking || m_thinkingChars > 0)) {
+        m_finishReason = QStringLiteral("thinking_length");
+    }
+
     emit debugLog("STATS", formatRequestStatsSummary("completed"), formatRequestStatsDetails());
 
-    if (m_responseTruncated && !m_allowTruncatedResponse) {
-        const QString reason = m_finishReason.isEmpty() ? QStringLiteral("length") : m_finishReason;
+    const QString resultText = m_accumulatedResponse;
+    const bool truncated = m_responseTruncated;
+    const QString finishReason = m_finishReason;
+    const bool allowTruncated = m_activeOptions.allowTruncatedResponse;
+
+    if (truncated && !allowTruncated) {
+        const QString reason = finishReason.isEmpty() ? QStringLiteral("length") : finishReason;
         emit debugLog("ERROR", "Generation was truncated (" + reason + "); partial output was not applied.", {});
         setThinkingState(false);
-        m_activeTaskId.clear();
+        resetActiveRequestState();
         reply->deleteLater();
         emit requestError(taskId,
                           QString("Generation stopped because the output/context limit was reached (%1). "
@@ -823,12 +1012,12 @@ void AiProvider::onReplyFinished() {
         return;
     }
 
-    if (m_responseTruncated) {
+    if (truncated) {
         emit debugLog("TRUNCATED", "Generation reached its output limit; returning partial output for recovery.",
-                      m_finishReason);
+                      finishReason);
     }
     setThinkingState(false);
-    m_activeTaskId.clear();
+    resetActiveRequestState();
     reply->deleteLater();
-    emit requestFinished(taskId, m_accumulatedResponse, m_responseTruncated, m_finishReason);
+    emit requestFinished(taskId, resultText, truncated, finishReason);
 }

@@ -4,9 +4,8 @@
 
 int ContextBroker::estimateTextTokens(const QString& text) {
     if (text.isEmpty()) return 0;
-    const qint64 chars = text.size();
     const qint64 bytes = text.toUtf8().size();
-    return static_cast<int>(std::max<qint64>(1, std::max((chars + 1) / 2, (bytes + 3) / 4)));
+    return static_cast<int>(std::max<qint64>(1, (bytes + 2) / 3));
 }
 
 int ContextBroker::estimateMessagesTokens(const QString& systemPrompt,
@@ -23,7 +22,9 @@ ContextPreparation ContextBroker::prepare(const QString& systemPrompt,
                                           const QVector<AiChatMessage>& history,
                                           const QString& userPrompt,
                                           int contextWindow,
-                                          int requestedOutputTokens) {
+                                          int requestedOutputTokens,
+                                          int minOutputTokens,
+                                          bool allowHistoryDrop) {
     ContextPreparation result;
     result.systemPrompt = systemPrompt;
     result.userPrompt = userPrompt;
@@ -35,24 +36,31 @@ ContextPreparation ContextBroker::prepare(const QString& systemPrompt,
     }
 
     const int safetyMargin = qBound(128, contextWindow / 20, 1024);
-    const int desiredOutput = qBound(64, requestedOutputTokens, contextWindow - safetyMargin - 64);
+    const int maxPossibleOutput = contextWindow - safetyMargin - 64;
+    const int desiredOutput = qBound(64, requestedOutputTokens, maxPossibleOutput);
+    const int requiredOutput = qBound(64, minOutputTokens, desiredOutput);
 
     result.estimatedPromptTokens = estimateMessagesTokens(systemPrompt, result.history, userPrompt);
-    while (!result.history.isEmpty() &&
-           result.estimatedPromptTokens + desiredOutput + safetyMargin > contextWindow) {
-        result.history.removeFirst();
-        ++result.droppedHistoryMessages;
-        result.estimatedPromptTokens = estimateMessagesTokens(systemPrompt, result.history, userPrompt);
+    if (allowHistoryDrop) {
+        while (!result.history.isEmpty() &&
+               result.estimatedPromptTokens + desiredOutput + safetyMargin > contextWindow) {
+            result.history.removeFirst();
+            ++result.droppedHistoryMessages;
+            result.estimatedPromptTokens = estimateMessagesTokens(systemPrompt, result.history, userPrompt);
+        }
     }
 
-    result.maxOutputTokens = qMin(desiredOutput, contextWindow - result.estimatedPromptTokens - safetyMargin);
-    if (result.maxOutputTokens < 64) {
+    const int availableOutput = contextWindow - result.estimatedPromptTokens - safetyMargin;
+    result.maxOutputTokens = qMin(desiredOutput, availableOutput);
+    if (result.maxOutputTokens < requiredOutput) {
         result.maxOutputTokens = 0;
         result.error = QString(
-                           "The current system and user prompts require approximately %1 tokens. "
-                           "They do not fit the configured %2-token context window with a response reserve. "
-                           "Use Agent mode or reduce the selected source context instead of only increasing model limits.")
+                           "The current system and user prompts require approximately %1 tokens, "
+                           "leaving %2 token(s) for output (minimum required: %3) in the configured %4-token context window. "
+                           "Use Agent mode, reduce fixed instructions/context, or select a larger context window.")
                            .arg(result.estimatedPromptTokens)
+                           .arg(qMax(0, availableOutput))
+                           .arg(requiredOutput)
                            .arg(contextWindow);
         return result;
     }

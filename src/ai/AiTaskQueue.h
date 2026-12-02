@@ -34,6 +34,7 @@ struct AiTask {
     QString fileSha256;
     QString llmModel;
     int maxOutputTokens = 0;
+    int minOutputTokens = 64;
     int contextWindow = 0;
     QString systemPrompt;
     QVector<AiChatMessage> conversationHistory;
@@ -43,6 +44,8 @@ struct AiTask {
     QString previousOutput;
     QString contextReport;
     bool stream = true;
+    bool expectJsonObject = false;
+    double temperatureOverride = -1.0;
     bool responseTruncated = false;
     QString finishReason;
 

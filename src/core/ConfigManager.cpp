@@ -15,6 +15,40 @@
 #include <QLocale>
 #include <algorithm>
 
+namespace {
+QString resolvedResponseLanguageDescription(const QString& responseLocale) {
+    const QString locName = responseLocale.trimmed();
+    if (locName.isEmpty() || locName.compare(QLatin1String("default"), Qt::CaseInsensitive) == 0) {
+        return {};
+    }
+
+    QLocale loc(locName);
+    QLocale::Language lang = loc.language();
+    if (lang == QLocale::C || lang == QLocale::AnyLanguage) {
+        lang = QLocale::codeToLanguage(locName);
+    }
+    if (lang == QLocale::C || lang == QLocale::AnyLanguage) {
+        return {};
+    }
+
+    const QString engLang = QLocale::languageToString(lang).trimmed();
+    if (engLang.isEmpty()) {
+        return {};
+    }
+
+    QString nativeLang = QLocale(lang).nativeLanguageName().trimmed();
+    if (nativeLang.isEmpty()) {
+        nativeLang = loc.nativeLanguageName().trimmed();
+    }
+
+    QString langDesc = engLang;
+    if (!nativeLang.isEmpty() && nativeLang.compare(engLang, Qt::CaseInsensitive) != 0) {
+        langDesc += QString(" (%1)").arg(nativeLang);
+    }
+    return langDesc;
+}
+} // namespace
+
 ConfigManager::ConfigManager(QObject* parent) : QObject(parent) {
     initDefaultPrompts();
     initDefaultFileTypes();
@@ -47,6 +81,7 @@ QVector<AiConnectionConfig> ConfigManager::defaultAiProfiles() {
     ollamaLocal.modelName = "qwen2.5-coder:7b";
     ollamaLocal.maxOutputCodeTokens = 8192;
     ollamaLocal.maxOutputSummaryTokens = 1024;
+    ollamaLocal.maxOutputAgentTokens = 4096;
     ollamaLocal.contextWindow = 32768;
 
     AiConnectionConfig koboldLocal;
@@ -56,6 +91,7 @@ QVector<AiConnectionConfig> ConfigManager::defaultAiProfiles() {
     koboldLocal.modelName = "";
     koboldLocal.maxOutputCodeTokens = 8192;
     koboldLocal.maxOutputSummaryTokens = 1024;
+    koboldLocal.maxOutputAgentTokens = 4096;
     koboldLocal.contextWindow = 32768;
 
     AiConnectionConfig ollamaOnline;
@@ -65,6 +101,7 @@ QVector<AiConnectionConfig> ConfigManager::defaultAiProfiles() {
     ollamaOnline.modelName = "qwen2.5-coder:7b";
     ollamaOnline.maxOutputCodeTokens = 8192;
     ollamaOnline.maxOutputSummaryTokens = 1024;
+    ollamaOnline.maxOutputAgentTokens = 4096;
     ollamaOnline.contextWindow = 32768;
 
     return {ollamaLocal, koboldLocal, ollamaOnline};
@@ -377,13 +414,14 @@ AiConnectionConfig ConfigManager::deserializeAiConfig(const QJsonObject& ai, con
     cfg.modelName = ai["modelName"].toString("qwen2.5-coder:7b");
     cfg.temperature = ai["temperature"].toDouble(0.2);
     cfg.topP = ai["topP"].toDouble(0.9);
-    int legacyMaxTokens = ai["maxOutputTokens"].toInt(8192);
-    cfg.maxOutputCodeTokens = ai["maxOutputCodeTokens"].toInt(legacyMaxTokens);
-    cfg.maxOutputSummaryTokens = ai["maxOutputSummaryTokens"].toInt(1024);
-    cfg.maxOutputAgentTokens = ai["maxOutputAgentTokens"].toInt(8192);
     cfg.contextWindow = ai["contextWindow"].toInt(32768);
     cfg.contextWindowSource = ai["contextWindowSource"].toString(
         cfg.contextWindow == 32768 ? QStringLiteral("preset") : QStringLiteral("manual"));
+    const int legacyMaxTokens = ai["maxOutputTokens"].toInt(8192);
+    const int defaultAgentTokens = qBound(1024, cfg.contextWindow / 4, 8192);
+    cfg.maxOutputCodeTokens = ai["maxOutputCodeTokens"].toInt(legacyMaxTokens);
+    cfg.maxOutputSummaryTokens = ai["maxOutputSummaryTokens"].toInt(1024);
+    cfg.maxOutputAgentTokens = ai["maxOutputAgentTokens"].toInt(defaultAgentTokens);
     cfg.timeoutSec = ai["timeoutSec"].toInt(120);
     cfg.projectSummaryIntervalMin = ai["projectSummaryIntervalMin"].toInt(5);
 
@@ -579,7 +617,7 @@ QStringList ConfigManager::knownExtensionsForLanguage(const QString& langIdOrFil
         {"awk", {"awk"}},
         {"bash", {"sh", "bash", "zsh", "ebuild"}},
         {"bat", {"bat", "cmd"}},
-        {"Bibtex", {"bib"}},
+        {"bibtex", {"bib"}},
         {"bison", {"y", "yy"}},
         {"c", {"c", "h"}},
         {"cg", {"cg", "cgfx"}},
@@ -649,14 +687,14 @@ QStringList ConfigManager::knownExtensionsForLanguage(const QString& langIdOrFil
         {"python", {"py", "pyw", "pyi"}},
         {"qml", {"qml", "qbs"}},
         {"r", {"r", "R", "rmd"}},
-        {" rst", {"rst"}},
+        {"rst", {"rst"}},
         {"rest", {"rst"}},
         {"ruby", {"rb", "rake", "gemspec"}},
         {"rust", {"rs"}},
         {"scala", {"scala", "sc"}},
         {"scheme", {"scm", "ss", "rkt"}},
         {"scss", {"scss"}},
-        {" solidity", {"sol"}},
+        {"solidity", {"sol"}},
         {"sql", {"sql", "ddl", "dml"}},
         {"sql-mysql", {"sql"}},
         {"sql-oracle", {"sql", "pls", "plb"}},
@@ -709,7 +747,6 @@ void ConfigManager::repairFileTypeExtensions() {
     QString synDir = syntaxDirPath();
 
     for (auto& r : m_fileTypes) {
-        // Проверяем, не состоит ли список расширений только из самого langId (следствие прежнего бага с заглушкой)
         bool hasOnlyDummySelfExt = (r.extensions.isEmpty() ||
                                     (r.extensions.size() == 1 &&
                                      r.extensions.first().compare(r.langId, Qt::CaseInsensitive) == 0));
@@ -1137,35 +1174,8 @@ FileTypeRule ConfigManager::ruleForLanguage(const QString& langId) const {
 }
 
 QString ConfigManager::promptLanguageInstruction() const {
-    const QString locName = m_aiBehavior.responseLocale.trimmed();
-    if (locName.isEmpty() || locName.compare(QLatin1String("default"), Qt::CaseInsensitive) == 0) {
-        return {};
-    }
-
-    QLocale loc(locName);
-    QLocale::Language lang = loc.language();
-    if (lang == QLocale::C || lang == QLocale::AnyLanguage) {
-        lang = QLocale::codeToLanguage(locName);
-    }
-    if (lang == QLocale::C || lang == QLocale::AnyLanguage) {
-        return {};
-    }
-
-    const QString engLang = QLocale::languageToString(lang).trimmed();
-    if (engLang.isEmpty()) {
-        return {};
-    }
-
-    QString nativeLang = QLocale(lang).nativeLanguageName().trimmed();
-    if (nativeLang.isEmpty()) {
-        nativeLang = loc.nativeLanguageName().trimmed();
-    }
-
-    QString langDesc = engLang;
-    if (!nativeLang.isEmpty() && nativeLang.compare(engLang, Qt::CaseInsensitive) != 0) {
-        langDesc += QString(" (%1)").arg(nativeLang);
-    }
-
+    const QString langDesc = resolvedResponseLanguageDescription(m_aiBehavior.responseLocale);
+    if (langDesc.isEmpty()) return {};
     return QString("LANGUAGE REQUIREMENT: Write all Markdown text, explanations, summaries, documentation, and code comments in %1.")
         .arg(langDesc);
 }
@@ -1199,7 +1209,20 @@ QString ConfigManager::promptTemplate(const QString& actionKey) const {
         val = defaultPromptTemplate(actionKey).trimmed();
     }
 
-    const QString langInst = promptLanguageInstruction();
+    QString langInst;
+    if (actionKey.startsWith(QStringLiteral("Agent"))) {
+        const QString langDesc = resolvedResponseLanguageDescription(m_aiBehavior.responseLocale);
+        if (!langDesc.isEmpty()) {
+            langInst = QString(
+                           "LANGUAGE REQUIREMENT: Keep all JSON keys, action names, file paths, and identifiers in English. "
+                           "Write the \"answer\" string of the \"final\" action (and any new documentation or code comments inside patches) in %1, "
+                           "without adding Markdown or commentary outside the single JSON object.")
+                           .arg(langDesc);
+        }
+    } else {
+        langInst = promptLanguageInstruction();
+    }
+
     if (langInst.isEmpty()) {
         return val;
     }

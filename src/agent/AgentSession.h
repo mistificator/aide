@@ -47,18 +47,27 @@ private slots:
     void onToolFinished(const QString& requestId, const WorkspaceToolResult& result);
 
 private:
+    struct RecentActionRecord {
+        int step = 0;
+        QString signature;
+    };
+
     void enqueueNextStep();
     void finish(bool success, const QString& message, const QString& status);
     void appendEvent(const AgentEvent& event);
     void processModelResponse(const QString& response, const AiTask& task);
-    void enqueueIncompleteJsonContinuation(const AiTask& previousTask, const QString& partialResponse);
+    bool enqueueIncompleteJsonContinuation(const AiTask& previousTask, const QString& partialResponse);
+    void recordInvalidResponse(const QString& actionLabel, const QString& detail, const QString& fatalReason);
     QString buildSystemPrompt(const QString& skillsContext) const;
     QString progressReport(const QString& reason) const;
     QString inferPatchPath(const QJsonObject& arguments) const;
+    QStringList allowedActionNames() const;
+    int detectRepeatedActionStep(const QString& signature) const;
     QString sessionDirectory() const;
     QString latestSessionFile() const;
     bool saveSession();
     bool loadSession(const QString& filePath);
+    static QString actionSignature(const QString& action, const QJsonObject& arguments);
     static QString compactActionArguments(const QJsonObject& arguments);
     static QString clip(const QString& text, int maxChars);
 
@@ -67,12 +76,13 @@ private:
     WorkspaceTools* m_tools = nullptr;
     bool m_running = false;
     int m_invalidResponses = 0;
+    int m_loopWarnings = 0;
     bool m_jsonContinuationAttempted = false;
     QString m_currentTaskId;
     QString m_pendingToolRequestId;
     QString m_pendingAction;
     QJsonObject m_pendingArguments;
-    QStringList m_recentActionSignatures;
+    QVector<RecentActionRecord> m_recentActions;
 
     QString m_sessionId;
     QString m_sessionFilePath;

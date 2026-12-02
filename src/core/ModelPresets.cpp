@@ -1,3 +1,4 @@
+// src/core/ModelPresets.cpp
 #include "ModelPresets.h"
 
 namespace {
@@ -8,33 +9,42 @@ QString compactModelName(const QString& modelName) {
     }
     return compact;
 }
+
+void clampOutputLimitsForContext(ModelPreset& preset) {
+    const int safeMaxCode = qBound(512, preset.contextWindow / 2, 16384);
+    const int safeMaxAgent = qBound(512, preset.contextWindow / 4, 8192);
+    preset.maxOutputCodeTokens = qMin(preset.maxOutputCodeTokens, safeMaxCode);
+    preset.maxOutputAgentTokens = qMin(preset.maxOutputAgentTokens, safeMaxAgent);
+    preset.maxOutputSummaryTokens = qMin(preset.maxOutputSummaryTokens, safeMaxAgent);
 }
+} // namespace
 
 QVector<ModelPreset> ModelPresets::all() {
     return {
-        {QStringLiteral("qwen3-coder"), QStringLiteral("Qwen3 Coder / Next (256K)"), 0.2, 0.9, 262144, 8192, 2048},
-        {QStringLiteral("qwen3"), QStringLiteral("Qwen3 / Qwen3.5+ (128K)"), 0.2, 0.9, 131072, 8192, 2048},
-        {QStringLiteral("qwen2.5"), QStringLiteral("Qwen2.5 / Coder (32K)"), 0.2, 0.9, 32768, 8192, 2048},
-        {QStringLiteral("gemma4"), QStringLiteral("Gemma 4 (256K)"), 0.3, 0.95, 262144, 8192, 2048},
-        {QStringLiteral("gemma3"), QStringLiteral("Gemma 3 (128K)"), 0.3, 0.95, 131072, 8192, 2048},
-        {QStringLiteral("gemma2"), QStringLiteral("Gemma 1 / 2 (8K)"), 0.3, 0.95, 8192, 4096, 1024},
-        {QStringLiteral("deepseek"), QStringLiteral("DeepSeek R1 / V3 (128K)"), 0.2, 0.9, 131072, 8192, 2048},
-        {QStringLiteral("gpt-oss"), QStringLiteral("OpenAI gpt-oss (128K)"), 0.2, 0.9, 131072, 8192, 2048},
-        {QStringLiteral("nemotron"), QStringLiteral("NVIDIA Nemotron (128K)"), 0.1, 0.9, 131072, 8192, 2048},
-        {QStringLiteral("mistral"), QStringLiteral("Mistral / Mixtral / Devstral (128K)"), 0.2, 0.9, 131072, 8192, 2048},
-        {QStringLiteral("llama"), QStringLiteral("Llama 3.1+ (128K)"), 0.2, 0.9, 131072, 8192, 2048},
-        {QStringLiteral("phi"), QStringLiteral("Microsoft Phi-4 (16K)"), 0.2, 0.9, 16384, 4096, 1024},
-        {QStringLiteral("glm"), QStringLiteral("GLM-4 / ChatGLM (128K)"), 0.2, 0.9, 131072, 8192, 2048},
-        {QStringLiteral("kimi"), QStringLiteral("Kimi K2 (128K)"), 0.2, 0.9, 131072, 8192, 2048},
-        {QStringLiteral("generic"), QStringLiteral("Generic / Unknown Model (32K)"), 0.2, 0.9, 32768, 4096, 1024}
+        {QStringLiteral("qwen3-coder"), QStringLiteral("Qwen3 Coder / Next (256K)"), 0.2, 0.9, 262144, 8192, 2048, 8192},
+        {QStringLiteral("qwen3"),       QStringLiteral("Qwen3 / Qwen3.5+ (128K)"),   0.2, 0.9, 131072, 8192, 2048, 8192},
+        {QStringLiteral("qwen2.5"),     QStringLiteral("Qwen2.5 / Coder (32K)"),     0.2, 0.9, 32768,  8192, 2048, 4096},
+        {QStringLiteral("gemma4"),      QStringLiteral("Gemma 4 (256K)"),            0.3, 0.95, 262144, 8192, 2048, 8192},
+        {QStringLiteral("gemma3"),      QStringLiteral("Gemma 3 (128K)"),            0.3, 0.95, 131072, 8192, 2048, 6144},
+        {QStringLiteral("gemma2"),      QStringLiteral("Gemma 1 / 2 (8K)"),          0.3, 0.95, 8192,   2048, 1024, 1536},
+        {QStringLiteral("deepseek"),    QStringLiteral("DeepSeek R1 / V3 (128K)"),   0.2, 0.9, 131072, 8192, 2048, 8192},
+        {QStringLiteral("gpt-oss"),     QStringLiteral("OpenAI gpt-oss (128K)"),     0.2, 0.9, 131072, 8192, 2048, 8192},
+        {QStringLiteral("nemotron"),    QStringLiteral("NVIDIA Nemotron (128K)"),    0.1, 0.9, 131072, 8192, 2048, 8192},
+        {QStringLiteral("mistral"),     QStringLiteral("Mistral / Mixtral / Devstral (128K)"), 0.2, 0.9, 131072, 8192, 2048, 6144},
+        {QStringLiteral("llama"),       QStringLiteral("Llama 3.1+ (128K)"),         0.2, 0.9, 131072, 8192, 2048, 6144},
+        {QStringLiteral("phi"),         QStringLiteral("Microsoft Phi-4 (16K)"),     0.2, 0.9, 16384,  4096, 1024, 2048},
+        {QStringLiteral("glm"),         QStringLiteral("GLM-4 / ChatGLM (128K)"),    0.2, 0.9, 131072, 8192, 2048, 6144},
+        {QStringLiteral("kimi"),        QStringLiteral("Kimi K2 (128K)"),            0.2, 0.9, 131072, 8192, 2048, 8192},
+        {QStringLiteral("generic"),     QStringLiteral("Generic / Unknown Model (32K)"), 0.2, 0.9, 32768, 4096, 1024, 4096}
     };
 }
 
 ModelPreset ModelPresets::byId(const QString& presetId) {
-    for (const auto& preset : all()) {
+    const QVector<ModelPreset> presets = all();
+    for (const auto& preset : presets) {
         if (preset.id == presetId) return preset;
     }
-    return all().last();
+    return presets.last();
 }
 
 ModelPreset ModelPresets::forModel(const QString& modelName) {
@@ -60,6 +70,7 @@ ModelPreset ModelPresets::forModel(const QString& modelName) {
         auto preset = byId(QStringLiteral("gemma3"));
         if (compact.contains(QStringLiteral("gemma3n")) || compact.contains(QStringLiteral("1b"))) {
             preset.contextWindow = 32768;
+            clampOutputLimitsForContext(preset);
         }
         return preset;
     }
@@ -84,18 +95,25 @@ ModelPreset ModelPresets::forModel(const QString& modelName) {
     }
     if (compact.contains(QStringLiteral("llama"))) {
         auto preset = byId(QStringLiteral("llama"));
-        if (compact.contains(QStringLiteral("llama4"))) preset.contextWindow = 1048576;
-        else if (compact.contains(QStringLiteral("llama3")) &&
-                 !compact.contains(QStringLiteral("llama31")) &&
-                 !compact.contains(QStringLiteral("llama32")) &&
-                 !compact.contains(QStringLiteral("llama33"))) {
+        if (compact.contains(QStringLiteral("llama4"))) {
+            preset.contextWindow = 1048576;
+        } else if (compact.contains(QStringLiteral("llama3")) &&
+                   !compact.contains(QStringLiteral("llama31")) &&
+                   !compact.contains(QStringLiteral("llama32")) &&
+                   !compact.contains(QStringLiteral("llama33"))) {
             preset.contextWindow = 8192;
+            preset.maxOutputCodeTokens = 2048;
+            preset.maxOutputAgentTokens = 1536;
+            clampOutputLimitsForContext(preset);
         }
         return preset;
     }
     if (compact.contains(QStringLiteral("phi"))) {
         auto preset = byId(QStringLiteral("phi"));
-        if (compact.contains(QStringLiteral("phi4reasoning"))) preset.contextWindow = 32768;
+        if (compact.contains(QStringLiteral("phi4reasoning"))) {
+            preset.contextWindow = 32768;
+            preset.maxOutputAgentTokens = 4096;
+        }
         return preset;
     }
     if (compact.contains(QStringLiteral("glm")) || compact.contains(QStringLiteral("chatglm"))) {
@@ -112,13 +130,15 @@ ModelPreset ModelPresets::forModel(const QString& modelName) {
 }
 
 void ModelPresets::apply(AiConnectionConfig& config, const ModelPreset& preset) {
-    config.temperature = preset.temperature;
-    config.topP = preset.topP;
-    config.contextWindow = preset.contextWindow;
+    ModelPreset safe = preset;
+    clampOutputLimitsForContext(safe);
+    config.temperature = safe.temperature;
+    config.topP = safe.topP;
+    config.contextWindow = safe.contextWindow;
     config.contextWindowSource = QStringLiteral("preset");
-    config.maxOutputCodeTokens = preset.maxOutputCodeTokens;
-    config.maxOutputSummaryTokens = preset.maxOutputSummaryTokens;
-    config.maxOutputAgentTokens = preset.maxOutputAgentTokens;
+    config.maxOutputCodeTokens = safe.maxOutputCodeTokens;
+    config.maxOutputSummaryTokens = safe.maxOutputSummaryTokens;
+    config.maxOutputAgentTokens = safe.maxOutputAgentTokens;
 }
 
 QString ModelPresets::contextSourceLabel(const AiConnectionConfig& config) {
