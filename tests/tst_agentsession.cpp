@@ -1,11 +1,15 @@
 #include <QtTest>
+#include <QApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QTemporaryDir>
+#include <QTimer>
 #include "agent/AgentSession.h"
 #include "agent/WorkspaceTools.h"
 #include "ai/AiProvider.h"
 #include "core/ProjectManager.h"
+#include "editor/EditorTabWidget.h"
+#include "ui/DiffViewerDialog.h"
 #include "fakellmserver.h"
 #include "testutils.h"
 
@@ -17,7 +21,10 @@ private slots:
     void recoversFromInvalidModelResponse();
     void continuesIncompleteJsonWithinSameStep();
     void retriesTruncatedModelResponse();
+    void infersMissingPatchPathFromReadHash();
+    void rejectsAmbiguousMissingPatchPath();
     void detectsRepeatedActionLoop();
+    void allowsReadsSeparatedByOtherActions();
     void cancelAndResumeLatest();
     void pausesAtStepLimit();
 
@@ -231,6 +238,104 @@ void TestAgentSession::retriesTruncatedModelResponse() {
     QVERIFY(session.displayState().startsWith(QStringLiteral("RESULT\nRecovered after truncation")));
 }
 
+void TestAgentSession::infersMissingPatchPathFromReadHash() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/main.cpp");
+    const QByteArray before("int main() { return 0; }\n");
+    QVERIFY(TestUtils::writeFile(path, before));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_file")},
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("apply_patch")},
+                           {QStringLiteral("arguments"), QJsonObject{
+                                {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before)},
+                                {QStringLiteral("old_text"), QStringLiteral("return 0")},
+                                {QStringLiteral("new_text"), QStringLiteral("return 42")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Patch approved")}});
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    QTimer dialogTimer;
+    dialogTimer.setInterval(50);
+    connect(&dialogTimer, &QTimer::timeout, &session, [] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
+    });
+    AgentTaskRequest editRequest = request();
+    editRequest.accessMode = AgentTaskAccessMode::EditWithDiffApproval;
+    editRequest.maxChangedFiles = 2;
+    queue.setLlmConnected(true);
+    dialogTimer.start();
+    session.start(editRequest);
+    QVERIFY(finished.wait(15000));
+    dialogTimer.stop();
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("Patch approved"));
+    CodeEditor* editor = tabs.findEditorByPath(path);
+    QVERIFY(editor);
+    QCOMPARE(editor->toPlainText(), QStringLiteral("int main() { return 42; }\n"));
+    QCOMPARE(TestUtils::readFile(path), before);
+    const QJsonArray events = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object()
+                                  .value(QStringLiteral("events")).toArray();
+    QCOMPARE(events.size(), 3);
+    const QJsonObject patchEvent = events.at(1).toObject();
+    QVERIFY(patchEvent.value(QStringLiteral("success")).toBool());
+    QCOMPARE(patchEvent.value(QStringLiteral("arguments")).toObject().value(QStringLiteral("path")).toString(),
+             QStringLiteral("src/main.cpp"));
+}
+
+void TestAgentSession::rejectsAmbiguousMissingPatchPath() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QByteArray contents("int main() { return 0; }\n");
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/a.cpp"), contents));
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/b.cpp"), contents));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    for (const QString& path : {QStringLiteral("src/a.cpp"), QStringLiteral("src/b.cpp")}) {
+        enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_file")},
+                               {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), path}}}});
+    }
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("apply_patch")},
+                           {QStringLiteral("arguments"), QJsonObject{
+                                {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(contents)},
+                                {QStringLiteral("old_text"), QStringLiteral("return 0")},
+                                {QStringLiteral("new_text"), QStringLiteral("return 42")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Ambiguous path rejected")}});
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    AgentTaskRequest editRequest = request();
+    editRequest.accessMode = AgentTaskAccessMode::EditWithDiffApproval;
+    editRequest.maxChangedFiles = 2;
+    queue.setLlmConnected(true);
+    session.start(editRequest);
+    QVERIFY(finished.wait(15000));
+    QVERIFY(finished.first().at(0).toBool());
+    const QJsonArray events = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object()
+                                  .value(QStringLiteral("events")).toArray();
+    QCOMPARE(events.size(), 4);
+    const QJsonObject patchEvent = events.at(2).toObject();
+    QVERIFY(!patchEvent.value(QStringLiteral("success")).toBool());
+    QVERIFY2(!patchEvent.value(QStringLiteral("arguments")).toObject().contains(QStringLiteral("path")),
+             qPrintable(QString::fromUtf8(QJsonDocument(events).toJson(QJsonDocument::Compact))));
+    QVERIFY(patchEvent.value(QStringLiteral("result")).toString().contains(QStringLiteral("non-empty project-relative file path")));
+}
+
 void TestAgentSession::detectsRepeatedActionLoop() {
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
@@ -258,6 +363,38 @@ void TestAgentSession::detectsRepeatedActionLoop() {
     QCOMPARE(server.requestCount(), 3);
     QVERIFY(session.hasResumableSession());
     QVERIFY(session.displayState().contains(QStringLiteral("Status: error")));
+}
+
+void TestAgentSession::allowsReadsSeparatedByOtherActions() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), "int main() {}\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    const QJsonObject read{{QStringLiteral("action"), QStringLiteral("read_file")},
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}}};
+    const QJsonObject search{{QStringLiteral("action"), QStringLiteral("search_files")},
+                             {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("query"), QStringLiteral("main.cpp")}}}};
+    for (int i = 0; i < 3; ++i) {
+        enqueueAction(server, read);
+        if (i < 2) enqueueAction(server, search);
+    }
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Separated reads completed")}});
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    queue.setLlmConnected(true);
+    session.start(request());
+    QVERIFY(finished.wait(15000));
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("Separated reads completed"));
+    QCOMPARE(server.requestCount(), 6);
 }
 
 void TestAgentSession::cancelAndResumeLatest() {
@@ -329,5 +466,5 @@ void TestAgentSession::pausesAtStepLimit() {
     QVERIFY(session.hasResumableSession());
 }
 
-QTEST_GUILESS_MAIN(TestAgentSession)
+QTEST_MAIN(TestAgentSession)
 #include "tst_agentsession.moc"

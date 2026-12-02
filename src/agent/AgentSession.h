@@ -54,6 +54,7 @@ private:
     void enqueueIncompleteJsonContinuation(const AiTask& previousTask, const QString& partialResponse);
     QString buildSystemPrompt(const QString& skillsContext) const;
     QString progressReport(const QString& reason) const;
+    QString inferPatchPath(const QJsonObject& arguments) const;
     QString sessionDirectory() const;
     QString latestSessionFile() const;
     bool saveSession();

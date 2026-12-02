@@ -11,6 +11,7 @@
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonParseError>
+#include <QMap>
 #include <QSaveFile>
 #include <QTimer>
 #include <QUuid>
@@ -63,6 +64,7 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         sections.append(QStringLiteral(
             "EDIT ACTION: {\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"unique exact fragment\",\"new_text\":\"complete replacement fragment\"}}\n"
             "Use the smallest unique contiguous old_text fragment; never resend the whole file or a large function. Split broad refactoring into several small patch actions. "
+            "Always include path in every apply_patch call, including retries, and copy it from the FILE line returned by read_file. "
             "You may modify at most %1 unique file(s). Every patch requires separate user diff approval and changes only an unsaved buffer.")
             .arg(m_maxChangedFiles));
     } else {
@@ -398,7 +400,7 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
         return;
     }
     const QString action = object["action"].toString().trimmed();
-    const QJsonObject arguments = object["arguments"].toObject();
+    QJsonObject arguments = object["arguments"].toObject();
     const bool validAction = WorkspaceTools::names().contains(action);
     if (parseError.error != QJsonParseError::NoError || !validAction ||
         (action != QStringLiteral("final") && !object["arguments"].isObject())) {
@@ -429,10 +431,23 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
         return;
     }
 
+    if (action == QStringLiteral("apply_patch") && arguments.value(QStringLiteral("path")).toString().trimmed().isEmpty()) {
+        const QString inferredPath = inferPatchPath(arguments);
+        if (!inferredPath.isEmpty()) {
+            arguments.insert(QStringLiteral("path"), inferredPath);
+            emit traceAppended(QString("Step %1: restored missing apply_patch path '%2' from the matching read_file SHA256.")
+                                   .arg(m_step)
+                                   .arg(inferredPath));
+        }
+    }
+
     const QString signature = action + ':' + QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact));
+    const bool repeatedConsecutively = m_recentActionSignatures.size() >= 2 &&
+                                       m_recentActionSignatures.last() == signature &&
+                                       m_recentActionSignatures[m_recentActionSignatures.size() - 2] == signature;
     m_recentActionSignatures.append(signature);
     if (m_recentActionSignatures.size() > 12) m_recentActionSignatures.removeFirst();
-    if (m_recentActionSignatures.count(signature) >= 3) {
+    if (repeatedConsecutively) {
         finish(false, QStringLiteral("Stopped a repeated-action loop: ") + clip(signature, 500), QStringLiteral("error"));
         return;
     }
@@ -442,6 +457,25 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
     m_pendingToolRequestId = QString("%1:%2").arg(m_sessionId).arg(m_step);
     emit traceAppended(QString("Step %1: %2 %3").arg(m_step).arg(action, compactActionArguments(arguments)));
     m_tools->execute(m_pendingToolRequestId, action, arguments);
+}
+
+QString AgentSession::inferPatchPath(const QJsonObject& arguments) const {
+    const QString expectedSha = arguments["expected_sha256"].toString().trimmed();
+    if (expectedSha.isEmpty()) return {};
+    QMap<QString, QString> candidates;
+    for (const AgentEvent& event : m_events) {
+        if (!event.success || event.action != QStringLiteral("read_file")) continue;
+        const QStringList lines = event.result.split('\n');
+        if (lines.size() < 2 || !lines[0].startsWith(QStringLiteral("FILE: ")) ||
+            !lines[1].startsWith(QStringLiteral("SHA256"))) {
+            continue;
+        }
+        const int separator = lines[1].indexOf(':');
+        if (separator < 0 || lines[1].mid(separator + 1).trimmed().compare(expectedSha, Qt::CaseInsensitive) != 0) continue;
+        const QString path = lines[0].mid(6).trimmed();
+        if (!path.isEmpty()) candidates.insert(path.toLower(), path);
+    }
+    return candidates.size() == 1 ? candidates.first() : QString();
 }
 
 void AgentSession::enqueueIncompleteJsonContinuation(const AiTask& previousTask, const QString& partialResponse) {
