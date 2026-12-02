@@ -21,6 +21,7 @@ private slots:
     void outlinesAndAsynchronousTextSearch();
     void readOnlyAndPatchValidation();
     void approvedPatchChangesOnlyUnsavedBuffer();
+    void numberedPatchFragmentIsNormalizedSafely();
 
 private:
     static WorkspaceToolResult execute(WorkspaceTools& tools, const QString& name, const QJsonObject& arguments);
@@ -108,6 +109,10 @@ void TestWorkspaceTools::readFileRangesHashesAndBinaryRejection() {
              ProjectManager::computeSha256(lines.join('\n').toUtf8()));
     QVERIFY(result.content.contains(QStringLiteral("    10: line 10")));
     QVERIFY(result.content.contains(QStringLiteral("range limited")));
+    tools.setAccessPolicy({QString(), true, 0});
+    result = execute(tools, QStringLiteral("read_file"), {{QStringLiteral("path"), QStringLiteral("relative/large.txt")}});
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("src/large.txt")));
     result = execute(tools, QStringLiteral("read_file"), {{QStringLiteral("path"), QStringLiteral("src/binary.dat")}});
     QVERIFY(!result.success);
     QVERIFY(result.content.contains(QStringLiteral("Binary")));
@@ -189,10 +194,14 @@ void TestWorkspaceTools::readOnlyAndPatchValidation() {
     result = execute(tools, QStringLiteral("apply_patch"), patch);
     QVERIFY(!result.success);
     QVERIFY(result.content.contains(QStringLiteral("non-empty")));
-    patch.insert(QStringLiteral("old_text"), QStringLiteral("same"));
+    patch.insert(QStringLiteral("old_text"), QStringLiteral("     1: same"));
     result = execute(tools, QStringLiteral("apply_patch"), patch);
     QVERIFY(!result.success);
     QVERIFY(result.content.contains(QStringLiteral("more than once")));
+    patch.insert(QStringLiteral("old_text"), QStringLiteral("     1: same\n     3: unique"));
+    result = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("not found exactly")));
     patch.insert(QStringLiteral("old_text"), QStringLiteral("unique"));
     patch.insert(QStringLiteral("new_text"), QStringLiteral("unique"));
     result = execute(tools, QStringLiteral("apply_patch"), patch);
@@ -240,6 +249,32 @@ void TestWorkspaceTools::approvedPatchChangesOnlyUnsavedBuffer() {
     const WorkspaceToolResult limited = execute(tools, QStringLiteral("apply_patch"), patch);
     QVERIFY(!limited.success);
     QVERIFY(limited.content.contains(QStringLiteral("limit")));
+}
+
+void TestWorkspaceTools::numberedPatchFragmentIsNormalizedSafely() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/a.cpp");
+    const QString before = QStringLiteral("int value = 1;\nint other = 2;\n");
+    QVERIFY(TestUtils::writeFile(path, before.toUtf8()));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setAccessPolicy({QStringLiteral("src"), false, 1});
+    const QJsonObject patch{{QStringLiteral("path"), QStringLiteral("src/a.cpp")},
+                            {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before.toUtf8())},
+                            {QStringLiteral("old_text"), QStringLiteral("     1: int value = 1;\n     2: int other = 2;")},
+                            {QStringLiteral("new_text"), QStringLiteral("int value = 10;\nint other = 20;")}};
+    QTimer::singleShot(50, &tools, [] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
+    });
+    const WorkspaceToolResult accepted = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY2(accepted.success, qPrintable(accepted.content));
+    CodeEditor* editor = tabs.findEditorByPath(path);
+    QVERIFY(editor);
+    QCOMPARE(editor->toPlainText(), QStringLiteral("int value = 10;\nint other = 20;\n"));
+    QCOMPARE(TestUtils::readFile(path), before.toUtf8());
 }
 
 QTEST_MAIN(TestWorkspaceTools)

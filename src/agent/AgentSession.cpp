@@ -46,11 +46,13 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         "Actions and argument schemas:\n"
         "{\"action\":\"search_files\",\"arguments\":{\"query\":\"optional path substring\",\"path\":\"optional directory\",\"limit\":50}}\n"
         "{\"action\":\"search_text\",\"arguments\":{\"query\":\"literal text (2+ chars)\",\"path\":\"optional file/directory\",\"case_sensitive\":false,\"limit\":80}}\n"
-        "{\"action\":\"outline_file\",\"arguments\":{\"path\":\"relative/file.cpp\"}}\n"
-        "{\"action\":\"read_file\",\"arguments\":{\"path\":\"relative/file.cpp\",\"start_line\":1,\"end_line\":240}}\n"
+        "{\"action\":\"outline_file\",\"arguments\":{\"path\":\"src/main.cpp\"}}\n"
+        "{\"action\":\"read_file\",\"arguments\":{\"path\":\"src/main.cpp\",\"start_line\":1,\"end_line\":240}}\n"
         "{\"action\":\"final\",\"answer\":\"concise final report with files and line references\"}\n"
-        "Rules: use project-relative paths only. Search before reading broadly. Read at most 400 lines per call. "
-        "The outline is heuristic, so read exact source before editing. apply_patch requires the current SHA256 returned by read_file and a unique old_text fragment. "
+        "Rules: use exact project-relative paths returned by search_files or read_file. The path src/main.cpp is only an example; never use a literal relative/ directory. "
+        "Search before reading broadly. Read at most 400 lines per call. The outline is heuristic, so read exact source before editing. "
+        "apply_patch requires the current whole-file SHA256 returned by read_file and a unique old_text fragment. "
+        "read_file adds display prefixes such as '     10: ' to source lines; omit those prefixes from old_text and preserve the actual source whitespace and newlines. "
         "Never return partial JSON; complete the entire action within the response. "
         "A patch is shown to the user as a diff and applied only to an unsaved editor buffer; never claim it was saved to disk. "
         "Do not request terminal, shell, build, test, MCP or external tools. The user performs build and test validation. "
@@ -59,7 +61,7 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
                         .arg(m_scope.isEmpty() ? QStringLiteral("project root") : m_scope));
     if (m_accessMode == AgentTaskAccessMode::EditWithDiffApproval) {
         sections.append(QStringLiteral(
-            "EDIT ACTION: {\"action\":\"apply_patch\",\"arguments\":{\"path\":\"relative/file.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"unique exact fragment\",\"new_text\":\"complete replacement fragment\"}}\n"
+            "EDIT ACTION: {\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"unique exact fragment\",\"new_text\":\"complete replacement fragment\"}}\n"
             "Use the smallest unique contiguous old_text fragment; never resend the whole file or a large function. Split broad refactoring into several small patch actions. "
             "You may modify at most %1 unique file(s). Every patch requires separate user diff approval and changes only an unsaved buffer.")
             .arg(m_maxChangedFiles));

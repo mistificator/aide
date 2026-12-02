@@ -104,6 +104,9 @@ void TestAgentSession::readThenFinalPersistsJournal() {
     QVERIFY(first.value(QStringLiteral("system")).toString().contains(QStringLiteral("Selected skill instructions")));
     QVERIFY(first.value(QStringLiteral("system")).toString().contains(QStringLiteral("READ-ONLY")));
     QVERIFY(first.value(QStringLiteral("system")).toString().contains(QStringLiteral("Existing architecture")));
+    QVERIFY(!first.value(QStringLiteral("system")).toString().contains(QStringLiteral("relative/file.cpp")));
+    QVERIFY(first.value(QStringLiteral("system")).toString().contains(QStringLiteral("src/main.cpp")));
+    QVERIFY(first.value(QStringLiteral("system")).toString().contains(QStringLiteral("omit those prefixes")));
     const QJsonObject second = QJsonDocument::fromJson(server.requests().at(1).body).object();
     QVERIFY(second.value(QStringLiteral("prompt")).toString().contains(QStringLiteral("int main()")));
     const QJsonObject journal = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object();

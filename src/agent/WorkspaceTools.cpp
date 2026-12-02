@@ -39,6 +39,24 @@ QString clippedLine(QString line) {
     return line;
 }
 
+QString withoutReadFileLineNumbers(const QString& text) {
+    static const QRegularExpression prefixRx(QStringLiteral(R"(^ *(\d+): )"));
+    QStringList lines = text.split('\n');
+    int previousLine = -1;
+    bool foundPrefix = false;
+    for (int i = 0; i < lines.size(); ++i) {
+        if (lines[i].isEmpty() && i == lines.size() - 1) continue;
+        const QRegularExpressionMatch match = prefixRx.match(lines[i]);
+        if (!match.hasMatch()) return text;
+        const int lineNumber = match.captured(1).toInt();
+        if (foundPrefix && lineNumber != previousLine + 1) return text;
+        lines[i].remove(0, match.capturedLength(0));
+        previousLine = lineNumber;
+        foundPrefix = true;
+    }
+    return foundPrefix ? lines.join('\n') : text;
+}
+
 WorkspaceToolResult failure(const QString& message, bool cancelled = false) {
     WorkspaceToolResult result;
     result.cancelled = cancelled;
@@ -115,7 +133,19 @@ QString WorkspaceTools::resolveExistingFile(const QString& path, QString* error)
     }
     QFileInfo info(absolute);
     if (!info.exists() || !info.isFile()) {
-        if (error) *error = QStringLiteral("File does not exist: %1").arg(path);
+        if (error) {
+            QString message = QStringLiteral("File does not exist: %1. Use an exact project-relative path returned by search_files or read_file.").arg(path);
+            const QString fileName = QFileInfo(cleanRelative).fileName();
+            QStringList suggestions;
+            for (const QString& rel : m_projectManager->allProjectFileRelPaths()) {
+                if (isPathInScope(rel) && QFileInfo(rel).fileName().compare(fileName, Qt::CaseInsensitive) == 0) {
+                    suggestions.append(rel);
+                    if (suggestions.size() == 8) break;
+                }
+            }
+            if (!suggestions.isEmpty()) message += QStringLiteral(" Possible matches: ") + suggestions.join(QStringLiteral(", "));
+            *error = message;
+        }
         return {};
     }
     const QString canonicalRoot = QFileInfo(root).canonicalFilePath();
@@ -217,7 +247,7 @@ WorkspaceToolResult WorkspaceTools::readFile(const QJsonObject& arguments) {
 
     WorkspaceToolResult result;
     result.success = true;
-    result.content = QString("FILE: %1\nSHA256: %2\nLINES: %3-%4 OF %5%6\n%7")
+    result.content = QString("FILE: %1\nSHA256 (entire current file/buffer): %2\nLINES: %3-%4 OF %5%6\nCONTENT (the 'N: ' prefixes are display labels, not source text):\n%7")
                          .arg(rel, sha)
                          .arg(start)
                          .arg(charTruncated ? start + numbered.size() - 1 : end)
@@ -315,7 +345,7 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
                            .arg(m_projectManager->toRelativePath(absolute), expectedSha, actualSha));
     }
 
-    const QString oldText = arguments["old_text"].toString();
+    const QString oldText = withoutReadFileLineNumbers(arguments["old_text"].toString());
     const QString newText = arguments["new_text"].toString();
     if (oldText.isEmpty()) return failure(QStringLiteral("old_text must be a non-empty exact source fragment."));
     if (oldText.size() > 200000 || newText.size() > 200000) {
@@ -324,7 +354,9 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
     if (oldText == newText) return failure(QStringLiteral("old_text and new_text are identical."));
 
     int first = before.indexOf(oldText);
-    if (first < 0) return failure(QStringLiteral("old_text was not found exactly. Re-read the file and preserve whitespace."));
+    if (first < 0) {
+        return failure(QStringLiteral("old_text was not found exactly. Re-read the target range, copy only source text after read_file's 'N: ' display prefixes, and preserve whitespace and newlines. Do not approximate a match."));
+    }
     if (before.indexOf(oldText, first + 1) >= 0) {
         return failure(QStringLiteral("old_text occurs more than once. Include more surrounding context to make it unique."));
     }
