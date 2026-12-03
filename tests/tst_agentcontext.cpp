@@ -1,4 +1,5 @@
 #include <QtTest>
+#include <QJsonDocument>
 #include "agent/AgentContextBuilder.h"
 
 class TestAgentContext : public QObject {
@@ -28,7 +29,7 @@ static AgentContextState makeState() {
 }
 
 void TestAgentContext::compactArgumentsExcludePatchBodies() {
-    const QJsonObject arguments{
+    const QJsonObject patchArgs{
         {QStringLiteral("path"), QStringLiteral("src/a.cpp")},
         {QStringLiteral("start_line"), 10},
         {QStringLiteral("end_line"), 20},
@@ -36,12 +37,53 @@ void TestAgentContext::compactArgumentsExcludePatchBodies() {
         {QStringLiteral("old_text"), QStringLiteral("secret old source")},
         {QStringLiteral("new_text"), QStringLiteral("large replacement")}
     };
-    const QJsonObject compact = QJsonDocument::fromJson(
-                                    AgentContextBuilder::compactActionArguments(arguments).toUtf8()).object();
-    QCOMPARE(compact.size(), 4);
-    QCOMPARE(compact[QStringLiteral("path")].toString(), QStringLiteral("src/a.cpp"));
-    QVERIFY(!compact.contains(QStringLiteral("old_text")));
-    QVERIFY(!compact.contains(QStringLiteral("new_text")));
+    const QJsonObject compactPatch = QJsonDocument::fromJson(
+                                         AgentContextBuilder::compactActionArguments(patchArgs).toUtf8()).object();
+    QCOMPARE(compactPatch.size(), 4);
+    QCOMPARE(compactPatch[QStringLiteral("path")].toString(), QStringLiteral("src/a.cpp"));
+    QCOMPARE(compactPatch[QStringLiteral("start_line")].toInt(), 10);
+    QCOMPARE(compactPatch[QStringLiteral("end_line")].toInt(), 20);
+    QCOMPARE(compactPatch[QStringLiteral("expected_sha256")].toString(), QStringLiteral("hash"));
+    QVERIFY(!compactPatch.contains(QStringLiteral("old_text")));
+    QVERIFY(!compactPatch.contains(QStringLiteral("new_text")));
+
+    const QJsonObject searchArgs{
+        {QStringLiteral("path"), QStringLiteral("src")},
+        {QStringLiteral("query"), QStringLiteral("QApplication.*styleHints|Fusion")},
+        {QStringLiteral("case_sensitive"), true},
+        {QStringLiteral("regex"), true},
+        {QStringLiteral("limit"), 40},
+        {QStringLiteral("extra_blob"), QStringLiteral("should be dropped")}
+    };
+    const QJsonObject compactSearch = QJsonDocument::fromJson(
+                                          AgentContextBuilder::compactActionArguments(searchArgs).toUtf8()).object();
+    QCOMPARE(compactSearch.size(), 5);
+    QCOMPARE(compactSearch[QStringLiteral("path")].toString(), QStringLiteral("src"));
+    QCOMPARE(compactSearch[QStringLiteral("query")].toString(), QStringLiteral("QApplication.*styleHints|Fusion"));
+    QCOMPARE(compactSearch[QStringLiteral("case_sensitive")].toBool(), true);
+    QVERIFY(compactSearch.contains(QStringLiteral("regex")));
+    QCOMPARE(compactSearch[QStringLiteral("regex")].toBool(), true);
+    QCOMPARE(compactSearch[QStringLiteral("limit")].toInt(), 40);
+    QVERIFY(!compactSearch.contains(QStringLiteral("extra_blob")));
+
+    // Explicit regex=false must also be preserved and visible in the rendered event header
+    AgentContextState state = makeState();
+    state.changedFiles = QJsonArray();
+    AgentEvent literalSearch;
+    literalSearch.step = 1;
+    literalSearch.action = QStringLiteral("search_text");
+    literalSearch.arguments = QJsonObject{
+        {QStringLiteral("path"), QStringLiteral("src")},
+        {QStringLiteral("query"), QStringLiteral("a.*b")},
+        {QStringLiteral("regex"), false}
+    };
+    literalSearch.result = QStringLiteral("TEXT MATCHES: 0\n");
+    literalSearch.success = true;
+    state.events.append(literalSearch);
+
+    const QString prompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
+    QVERIFY(prompt.contains(QStringLiteral("\"regex\":false")));
+    QVERIFY(prompt.contains(QStringLiteral("\"query\":\"a.*b\"")));
 }
 
 void TestAgentContext::stateKeepsPinnedInformation() {

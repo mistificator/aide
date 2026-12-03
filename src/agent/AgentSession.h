@@ -18,6 +18,9 @@ struct WorkspaceToolResult;
 class AgentSession : public QObject {
     Q_OBJECT
 public:
+    static constexpr int kDefaultMaxStoredSessionsPerProject = 25;
+    static constexpr int kDefaultMaxStoredSessionAgeDays = 30;
+
     AgentSession(ProjectManager* projectManager,
                  AiTaskQueue* taskQueue,
                  WorkspaceTools* tools,
@@ -26,6 +29,8 @@ public:
     void start(const AgentTaskRequest& request, const QString& skillsContext = {});
     bool resumeLatest();
     void cancel();
+    int pruneOldSessions(int maxSessions = kDefaultMaxStoredSessionsPerProject,
+                         int maxAgeDays = kDefaultMaxStoredSessionAgeDays);
     bool isRunning() const { return m_running; }
     bool hasResumableSession() const;
     QString displayState() const;

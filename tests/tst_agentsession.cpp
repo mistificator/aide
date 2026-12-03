@@ -1,5 +1,10 @@
 #include <QtTest>
 #include <QApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QEventLoop>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QTemporaryDir>
@@ -34,11 +39,20 @@ private slots:
     void resumePreservesReadCoverageAcrossSessions();
     void cancelAndResumeLatest();
     void pausesAtStepLimit();
+    void prunesOldSessionsRespectingLimitsAgeAndProtection();
+    void latestSessionFilePicksNewestUnfinishedWithTimeOrdering();
+    void supportsRegexAndWildcardsInSearchTools();
 
 private:
     static void configure(FakeLlmServer& server);
     static void enqueueAction(FakeLlmServer& server, const QJsonObject& action);
     static AgentTaskRequest request();
+    static bool writeSyntheticJournal(const QString& filePath,
+                                      const QString& sessionId,
+                                      const QString& projectRoot,
+                                      const QString& status,
+                                      const QDateTime& updatedAtUtc,
+                                      const QDateTime& fileMtimeUtc);
     QTemporaryDir m_home;
 };
 
@@ -75,6 +89,44 @@ AgentTaskRequest TestAgentSession::request() {
     request.maxSteps = 8;
     request.accessMode = AgentTaskAccessMode::ReadOnly;
     return request;
+}
+
+bool TestAgentSession::writeSyntheticJournal(const QString& filePath,
+                                             const QString& sessionId,
+                                             const QString& projectRoot,
+                                             const QString& status,
+                                             const QDateTime& updatedAtUtc,
+                                             const QDateTime& fileMtimeUtc) {
+    const QJsonObject root{
+        {QStringLiteral("version"), 1},
+        {QStringLiteral("session_id"), sessionId},
+        {QStringLiteral("project_root"), QDir::cleanPath(projectRoot)},
+        {QStringLiteral("goal"), QStringLiteral("Synthetic goal ") + sessionId},
+        {QStringLiteral("active_file"), QStringLiteral("src/main.cpp")},
+        {QStringLiteral("task_type"), QStringLiteral("explore")},
+        {QStringLiteral("scope"), QStringLiteral("src")},
+        {QStringLiteral("access_mode"), static_cast<int>(AgentTaskAccessMode::ReadOnly)},
+        {QStringLiteral("max_changed_files"), 0},
+        {QStringLiteral("system_prompt"), QStringLiteral("System prompt")},
+        {QStringLiteral("status"), status},
+        {QStringLiteral("final_answer"), QString()},
+        {QStringLiteral("step"), 1},
+        {QStringLiteral("max_steps"), 8},
+        {QStringLiteral("created_at"), updatedAtUtc.toUTC().toString(Qt::ISODate)},
+        {QStringLiteral("updated_at"), updatedAtUtc.toUTC().toString(Qt::ISODate)},
+        {QStringLiteral("changed_files"), QJsonArray{}},
+        {QStringLiteral("events"), QJsonArray{}}
+    };
+    if (!TestUtils::writeFile(filePath, QJsonDocument(root).toJson(QJsonDocument::Indented))) {
+        return false;
+    }
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadWrite)) {
+        return false;
+    }
+    const bool ok = f.setFileTime(fileMtimeUtc.toUTC(), QFileDevice::FileModificationTime);
+    f.close();
+    return ok;
 }
 
 void TestAgentSession::initTestCase() {
@@ -750,14 +802,14 @@ void TestAgentSession::blocksNonConsecutiveDuplicateSearchAndCoveredRead() {
     configure(server);
 
     enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("search_text")},
-                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("query"), QStringLiteral("connect(.*?)")}}}});
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("query"), QStringLiteral("line_10|line_20")}}}});
     enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_file")},
                            {QStringLiteral("arguments"), QJsonObject{
                                                                      {QStringLiteral("path"), QStringLiteral("src/app.cpp")},
                                                                      {QStringLiteral("start_line"), 1},
                                                                      {QStringLiteral("end_line"), 45}}}});
     enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("search_text")},
-                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("query"), QStringLiteral("connect(.*?)")}}}});
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("query"), QStringLiteral("line_10|line_20")}}}});
     enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("search_text")},
                            {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("query"), QStringLiteral("line_10")}}}});
     enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_file")},
@@ -786,7 +838,7 @@ void TestAgentSession::blocksNonConsecutiveDuplicateSearchAndCoveredRead() {
                                   .value(QStringLiteral("events")).toArray();
     QCOMPARE(events.size(), 6);
     QVERIFY(events.at(0).toObject().value(QStringLiteral("result")).toString()
-                .contains(QStringLiteral("regular expressions are not supported")));
+                .contains(QStringLiteral("TEXT MATCHES: 2 (regex)")));
     QCOMPARE(events.at(2).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("loop_warning"));
     QVERIFY(events.at(2).toObject().value(QStringLiteral("result")).toString()
                 .contains(QStringLiteral("Duplicate action blocked")));
@@ -991,6 +1043,286 @@ void TestAgentSession::pausesAtStepLimit() {
     QVERIFY(finished.first().at(1).toString().contains(QStringLiteral("1-step limit")));
     QVERIFY(session.displayState().contains(QStringLiteral("Status: paused")));
     QVERIFY(session.hasResumableSession());
+}
+
+void TestAgentSession::prunesOldSessionsRespectingLimitsAgeAndProtection() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), "int main() { return 0; }\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Initial completed session")}});
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    queue.setLlmConnected(true);
+    session.start(request());
+    QVERIFY(finished.wait(15000));
+    QVERIFY(finished.first().at(0).toBool());
+
+    const QString currentPath = session.sessionFilePath();
+    const QDir dir(QFileInfo(currentPath).absolutePath());
+    const QString root = project.projectRootPath();
+    QDateTime now = QDateTime::currentDateTimeUtc();
+    now = now.addMSecs(-now.time().msec());
+
+    const QString c1 = dir.filePath(QStringLiteral("c1.json"));
+    const QString c2 = dir.filePath(QStringLiteral("c2.json"));
+    const QString c3 = dir.filePath(QStringLiteral("c3.json"));
+    const QString pausedRecent = dir.filePath(QStringLiteral("paused_recent.json"));
+    const QString pausedOlder = dir.filePath(QStringLiteral("paused_older.json"));
+    const QString expiredPaused = dir.filePath(QStringLiteral("expired_paused.json"));
+    const QString otherProject = dir.filePath(QStringLiteral("other_project.json"));
+    const QString foreignJson = dir.filePath(QStringLiteral("foreign_notes.json"));
+
+    QVERIFY(writeSyntheticJournal(c1, QStringLiteral("c1"), root, QStringLiteral("completed"), now.addSecs(-3600), now.addSecs(-3600)));
+    QVERIFY(writeSyntheticJournal(c2, QStringLiteral("c2"), root, QStringLiteral("completed"), now.addSecs(-7200), now.addSecs(-7200)));
+    QVERIFY(writeSyntheticJournal(c3, QStringLiteral("c3"), root, QStringLiteral("completed"), now.addSecs(-10800), now.addSecs(-10800)));
+    // Older than the 3 newest sessions (current, c1, c2), but it is the latest non-expired resumable session
+    QVERIFY(writeSyntheticJournal(pausedRecent, QStringLiteral("paused-recent"), root, QStringLiteral("paused"), now.addSecs(-14400), now.addSecs(-14400)));
+    QVERIFY(writeSyntheticJournal(pausedOlder, QStringLiteral("paused-older"), root, QStringLiteral("paused"), now.addSecs(-18000), now.addSecs(-18000)));
+    QVERIFY(writeSyntheticJournal(expiredPaused, QStringLiteral("expired-paused"), root, QStringLiteral("paused"), now.addDays(-45), now.addDays(-45)));
+    QVERIFY(writeSyntheticJournal(otherProject, QStringLiteral("other-proj"), temp.path() + QStringLiteral("/unrelated"), QStringLiteral("completed"), now.addDays(-60), now.addDays(-60)));
+    QVERIFY(TestUtils::writeFile(foreignJson, R"({"custom":"not an agent journal"})"));
+
+    const int removed = session.pruneOldSessions(/*maxSessions=*/3, /*maxAgeDays=*/30);
+    QCOMPARE(removed, 3);
+
+    QVERIFY(QFileInfo::exists(currentPath));
+    QVERIFY(QFileInfo::exists(c1));
+    QVERIFY(QFileInfo::exists(c2));
+    QVERIFY(QFileInfo::exists(pausedRecent));
+    QVERIFY(QFileInfo::exists(otherProject));
+    QVERIFY(QFileInfo::exists(foreignJson));
+
+    QVERIFY(!QFileInfo::exists(c3));
+    QVERIFY(!QFileInfo::exists(pausedOlder));
+    QVERIFY(!QFileInfo::exists(expiredPaused));
+    QVERIFY(session.hasResumableSession());
+
+    // Automatic pruning on start()/finish() when project exceeds kDefaultMaxStoredSessionsPerProject
+    for (int i = 0; i < AgentSession::kDefaultMaxStoredSessionsPerProject + 5; ++i) {
+        const QDateTime ts = now.addSecs(-(i + 1) * 1800);
+        const QString p = dir.filePath(QStringLiteral("bulk_%1.json").arg(i, 2, 10, QLatin1Char('0')));
+        QVERIFY(writeSyntheticJournal(p, QStringLiteral("bulk-%1").arg(i), root, QStringLiteral("completed"), ts, ts));
+    }
+    const QString expiredCompleted = dir.filePath(QStringLiteral("expired_completed.json"));
+    QVERIFY(writeSyntheticJournal(expiredCompleted, QStringLiteral("expired-done"), root, QStringLiteral("completed"),
+                                  now.addDays(-AgentSession::kDefaultMaxStoredSessionAgeDays - 10),
+                                  now.addDays(-AgentSession::kDefaultMaxStoredSessionAgeDays - 10)));
+
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Auto-prune run completed")}});
+    finished.clear();
+    session.start(request());
+    QVERIFY(finished.wait(15000));
+    QVERIFY(finished.first().at(0).toBool());
+
+    QVERIFY(QFileInfo::exists(session.sessionFilePath()));
+    QVERIFY(!QFileInfo::exists(expiredCompleted));
+    QVERIFY(QFileInfo::exists(otherProject));
+    QVERIFY(QFileInfo::exists(foreignJson));
+
+    int projectJournalCount = 0;
+    for (const QFileInfo& info : dir.entryInfoList({QStringLiteral("*.json")}, QDir::Files)) {
+        const QJsonObject obj = QJsonDocument::fromJson(TestUtils::readFile(info.absoluteFilePath())).object();
+        if (obj.value(QStringLiteral("version")).toInt() == 1 &&
+            QDir::cleanPath(obj.value(QStringLiteral("project_root")).toString())
+                    .compare(QDir::cleanPath(root), Qt::CaseInsensitive) == 0) {
+            ++projectJournalCount;
+        }
+    }
+    // Up to kDefaultMaxStoredSessionsPerProject + 1 if the protected latest resumable session sits outside the top N
+    QVERIFY2(projectJournalCount <= AgentSession::kDefaultMaxStoredSessionsPerProject + 1,
+             qPrintable(QStringLiteral("Expected <= %1 project journals, got %2")
+                            .arg(AgentSession::kDefaultMaxStoredSessionsPerProject + 1)
+                            .arg(projectJournalCount)));
+}
+
+void TestAgentSession::latestSessionFilePicksNewestUnfinishedWithTimeOrdering() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), "int main() { return 0; }\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Seed session")}});
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession seed(&project, &queue, &tools);
+    QSignalSpy seedFinished(&seed, &AgentSession::finished);
+    queue.setLlmConnected(true);
+    seed.start(request());
+    QVERIFY(seedFinished.wait(15000));
+    QVERIFY(seedFinished.first().at(0).toBool());
+
+    const QDir dir(QFileInfo(seed.sessionFilePath()).absolutePath());
+    const QString root = project.projectRootPath();
+    QDateTime now = QDateTime::currentDateTimeUtc();
+    now = now.addMSecs(-now.time().msec());
+
+    // Corrupt file with newest mtime must be ignored
+    const QString corruptPath = dir.filePath(QStringLiteral("corrupt.json"));
+    QVERIFY(TestUtils::writeFile(corruptPath, "{not valid json"));
+    {
+        QFile f(corruptPath);
+        QVERIFY(f.open(QIODevice::ReadWrite));
+        QVERIFY(f.setFileTime(now.addSecs(10), QFileDevice::FileModificationTime));
+    }
+
+    // Completed session with newer mtime must be skipped
+    const QString completedPath = dir.filePath(QStringLiteral("completed_newest.json"));
+    QVERIFY(writeSyntheticJournal(completedPath, QStringLiteral("done-new"), root,
+                                  QStringLiteral("completed"), now.addSecs(5), now.addSecs(5)));
+
+    // Two unfinished sessions whose mtimes are 1s apart (within 2s tie-breaker window):
+    // tie_newer has a 1s older mtime but a newer updated_at, so it must win.
+    const QString tieOlderPath = dir.filePath(QStringLiteral("tie_older.json"));
+    const QString tieNewerPath = dir.filePath(QStringLiteral("tie_newer.json"));
+    const QString oldPausedPath = dir.filePath(QStringLiteral("old_paused.json"));
+    QVERIFY(writeSyntheticJournal(tieOlderPath, QStringLiteral("tie-older"), root,
+                                  QStringLiteral("paused"), now.addSecs(-120), now.addSecs(-5)));
+    QVERIFY(writeSyntheticJournal(tieNewerPath, QStringLiteral("tie-newer"), root,
+                                  QStringLiteral("error"), now.addSecs(-30), now.addSecs(-6)));
+    QVERIFY(writeSyntheticJournal(oldPausedPath, QStringLiteral("old-paused"), root,
+                                  QStringLiteral("paused"), now.addSecs(-7200), now.addSecs(-7200)));
+
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Resumed newest unfinished session")}});
+
+    AgentSession resumed(&project, &queue, &tools);
+    QVERIFY(resumed.hasResumableSession());
+    QSignalSpy resumedFinished(&resumed, &AgentSession::finished);
+    QVERIFY(resumed.resumeLatest());
+    QCOMPARE(QFileInfo(resumed.sessionFilePath()).fileName(), QStringLiteral("tie_newer.json"));
+    QVERIFY(resumedFinished.wait(15000));
+    QVERIFY(resumedFinished.first().at(0).toBool());
+    QCOMPARE(resumedFinished.first().at(1).toString(), QStringLiteral("Resumed newest unfinished session"));
+}
+
+void TestAgentSession::supportsRegexAndWildcardsInSearchTools() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/theme_manager.cpp"),
+                                 "void applyStyle() {\n"
+                                 "    auto* hints = QApplication::styleHints();\n"
+                                 "    bool isDark = (a || b);\n"
+                                 "    int area = width * height;\n"
+                                 "    QApplication::setStyle(\"Fusion\");\n"
+                                 "}\n"));
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/theme_manager.h"), "void applyStyle();\n"));
+
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    WorkspaceTools tools(&project, nullptr);
+    tools.setAccessPolicy({QStringLiteral("src"), true, 0});
+
+    auto runTool = [&](const QString& name, const QJsonObject& args) -> WorkspaceToolResult {
+        bool done = false;
+        WorkspaceToolResult captured;
+        QEventLoop loop;
+        QMetaObject::Connection conn = connect(
+            &tools, &WorkspaceTools::toolFinished, this,
+            [&](const QString& id, const WorkspaceToolResult& res) {
+                if (id != QStringLiteral("req")) return;
+                captured = res;
+                done = true;
+                if (loop.isRunning()) loop.quit();
+            });
+        tools.execute(QStringLiteral("req"), name, args);
+        if (!done) {
+            QTimer::singleShot(5000, &loop, &QEventLoop::quit);
+            loop.exec();
+        }
+        disconnect(conn);
+        return done ? captured : WorkspaceToolResult{};
+    };
+
+    // 1. Auto-regex query matching Qwen3 Coder's style
+    const WorkspaceToolResult regexRes = runTool(
+        QStringLiteral("search_text"),
+        QJsonObject{{QStringLiteral("query"), QStringLiteral("QApplication.*styleHints|Fusion|isDark")}});
+    QVERIFY(regexRes.success);
+    QCOMPARE(regexRes.data.value(QStringLiteral("mode")).toString(), QStringLiteral("regex"));
+    QCOMPARE(regexRes.data.value(QStringLiteral("count")).toInt(), 3);
+    QVERIFY(regexRes.content.contains(QStringLiteral("(regex)")));
+
+    // 2. Wildcard fallback query
+    const WorkspaceToolResult wildcardRes = runTool(
+        QStringLiteral("search_text"),
+        QJsonObject{{QStringLiteral("query"), QStringLiteral("QApplication*styleHints()")}});
+    QVERIFY(wildcardRes.success);
+    QCOMPARE(wildcardRes.data.value(QStringLiteral("mode")).toString(), QStringLiteral("wildcard"));
+    QCOMPARE(wildcardRes.data.value(QStringLiteral("count")).toInt(), 1);
+    QVERIFY(wildcardRes.content.contains(QStringLiteral("(wildcard)")));
+
+    // 3. Literal C++ operators must NOT be misinterpreted as regex or wildcard
+    const WorkspaceToolResult orRes = runTool(
+        QStringLiteral("search_text"),
+        QJsonObject{{QStringLiteral("query"), QStringLiteral("a || b")}});
+    QVERIFY(orRes.success);
+    QCOMPARE(orRes.data.value(QStringLiteral("mode")).toString(), QStringLiteral("literal"));
+    QCOMPARE(orRes.data.value(QStringLiteral("count")).toInt(), 1);
+
+    const WorkspaceToolResult mulRes = runTool(
+        QStringLiteral("search_text"),
+        QJsonObject{{QStringLiteral("query"), QStringLiteral("width * height")}});
+    QVERIFY(mulRes.success);
+    QCOMPARE(mulRes.data.value(QStringLiteral("mode")).toString(), QStringLiteral("literal"));
+    QCOMPARE(mulRes.data.value(QStringLiteral("count")).toInt(), 1);
+
+    // 4. Explicit regex=false disables auto-regex
+    const WorkspaceToolResult forcedLiteral = runTool(
+        QStringLiteral("search_text"),
+        QJsonObject{{QStringLiteral("query"), QStringLiteral("QApplication.*styleHints")},
+                    {QStringLiteral("regex"), false}});
+    QVERIFY(forcedLiteral.success);
+    QCOMPARE(forcedLiteral.data.value(QStringLiteral("mode")).toString(), QStringLiteral("literal"));
+    QCOMPARE(forcedLiteral.data.value(QStringLiteral("count")).toInt(), 0);
+
+    // 5. Invalid auto-regex falls back cleanly with a parse-error note
+    const WorkspaceToolResult autoBadRegex = runTool(
+        QStringLiteral("search_text"),
+        QJsonObject{{QStringLiteral("query"), QStringLiteral("QApplication.*(")}});
+    QVERIFY(autoBadRegex.success);
+    QCOMPARE(autoBadRegex.data.value(QStringLiteral("count")).toInt(), 0);
+    QVERIFY(autoBadRegex.content.contains(QStringLiteral("failed to parse")));
+
+    // 6. Explicit regex=true rejects invalid syntax and empty-matching patterns
+    const WorkspaceToolResult badRegex = runTool(
+        QStringLiteral("search_text"),
+        QJsonObject{{QStringLiteral("query"), QStringLiteral("QApplication.*(")},
+                    {QStringLiteral("regex"), true}});
+    QVERIFY(!badRegex.success);
+    QVERIFY(badRegex.content.contains(QStringLiteral("Invalid regular expression")));
+
+    const WorkspaceToolResult emptyMatchRegex = runTool(
+        QStringLiteral("search_text"),
+        QJsonObject{{QStringLiteral("query"), QStringLiteral("foo|")},
+                    {QStringLiteral("regex"), true}});
+    QVERIFY(!emptyMatchRegex.success);
+    QVERIFY(emptyMatchRegex.content.contains(QStringLiteral("matches empty strings")));
+
+    // 7. search_files supports * wildcards
+    const WorkspaceToolResult filesWildcard = runTool(
+        QStringLiteral("search_files"),
+        QJsonObject{{QStringLiteral("query"), QStringLiteral("*.cpp")}});
+    QVERIFY(filesWildcard.success);
+    QCOMPARE(filesWildcard.data.value(QStringLiteral("count")).toInt(), 1);
+    QVERIFY(filesWildcard.content.contains(QStringLiteral("src/theme_manager.cpp")));
+    QVERIFY(!filesWildcard.content.contains(QStringLiteral("src/theme_manager.h")));
 }
 
 QTEST_MAIN(TestAgentSession)

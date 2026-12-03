@@ -258,8 +258,8 @@ QString AgentContextBuilder::compactActionArguments(const QJsonObject& arguments
     QJsonObject compact;
     for (const QString& key : {QStringLiteral("path"), QStringLiteral("query"),
                                QStringLiteral("start_line"), QStringLiteral("end_line"),
-                               QStringLiteral("case_sensitive"), QStringLiteral("limit"),
-                               QStringLiteral("expected_sha256")}) {
+                               QStringLiteral("case_sensitive"), QStringLiteral("regex"),
+                               QStringLiteral("limit"), QStringLiteral("expected_sha256")}) {
         if (arguments.contains(key)) compact[key] = arguments[key];
     }
     return QString::fromUtf8(QJsonDocument(compact).toJson(QJsonDocument::Compact));

@@ -19,6 +19,14 @@ constexpr qint64 kMaxSearchFileBytes = 2 * 1024 * 1024;
 constexpr qint64 kMaxSearchBytesPerCall = 48 * 1024 * 1024;
 constexpr int kMaxReadLines = 400;
 constexpr int kMaxReadChars = 30000;
+constexpr int kMaxRegexPatternChars = 512;
+constexpr int kMaxRegexLineChars = 32768;
+
+enum class TextSearchMode {
+    Literal,
+    Regex,
+    Wildcard
+};
 
 QString normalizedRelKey(const QString& path) {
     QString clean = QDir::cleanPath(path.trimmed()).replace('\\', '/');
@@ -60,15 +68,82 @@ QString clippedLine(QString line) {
     return line;
 }
 
+bool hasUnspacedSinglePipeAlternation(const QString& query) {
+    for (int i = 1; i + 1 < query.size(); ++i) {
+        if (query[i] != QLatin1Char('|')) continue;
+        const QChar prev = query[i - 1];
+        const QChar next = query[i + 1];
+        if (prev == QLatin1Char('|') || next == QLatin1Char('|') || prev == QLatin1Char('\\')) continue;
+        if (!prev.isSpace() && !next.isSpace()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool looksLikeRegexQuery(const QString& query) {
-    return query.contains(QStringLiteral(".*")) ||
-           query.contains(QStringLiteral(".+")) ||
-           query.contains(QStringLiteral(".*?")) ||
-           query.contains(QStringLiteral("\\s")) ||
-           query.contains(QStringLiteral("\\w")) ||
-           query.contains(QStringLiteral("\\d")) ||
-           query.contains(QStringLiteral("(?:")) ||
-           query.contains(QStringLiteral("\\b"));
+    if (query.contains(QStringLiteral(".*")) ||
+        query.contains(QStringLiteral(".+")) ||
+        query.contains(QStringLiteral(".*?")) ||
+        query.contains(QStringLiteral(".+?")) ||
+        query.contains(QStringLiteral("\\s")) ||
+        query.contains(QStringLiteral("\\S")) ||
+        query.contains(QStringLiteral("\\w")) ||
+        query.contains(QStringLiteral("\\W")) ||
+        query.contains(QStringLiteral("\\d")) ||
+        query.contains(QStringLiteral("\\D")) ||
+        query.contains(QStringLiteral("\\b")) ||
+        query.contains(QStringLiteral("\\B")) ||
+        query.contains(QStringLiteral("(?:")) ||
+        query.contains(QStringLiteral("(?=")) ||
+        query.contains(QStringLiteral("(?!")) ||
+        hasUnspacedSinglePipeAlternation(query)) {
+        return true;
+    }
+    if (query.size() >= 3 && query.startsWith(QLatin1Char('^')) &&
+        !query[1].isSpace() && query[1] != QLatin1Char('=')) {
+        return true;
+    }
+    return false;
+}
+
+bool looksLikeWildcardQuery(const QString& query) {
+    if (query.contains(QStringLiteral("/*")) || query.contains(QStringLiteral("*/"))) {
+        return false;
+    }
+    bool hasWildcard = false;
+    int nonWildcardChars = 0;
+    for (int i = 0; i < query.size(); ++i) {
+        const QChar ch = query[i];
+        if (ch == QLatin1Char('*') || ch == QLatin1Char('?')) {
+            const bool spaceBefore = (i > 0 && query[i - 1].isSpace());
+            const bool spaceAfter = (i + 1 < query.size() && query[i + 1].isSpace());
+            if (spaceBefore && spaceAfter) continue;
+            if (ch == QLatin1Char('*') && i >= 2 &&
+                query[i - 2] == QLatin1Char('-') && query[i - 1] == QLatin1Char('>')) {
+                continue;
+            }
+            hasWildcard = true;
+        } else if (!ch.isSpace()) {
+            ++nonWildcardChars;
+        }
+    }
+    return hasWildcard && nonWildcardChars >= 2;
+}
+
+QString wildcardToRegexPattern(const QString& query) {
+    QString pattern;
+    pattern.reserve(query.size() * 2);
+    for (const QChar ch : query) {
+        if (ch == QLatin1Char('*')) {
+            pattern += QStringLiteral(".*");
+        } else if (ch == QLatin1Char('?')) {
+            pattern += QLatin1Char('.');
+        } else {
+            pattern += QRegularExpression::escape(QString(ch));
+        }
+    }
+    return pattern;
 }
 
 QString withoutReadFileLineNumbers(const QString& text) {
@@ -235,11 +310,23 @@ QString WorkspaceTools::currentText(const QString& absolutePath, QString* error)
 WorkspaceToolResult WorkspaceTools::searchFiles(const QJsonObject& arguments) const {
     WorkspaceToolResult result;
     if (!m_projectManager || !m_projectManager->hasOpenProject()) return failure(QStringLiteral("No project is open."));
-    const QString query = arguments["query"].toString().trimmed();
+    QString query = arguments["query"].toString().trimmed();
+    query.replace('\\', '/');
     QString scopeError;
     const QString scope = searchScope(arguments, &scopeError);
     if (!scopeError.isEmpty()) return failure(scopeError);
     const int limit = qBound(1, arguments["limit"].toInt(50), 100);
+
+    const bool useWildcard = !query.isEmpty() &&
+                             (query.contains(QLatin1Char('*')) || query.contains(QLatin1Char('?')));
+    const bool matchFullPath = query.contains(QLatin1Char('/'));
+    QRegularExpression wildcardRx;
+    if (useWildcard) {
+        wildcardRx = QRegularExpression(
+            QStringLiteral("^") + wildcardToRegexPattern(query) + QStringLiteral("$"),
+            QRegularExpression::CaseInsensitiveOption | QRegularExpression::DontCaptureOption);
+    }
+
     QStringList matches;
     bool truncated = false;
     for (const QString& rel : m_projectManager->allProjectFileRelPaths()) {
@@ -248,7 +335,14 @@ WorkspaceToolResult WorkspaceTools::searchFiles(const QJsonObject& arguments) co
             rel.compare(scope, Qt::CaseInsensitive) != 0) {
             continue;
         }
-        if (!query.isEmpty() && !rel.contains(query, Qt::CaseInsensitive)) continue;
+        if (!query.isEmpty()) {
+            if (useWildcard && wildcardRx.isValid()) {
+                const QString target = matchFullPath ? rel : QFileInfo(rel).fileName();
+                if (!wildcardRx.match(target).hasMatch()) continue;
+            } else if (!rel.contains(query, Qt::CaseInsensitive)) {
+                continue;
+            }
+        }
         if (matches.size() >= limit) {
             truncated = true;
             break;
@@ -519,6 +613,49 @@ void WorkspaceTools::startTextSearch(const QString& requestId, const QJsonObject
     }
     const bool caseSensitive = arguments["case_sensitive"].toBool(false);
     const int limit = qBound(1, arguments["limit"].toInt(80), 100);
+    const bool hasExplicitRegex = arguments.contains(QStringLiteral("regex")) &&
+                                  arguments.value(QStringLiteral("regex")).isBool();
+    const bool explicitRegex = arguments.value(QStringLiteral("regex")).toBool(false);
+
+    QRegularExpression::PatternOptions rxOptions = QRegularExpression::DontCaptureOption;
+    if (!caseSensitive) {
+        rxOptions |= QRegularExpression::CaseInsensitiveOption;
+    }
+
+    TextSearchMode initialMode = TextSearchMode::Literal;
+    QRegularExpression initialRx;
+    QString regexParseError;
+
+    if (hasExplicitRegex && explicitRegex) {
+        if (query.size() > kMaxRegexPatternChars) {
+            emit toolFinished(requestId, failure(QStringLiteral("Regular expression exceeds the %1-character limit.")
+                                                     .arg(kMaxRegexPatternChars)));
+            return;
+        }
+        initialRx = QRegularExpression(query, rxOptions);
+        if (!initialRx.isValid()) {
+            emit toolFinished(requestId, failure(QStringLiteral("Invalid regular expression in search_text: %1")
+                                                     .arg(initialRx.errorString())));
+            return;
+        }
+        if (initialRx.match(QString()).hasMatch()) {
+            emit toolFinished(requestId, failure(QStringLiteral(
+                                             "Regular expression matches empty strings and would match every line; narrow the pattern.")));
+            return;
+        }
+        initialMode = TextSearchMode::Regex;
+    } else if (!hasExplicitRegex && query.size() <= kMaxRegexPatternChars && looksLikeRegexQuery(query)) {
+        QRegularExpression candidate(query, rxOptions);
+        if (candidate.isValid()) {
+            if (!candidate.match(QString()).hasMatch()) {
+                initialRx = std::move(candidate);
+                initialMode = TextSearchMode::Regex;
+            }
+        } else {
+            regexParseError = candidate.errorString();
+        }
+    }
+
     const QStringList files = m_projectManager->allProjectFileRelPaths();
     QMap<QString, QString> buffers;
     if (m_tabs) {
@@ -535,68 +672,113 @@ void WorkspaceTools::startTextSearch(const QString& requestId, const QJsonObject
                                        : QFileInfo(QDir(root).filePath(scope)).canonicalFilePath();
     const quint64 policyGen = m_policyGeneration;
     QPointer<WorkspaceTools> self(this);
-    QThreadPool::globalInstance()->start([self, policyGen, requestId, root, canonicalRoot, canonicalScope, scope, query, caseSensitive, limit, files, buffers]() {
-        WorkspaceToolResult result;
-        QStringList matches;
-        qint64 scannedBytes = 0;
-        bool truncated = false;
+    QThreadPool::globalInstance()->start([self, policyGen, requestId, root, canonicalRoot, canonicalScope, scope,
+                                          query, caseSensitive, limit, hasExplicitRegex, rxOptions, initialMode,
+                                          initialRx, regexParseError, files, buffers]() {
         const Qt::CaseSensitivity sensitivity = caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
-        for (const QString& rel : files) {
-            if (matches.size() >= limit || scannedBytes >= kMaxSearchBytesPerCall) {
-                truncated = true;
-                break;
-            }
-            if (!scope.isEmpty() && scope != QStringLiteral(".") &&
-                !rel.startsWith(scope + '/', Qt::CaseInsensitive) &&
-                rel.compare(scope, Qt::CaseInsensitive) != 0) {
-                continue;
-            }
-            const QString absolute = QDir::cleanPath(QDir(root).filePath(rel));
-            if (!pathInsideRoot(absolute, root)) continue;
-            QFileInfo info(absolute);
-            if (!info.isFile()) continue;
-            if (!canonicalRoot.isEmpty() && !info.canonicalFilePath().isEmpty() &&
-                (!pathInsideRoot(info.canonicalFilePath(), canonicalRoot) ||
-                 (!canonicalScope.isEmpty() && !pathInsideRoot(info.canonicalFilePath(), canonicalScope)))) {
-                continue;
-            }
-            QString text;
-            const QString absKey = normalizedAbsKey(absolute);
-            if (buffers.contains(absKey)) {
-                text = buffers.value(absKey);
-                scannedBytes += text.toUtf8().size();
-            } else {
-                if (info.size() > kMaxSearchFileBytes) continue;
-                QFile file(absolute);
-                if (!file.open(QIODevice::ReadOnly)) continue;
-                const QByteArray raw = file.readAll();
-                scannedBytes += raw.size();
-                bool binary = false;
-                text = normalizedText(raw, &binary);
-                if (binary) continue;
-            }
-            const QStringList lines = text.split('\n');
-            for (int i = 0; i < lines.size(); ++i) {
-                if (!lines[i].contains(query, sensitivity)) continue;
-                matches.append(QString("%1:%2: %3").arg(rel).arg(i + 1).arg(clippedLine(lines[i])));
-                if (matches.size() >= limit) {
-                    truncated = true;
+
+        auto runScan = [&](TextSearchMode mode, const QRegularExpression& rx, QStringList& outMatches, bool& outTruncated) {
+            outMatches.clear();
+            outTruncated = false;
+            qint64 scannedBytes = 0;
+            for (const QString& rel : files) {
+                if (outMatches.size() >= limit || scannedBytes >= kMaxSearchBytesPerCall) {
+                    outTruncated = true;
                     break;
+                }
+                if (!scope.isEmpty() && scope != QStringLiteral(".") &&
+                    !rel.startsWith(scope + '/', Qt::CaseInsensitive) &&
+                    rel.compare(scope, Qt::CaseInsensitive) != 0) {
+                    continue;
+                }
+                const QString absolute = QDir::cleanPath(QDir(root).filePath(rel));
+                if (!pathInsideRoot(absolute, root)) continue;
+                QFileInfo info(absolute);
+                if (!info.isFile()) continue;
+                if (!canonicalRoot.isEmpty() && !info.canonicalFilePath().isEmpty() &&
+                    (!pathInsideRoot(info.canonicalFilePath(), canonicalRoot) ||
+                     (!canonicalScope.isEmpty() && !pathInsideRoot(info.canonicalFilePath(), canonicalScope)))) {
+                    continue;
+                }
+                QString text;
+                const QString absKey = normalizedAbsKey(absolute);
+                if (buffers.contains(absKey)) {
+                    text = buffers.value(absKey);
+                    scannedBytes += text.toUtf8().size();
+                } else {
+                    if (info.size() > kMaxSearchFileBytes) continue;
+                    QFile file(absolute);
+                    if (!file.open(QIODevice::ReadOnly)) continue;
+                    const QByteArray raw = file.readAll();
+                    scannedBytes += raw.size();
+                    bool binary = false;
+                    text = normalizedText(raw, &binary);
+                    if (binary) continue;
+                }
+                const QStringList lines = text.split('\n');
+                for (int i = 0; i < lines.size(); ++i) {
+                    bool matched = false;
+                    if (mode == TextSearchMode::Literal) {
+                        matched = lines[i].contains(query, sensitivity);
+                    } else {
+                        const QString lineSlice = lines[i].size() > kMaxRegexLineChars
+                                                      ? lines[i].left(kMaxRegexLineChars)
+                                                      : lines[i];
+                        matched = rx.match(lineSlice).hasMatch();
+                    }
+                    if (!matched) continue;
+                    outMatches.append(QString("%1:%2: %3").arg(rel).arg(i + 1).arg(clippedLine(lines[i])));
+                    if (outMatches.size() >= limit) {
+                        outTruncated = true;
+                        break;
+                    }
+                }
+            }
+        };
+
+        TextSearchMode activeMode = initialMode;
+        QStringList matches;
+        bool truncated = false;
+        runScan(activeMode, initialRx, matches, truncated);
+
+        if (matches.isEmpty() && !hasExplicitRegex && activeMode == TextSearchMode::Literal &&
+            query.size() <= kMaxRegexPatternChars && looksLikeWildcardQuery(query)) {
+            const QRegularExpression wildcardRx(wildcardToRegexPattern(query), rxOptions);
+            if (wildcardRx.isValid() && !wildcardRx.match(QString()).hasMatch()) {
+                QStringList wildcardMatches;
+                bool wildcardTruncated = false;
+                runScan(TextSearchMode::Wildcard, wildcardRx, wildcardMatches, wildcardTruncated);
+                if (!wildcardMatches.isEmpty()) {
+                    activeMode = TextSearchMode::Wildcard;
+                    matches = std::move(wildcardMatches);
+                    truncated = wildcardTruncated;
                 }
             }
         }
+
+        const QString modeTag = activeMode == TextSearchMode::Regex
+                                    ? QStringLiteral(" (regex)")
+                                    : (activeMode == TextSearchMode::Wildcard ? QStringLiteral(" (wildcard)") : QString());
+        const QString modeName = activeMode == TextSearchMode::Regex
+                                     ? QStringLiteral("regex")
+                                     : (activeMode == TextSearchMode::Wildcard ? QStringLiteral("wildcard") : QStringLiteral("literal"));
+
+        WorkspaceToolResult result;
         result.success = true;
-        result.content = QString("TEXT MATCHES: %1%2\n%3")
+        result.content = QString("TEXT MATCHES: %1%2%3\n%4")
                              .arg(matches.size())
-                             .arg(truncated ? QStringLiteral(" (truncated; narrow path/query or repeat with a more specific search)") : QString())
-                             .arg(matches.join('\n'));
-        if (matches.isEmpty() && looksLikeRegexQuery(query)) {
+                             .arg(modeTag,
+                                  truncated ? QStringLiteral(" (truncated; narrow path/query or repeat with a more specific search)") : QString(),
+                                  matches.join('\n'));
+        if (matches.isEmpty() && !regexParseError.isEmpty()) {
             result.content += QStringLiteral(
-                "\nNOTE: search_text performs literal substring matching; regular expressions are not supported. "
-                "Retry with a plain literal symbol or substring.");
+                                  "\nNOTE: query looked like a regular expression but failed to parse (%1). "
+                                  "Fix the regex syntax or pass \"regex\":false for a literal substring search.")
+                                  .arg(regexParseError);
         }
         result.data["count"] = matches.size();
         result.data["truncated"] = truncated;
+        result.data["mode"] = modeName;
         if (self) {
             QMetaObject::invokeMethod(self, [self, policyGen, requestId, result]() {
                 if (self && self->m_policyGeneration == policyGen) {

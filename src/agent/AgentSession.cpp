@@ -293,7 +293,7 @@ ExtractedJsonAction extractActionJson(const QString& rawResponse) {
 bool tryNormalizeFlatArguments(const QString& action, const QJsonObject& root, QJsonObject* outArgs) {
     static const QMap<QString, QStringList> kKnownKeys{
         {QStringLiteral("search_files"), {QStringLiteral("query"), QStringLiteral("path"), QStringLiteral("limit")}},
-        {QStringLiteral("search_text"), {QStringLiteral("query"), QStringLiteral("path"), QStringLiteral("case_sensitive"), QStringLiteral("limit")}},
+        {QStringLiteral("search_text"), {QStringLiteral("query"), QStringLiteral("path"), QStringLiteral("case_sensitive"), QStringLiteral("regex"), QStringLiteral("limit")}},
         {QStringLiteral("outline_file"), {QStringLiteral("path")}},
         {QStringLiteral("read_file"), {QStringLiteral("path"), QStringLiteral("start_line"), QStringLiteral("end_line")}},
         {QStringLiteral("apply_patch"), {QStringLiteral("path"), QStringLiteral("expected_sha256"), QStringLiteral("old_text"), QStringLiteral("new_text")}}
@@ -321,7 +321,7 @@ QString exampleSchemaForAction(const QString& action) {
         return QStringLiteral("{\"thought\":\"...\",\"action\":\"search_files\",\"arguments\":{\"query\":\"optional\",\"path\":\"optional\",\"limit\":50}}");
     }
     if (action == QStringLiteral("search_text")) {
-        return QStringLiteral("{\"thought\":\"...\",\"action\":\"search_text\",\"arguments\":{\"query\":\"text\",\"path\":\"optional\",\"case_sensitive\":false,\"limit\":80}}");
+        return QStringLiteral("{\"thought\":\"...\",\"action\":\"search_text\",\"arguments\":{\"query\":\"text, * wildcard, or regex\",\"path\":\"optional\",\"case_sensitive\":false,\"regex\":false,\"limit\":80}}");
     }
     if (action == QStringLiteral("outline_file")) {
         return QStringLiteral("{\"thought\":\"...\",\"action\":\"outline_file\",\"arguments\":{\"path\":\"src/main.cpp\"}}");
@@ -669,13 +669,13 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         "Return exactly one JSON object and no Markdown fences or commentary. Choose one action per response. "
         "Keep \"thought\" to one short sentence (never add extra top-level fields like \"plan\" or \"verified\"), and always include \"action\".\n"
         "Actions and argument schemas:\n"
-        "{\"thought\":\"one short sentence\",\"action\":\"search_files\",\"arguments\":{\"query\":\"optional path substring\",\"path\":\"optional directory\",\"limit\":50}}\n"
-        "{\"thought\":\"one short sentence\",\"action\":\"search_text\",\"arguments\":{\"query\":\"literal text (2+ chars)\",\"path\":\"optional file/directory\",\"case_sensitive\":false,\"limit\":80}}\n"
+        "{\"thought\":\"one short sentence\",\"action\":\"search_files\",\"arguments\":{\"query\":\"optional path substring or * wildcard\",\"path\":\"optional directory\",\"limit\":50}}\n"
+        "{\"thought\":\"one short sentence\",\"action\":\"search_text\",\"arguments\":{\"query\":\"text, * wildcard, or regex (2+ chars)\",\"path\":\"optional file/directory\",\"case_sensitive\":false,\"regex\":false,\"limit\":80}}\n"
         "{\"thought\":\"one short sentence\",\"action\":\"outline_file\",\"arguments\":{\"path\":\"src/main.cpp\"}}\n"
         "{\"thought\":\"one short sentence\",\"action\":\"read_file\",\"arguments\":{\"path\":\"src/main.cpp\",\"start_line\":1,\"end_line\":120}}\n"
         "{\"thought\":\"one short sentence\",\"action\":\"final\",\"answer\":\"concise final report with files and line references\"}\n"
         "Planning strategy (follow in order):\n"
-        "1. LOCATE FIRST: use exact paths from WORKSPACE FILES IN SCOPE (never invent prefixes like src/). Use search_text (literal substring matching, NEVER regex) or outline_file on UI strings, signal/slot names, and state fields to pinpoint exact files and line numbers before calling read_file.\n"
+        "1. LOCATE FIRST: use exact paths from WORKSPACE FILES IN SCOPE (never invent prefixes like src/). Use search_text (supports literal substrings, * / ? wildcards, and regex like a.*b|c; set regex:true to force regex or regex:false for exact literal) or outline_file on UI strings, signal/slot names, and state fields to pinpoint exact files and line numbers before calling read_file.\n"
         "2. TARGETED READS: call read_file with focused windows (60-180 lines centered around matched lines; max 400) instead of reading large files sequentially from line 1. If a read result was clipped in the prompt, read only the uncovered lines starting after the last visible line.\n"
         "3. FULL-PATH VERIFICATION: for two-step or state bugs (action A followed by action B), inspect the exact implementation of BOTH actions A and B, and use search_text to find ALL reads, writes, AND resets of shared state variables (search by the raw member variable name, not only getter methods). If source code disproves a hypothesis, discard it immediately instead of repeating it.\n"
         "4. ACT OR REPORT: never re-read lines already visible in recent steps. Finish with final as soon as the goal is satisfied or explain the concrete blocker.\n"
@@ -763,6 +763,7 @@ void AgentSession::start(const AgentTaskRequest& request, const QString& skillsC
     emit runningChanged(true);
     emit traceAppended(QString("Session %1 started.\nJournal: %2").arg(m_sessionId, m_sessionFilePath));
     saveSession();
+    pruneOldSessions();
     enqueueNextStep();
 }
 
@@ -773,25 +774,127 @@ QString AgentSession::sessionDirectory() const {
 }
 
 QString AgentSession::latestSessionFile() const {
+    if (!m_projectManager || !m_projectManager->hasOpenProject()) return {};
     QDir dir(sessionDirectory());
-    const QStringList files = dir.entryList({QStringLiteral("*.json")}, QDir::Files, QDir::Name);
+    if (!dir.exists()) return {};
+    const QFileInfoList entries = dir.entryInfoList(
+        {QStringLiteral("*.json")}, QDir::Files, QDir::Time);
+    if (entries.isEmpty()) return {};
+
     QString bestFile;
-    QDateTime bestTime;
-    const QString currentRoot = QDir::cleanPath(m_projectManager ? m_projectManager->projectRootPath() : QString());
-    for (const QString& name : files) {
-        QFile file(dir.filePath(name));
+    QDateTime bestUpdated;
+    QDateTime bestMtime;
+    const QString currentRoot = QDir::cleanPath(m_projectManager->projectRootPath());
+
+    for (const QFileInfo& info : entries) {
+        const QDateTime mtime = info.lastModified().toUTC();
+        if (!bestFile.isEmpty() && bestMtime.isValid() && mtime < bestMtime.addSecs(-2)) {
+            break;
+        }
+        QFile file(info.absoluteFilePath());
         if (!file.open(QIODevice::ReadOnly)) continue;
         const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
-        if (QDir::cleanPath(root["project_root"].toString()).compare(currentRoot, Qt::CaseInsensitive) != 0) continue;
-        const QString status = root["status"].toString();
+        if (root.value(QStringLiteral("version")).toInt() != 1) continue;
+        if (QDir::cleanPath(root.value(QStringLiteral("project_root")).toString())
+                .compare(currentRoot, Qt::CaseInsensitive) != 0) {
+            continue;
+        }
+        const QString status = root.value(QStringLiteral("status")).toString();
         if (status == QStringLiteral("completed")) continue;
-        const QDateTime updated = QDateTime::fromString(root["updated_at"].toString(), Qt::ISODate);
-        if (bestFile.isEmpty() || updated > bestTime) {
-            bestFile = dir.filePath(name);
-            bestTime = updated;
+
+        QDateTime updated = QDateTime::fromString(
+                                root.value(QStringLiteral("updated_at")).toString(), Qt::ISODate).toUTC();
+        if (!updated.isValid()) updated = mtime;
+
+        if (bestFile.isEmpty() || updated > bestUpdated) {
+            bestFile = info.absoluteFilePath();
+            bestUpdated = updated;
+            bestMtime = mtime;
         }
     }
     return bestFile;
+}
+
+int AgentSession::pruneOldSessions(int maxSessions, int maxAgeDays) {
+    if (!m_projectManager || !m_projectManager->hasOpenProject()) return 0;
+    QDir dir(sessionDirectory());
+    if (!dir.exists()) return 0;
+
+    const int safeMaxSessions = qMax(1, maxSessions);
+    const int safeMaxAgeDays = qMax(1, maxAgeDays);
+    const QDateTime cutoff = QDateTime::currentDateTimeUtc().addDays(-safeMaxAgeDays);
+
+    const QFileInfoList entries = dir.entryInfoList(
+        {QStringLiteral("*.json")}, QDir::Files, QDir::Time);
+    if (entries.isEmpty()) return 0;
+
+    // Fast path: nothing exceeds the count limit or age cutoff
+    if (entries.size() <= safeMaxSessions && entries.last().lastModified().toUTC() >= cutoff) {
+        return 0;
+    }
+
+    const QString currentRoot = QDir::cleanPath(m_projectManager->projectRootPath());
+    const QFileInfo currentSessionInfo = m_sessionFilePath.isEmpty() ? QFileInfo() : QFileInfo(m_sessionFilePath);
+    const QString latestResumablePath = latestSessionFile();
+    const QFileInfo latestResumableInfo = latestResumablePath.isEmpty() ? QFileInfo() : QFileInfo(latestResumablePath);
+
+    auto isSameFile = [](const QFileInfo& a, const QFileInfo& b) {
+        if (a.filePath().isEmpty() || b.filePath().isEmpty()) return false;
+        return a == b;
+    };
+
+    struct SessionEntry {
+        QFileInfo info;
+        QDateTime updated;
+        bool isCurrent = false;
+        bool isLatestResumable = false;
+    };
+
+    QVector<SessionEntry> projectSessions;
+    projectSessions.reserve(entries.size());
+
+    for (const QFileInfo& info : entries) {
+        QFile file(info.absoluteFilePath());
+        if (!file.open(QIODevice::ReadOnly)) continue;
+        const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
+        if (root.value(QStringLiteral("version")).toInt() != 1) continue;
+        if (QDir::cleanPath(root.value(QStringLiteral("project_root")).toString())
+                .compare(currentRoot, Qt::CaseInsensitive) != 0) {
+            continue;
+        }
+        QDateTime updated = QDateTime::fromString(
+                                root.value(QStringLiteral("updated_at")).toString(), Qt::ISODate).toUTC();
+        if (!updated.isValid()) updated = info.lastModified().toUTC();
+
+        projectSessions.append({
+            info,
+            updated,
+            isSameFile(info, currentSessionInfo),
+            isSameFile(info, latestResumableInfo)
+        });
+    }
+
+    std::sort(projectSessions.begin(), projectSessions.end(), [](const SessionEntry& a, const SessionEntry& b) {
+        if (a.updated != b.updated) return a.updated > b.updated;
+        return a.info.fileName() > b.info.fileName();
+    });
+
+    int keptCount = 0;
+    int removedCount = 0;
+    for (const SessionEntry& entry : projectSessions) {
+        const bool expired = entry.updated < cutoff;
+        const bool protectFromCountLimit = entry.isCurrent || (entry.isLatestResumable && !expired);
+        const bool keep = entry.isCurrent ||
+                          (!expired && (keptCount < safeMaxSessions || protectFromCountLimit));
+        if (keep) {
+            ++keptCount;
+            continue;
+        }
+        if (QFile::remove(entry.info.absoluteFilePath())) {
+            ++removedCount;
+        }
+    }
+    return removedCount;
 }
 
 bool AgentSession::hasResumableSession() const {
@@ -1405,6 +1508,7 @@ void AgentSession::finish(bool success, const QString& message, const QString& s
     m_finalStepRetryUsed = false;
     m_forceFinalReason.clear();
     saveSession();
+    pruneOldSessions();
     emit runningChanged(false);
     emit traceAppended(QString("Session %1: %2").arg(status, clip(message, 2000)));
     emit finished(success, message);
