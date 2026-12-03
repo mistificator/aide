@@ -1,6 +1,7 @@
 // src/ui/AgentTaskWizard.cpp
 #include "AgentTaskWizard.h"
 #include "SkillSelectionComboBox.h"
+#include "../core/ConfigManager.h"
 #include "../core/SkillRegistry.h"
 #include <QComboBox>
 #include <QDialogButtonBox>
@@ -17,6 +18,7 @@
 #include <QScreen>
 #include <QScrollArea>
 #include <QSpinBox>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 namespace {
@@ -55,17 +57,17 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     : QDialog(parent), m_activeFileRel(activeFileRel) {
     setWindowTitle(QStringLiteral("Agent Task Wizard"));
 
-    QSize initialSize(780, 680);
+    QSize initialSize(780, 660);
     if (QScreen* targetScreen = parent && parent->screen() ? parent->screen() : QGuiApplication::primaryScreen()) {
         const QRect avail = targetScreen->availableGeometry();
         initialSize.setWidth(qBound(560, qMin(820, avail.width() * 85 / 100), avail.width() - 40));
-        initialSize.setHeight(qBound(500, qMin(760, avail.height() * 88 / 100), avail.height() - 40));
+        initialSize.setHeight(qBound(500, qMin(740, avail.height() * 86 / 100), avail.height() - 40));
     }
     resize(initialSize);
 
     auto* outerLayout = new QVBoxLayout(this);
     auto* intro = new QLabel(
-        QStringLiteral("Choose a workflow, fill only the relevant fields, review the generated task, then start. "
+        QStringLiteral("Choose a workflow, enter a focused goal, adjust execution limits if needed, then start. "
                        "Read-only and plan-only modes technically disable patches. Edits affect unsaved buffers only after diff approval."),
         this);
     intro->setWordWrap(true);
@@ -79,12 +81,19 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     outerLayout->addWidget(scroll, 1);
 
     auto* templateRow = new QHBoxLayout();
+    templateRow->addWidget(new QLabel(QStringLiteral("Workflow:"), page));
     m_templateCombo = new QComboBox(page);
     for (const auto& taskTemplate : AgentTaskTemplates::all()) {
         m_templateCombo->addItem(taskTemplate.displayName, taskTemplate.id);
     }
+    const QString savedTaskType = ConfigManager::instance().lastAgentTaskType();
+    if (!savedTaskType.isEmpty()) {
+        const int savedIndex = m_templateCombo->findData(savedTaskType);
+        if (savedIndex >= 0) m_templateCombo->setCurrentIndex(savedIndex);
+    }
     templateRow->addWidget(m_templateCombo, 1);
     layout->addLayout(templateRow);
+
     m_templateDescription = new QLabel(page);
     m_templateDescription->setWordWrap(true);
     layout->addWidget(m_templateDescription);
@@ -97,24 +106,38 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     taskLayout->addWidget(new QLabel(QStringLiteral("Goal / requested outcome:"), taskGroup));
     taskLayout->addWidget(m_goalEdit);
 
-    auto* detailsForm = new QFormLayout();
-    m_expectedEdit = new QPlainTextEdit(taskGroup);
+    m_advancedToggle = new QToolButton(taskGroup);
+    m_advancedToggle->setObjectName(QStringLiteral("advancedDetailsToggle"));
+    m_advancedToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_advancedToggle->setArrowType(Qt::RightArrow);
+    m_advancedToggle->setCheckable(true);
+    m_advancedToggle->setChecked(false);
+    m_advancedToggle->setAutoRaise(true);
+    m_advancedToggle->setStyleSheet(QStringLiteral("QToolButton { font-weight: bold; padding: 3px 2px; }"));
+    taskLayout->addWidget(m_advancedToggle, 0, Qt::AlignLeft);
+
+    m_advancedContainer = new QWidget(taskGroup);
+    m_advancedContainer->setObjectName(QStringLiteral("advancedDetailsContainer"));
+    auto* detailsForm = new QFormLayout(m_advancedContainer);
+    detailsForm->setContentsMargins(14, 2, 0, 2);
+    m_expectedEdit = new QPlainTextEdit(m_advancedContainer);
     m_expectedEdit->setPlaceholderText(QStringLiteral("Optional: expected behavior or definition of done"));
     m_expectedEdit->setMaximumHeight(65);
-    m_actualEdit = new QPlainTextEdit(taskGroup);
+    m_actualEdit = new QPlainTextEdit(m_advancedContainer);
     m_actualEdit->setPlaceholderText(QStringLiteral("For bugs: observed behavior, error or symptom"));
     m_actualEdit->setMaximumHeight(65);
-    m_acceptanceEdit = new QPlainTextEdit(taskGroup);
+    m_acceptanceEdit = new QPlainTextEdit(m_advancedContainer);
     m_acceptanceEdit->setPlaceholderText(QStringLiteral("Optional: concrete criteria the final result must satisfy"));
     m_acceptanceEdit->setMaximumHeight(65);
-    m_constraintsEdit = new QPlainTextEdit(taskGroup);
+    m_constraintsEdit = new QPlainTextEdit(m_advancedContainer);
     m_constraintsEdit->setPlaceholderText(QStringLiteral("Optional: compatibility, style, forbidden changes or other hard constraints"));
     m_constraintsEdit->setMaximumHeight(65);
     detailsForm->addRow(QStringLiteral("Expected:"), m_expectedEdit);
     detailsForm->addRow(QStringLiteral("Actual:"), m_actualEdit);
     detailsForm->addRow(QStringLiteral("Acceptance:"), m_acceptanceEdit);
     detailsForm->addRow(QStringLiteral("Constraints:"), m_constraintsEdit);
-    taskLayout->addLayout(detailsForm);
+    m_advancedContainer->setVisible(false);
+    taskLayout->addWidget(m_advancedContainer);
     layout->addWidget(taskGroup);
 
     auto* executionGroup = new QGroupBox(QStringLiteral("Execution Limits && Context"), page);
@@ -162,12 +185,20 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     startButton->setDefault(true);
     outerLayout->addWidget(buttons);
 
+    connect(m_advancedToggle, &QToolButton::toggled, this, [this](bool expanded) {
+        m_advancedToggle->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
+        m_advancedContainer->setVisible(expanded);
+    });
     connect(m_templateCombo, &QComboBox::currentIndexChanged, this, [this](int) {
         applyTemplateDefaults();
         updatePreview();
     });
-    for (auto* edit : {m_goalEdit, m_expectedEdit, m_actualEdit, m_acceptanceEdit, m_constraintsEdit}) {
-        connect(edit, &QPlainTextEdit::textChanged, this, &AgentTaskWizard::updatePreview);
+    connect(m_goalEdit, &QPlainTextEdit::textChanged, this, &AgentTaskWizard::updatePreview);
+    for (auto* edit : {m_expectedEdit, m_actualEdit, m_acceptanceEdit, m_constraintsEdit}) {
+        connect(edit, &QPlainTextEdit::textChanged, this, [this]() {
+            updateAdvancedToggleLabel();
+            updatePreview();
+        });
     }
     connect(m_scopeEdit, &QLineEdit::textChanged, this, &AgentTaskWizard::updatePreview);
     connect(m_modeCombo, &QComboBox::currentIndexChanged, this, [this](int) {
@@ -191,11 +222,29 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
                                  QStringLiteral("Scope must be a project-relative file or directory without leading '/' or '..'."));
             return;
         }
+        ConfigManager::instance().setLastAgentTaskType(m_templateCombo->currentData().toString());
         accept();
     });
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+
     applyTemplateDefaults();
+    updateAdvancedToggleLabel();
     updatePreview();
+    m_goalEdit->setFocus();
+}
+
+void AgentTaskWizard::updateAdvancedToggleLabel() {
+    int filled = 0;
+    for (const auto* edit : {m_expectedEdit, m_actualEdit, m_acceptanceEdit, m_constraintsEdit}) {
+        if (edit && !edit->toPlainText().trimmed().isEmpty()) ++filled;
+    }
+    if (filled > 0) {
+        m_advancedToggle->setText(
+            QStringLiteral("Advanced task details (%1 filled)").arg(filled));
+    } else {
+        m_advancedToggle->setText(
+            QStringLiteral("Advanced task details (Expected, Actual, Acceptance, Constraints)"));
+    }
 }
 
 AgentTaskRequest AgentTaskWizard::buildRequest() const {

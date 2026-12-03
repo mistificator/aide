@@ -1,3 +1,4 @@
+// src/ui/AgentTaskWizard.h
 #pragma once
 #include <QDialog>
 #include <QVector>
@@ -8,6 +9,8 @@ class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
 class QSpinBox;
+class QToolButton;
+class QWidget;
 class SkillSelectionComboBox;
 struct SkillDefinition;
 
@@ -26,11 +29,14 @@ public:
 private:
     void applyTemplateDefaults();
     void updatePreview();
+    void updateAdvancedToggleLabel();
     AgentTaskRequest buildRequest() const;
 
     QComboBox* m_templateCombo = nullptr;
     QLabel* m_templateDescription = nullptr;
     QPlainTextEdit* m_goalEdit = nullptr;
+    QToolButton* m_advancedToggle = nullptr;
+    QWidget* m_advancedContainer = nullptr;
     QPlainTextEdit* m_expectedEdit = nullptr;
     QPlainTextEdit* m_actualEdit = nullptr;
     QPlainTextEdit* m_acceptanceEdit = nullptr;

@@ -60,6 +60,17 @@ QString clippedLine(QString line) {
     return line;
 }
 
+bool looksLikeRegexQuery(const QString& query) {
+    return query.contains(QStringLiteral(".*")) ||
+           query.contains(QStringLiteral(".+")) ||
+           query.contains(QStringLiteral(".*?")) ||
+           query.contains(QStringLiteral("\\s")) ||
+           query.contains(QStringLiteral("\\w")) ||
+           query.contains(QStringLiteral("\\d")) ||
+           query.contains(QStringLiteral("(?:")) ||
+           query.contains(QStringLiteral("\\b"));
+}
+
 QString withoutReadFileLineNumbers(const QString& text) {
     static const QRegularExpression prefixRx(QStringLiteral(R"(^ *(\d+): )"));
     QStringList lines = text.split('\n');
@@ -263,8 +274,14 @@ WorkspaceToolResult WorkspaceTools::readFile(const QJsonObject& arguments) {
 
     const QStringList lines = text.split('\n');
     const int start = qBound(1, arguments["start_line"].toInt(1), qMax(1, lines.size()));
-    const int requestedEnd = arguments["end_line"].toInt(start + 239);
-    const int end = qBound(start, requestedEnd, qMin(lines.size(), start + kMaxReadLines - 1));
+    const bool hasExplicitEnd = arguments.contains(QStringLiteral("end_line")) &&
+                                arguments.value(QStringLiteral("end_line")).toInt(0) > 0;
+    const int requestedEnd = hasExplicitEnd
+                                 ? arguments.value(QStringLiteral("end_line")).toInt()
+                                 : (start + 239);
+    const int cappedEnd = qMin(lines.size(), start + kMaxReadLines - 1);
+    const int end = qBound(start, requestedEnd, cappedEnd);
+
     QStringList numbered;
     int chars = 0;
     bool charTruncated = false;
@@ -282,6 +299,10 @@ WorkspaceToolResult WorkspaceTools::readFile(const QJsonObject& arguments) {
         chars += row.size() + 1;
     }
     const int actualEnd = numbered.isEmpty() ? start : (start + numbered.size() - 1);
+    const bool lineCapHit = actualEnd < lines.size() &&
+                            ((requestedEnd > cappedEnd) || !hasExplicitEnd);
+    const bool rangeLimited = charTruncated || lineCapHit;
+
     const QString rel = m_projectManager->toRelativePath(absolute);
     const QString sha = ProjectManager::computeSha256(text.toUtf8());
 
@@ -292,7 +313,7 @@ WorkspaceToolResult WorkspaceTools::readFile(const QJsonObject& arguments) {
                          .arg(start)
                          .arg(actualEnd)
                          .arg(lines.size())
-                         .arg((actualEnd < lines.size() || charTruncated)
+                         .arg(rangeLimited
                                   ? QStringLiteral(" (range limited; request another range if needed)")
                                   : QString())
                          .arg(numbered.join('\n'));
@@ -301,6 +322,7 @@ WorkspaceToolResult WorkspaceTools::readFile(const QJsonObject& arguments) {
     result.data["start_line"] = start;
     result.data["end_line"] = actualEnd;
     result.data["total_lines"] = lines.size();
+    result.data["range_limited"] = rangeLimited;
     return result;
 }
 
@@ -568,6 +590,11 @@ void WorkspaceTools::startTextSearch(const QString& requestId, const QJsonObject
                              .arg(matches.size())
                              .arg(truncated ? QStringLiteral(" (truncated; narrow path/query or repeat with a more specific search)") : QString())
                              .arg(matches.join('\n'));
+        if (matches.isEmpty() && looksLikeRegexQuery(query)) {
+            result.content += QStringLiteral(
+                "\nNOTE: search_text performs literal substring matching; regular expressions are not supported. "
+                "Retry with a plain literal symbol or substring.");
+        }
         result.data["count"] = matches.size();
         result.data["truncated"] = truncated;
         if (self) {

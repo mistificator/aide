@@ -1,8 +1,6 @@
 // src/ui/AgentDock.cpp
 #include "AgentDock.h"
 #include "AppIcon.h"
-#include "SkillSelectionComboBox.h"
-#include "../core/SkillRegistry.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QPlainTextEdit>
@@ -17,23 +15,10 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
     auto* layout = new QVBoxLayout(page);
     layout->setContentsMargins(6, 6, 6, 6);
 
-    auto* goalLabel = new QLabel(QStringLiteral("Task / goal:"), page);
-    m_goalEdit = new QPlainTextEdit(page);
-    m_goalEdit->setPlaceholderText(
-        QStringLiteral("Describe a focused project task. The agent will search, read exact ranges and request diff approval before edits."));
-    m_goalEdit->setMaximumHeight(100);
-    layout->addWidget(goalLabel);
-    layout->addWidget(m_goalEdit);
-
-    auto* skillRow = new QHBoxLayout();
-    skillRow->addWidget(new QLabel(QStringLiteral("Skills:"), page));
-    m_skillCombo = new SkillSelectionComboBox(page);
-    skillRow->addWidget(m_skillCombo, 1);
-    layout->addLayout(skillRow);
-
     auto* buttonRow = new QHBoxLayout();
-    m_startButton = new QPushButton(QStringLiteral("Task Wizard..."), page);
+    m_startButton = new QPushButton(QStringLiteral("New Task..."), page);
     m_startButton->setIcon(AppIcon::actionIcon(AppIcon::ActionIcon::AgentTaskWizard));
+    m_startButton->setToolTip(QStringLiteral("Open Agent Task Wizard to configure and start a new task"));
     m_resumeButton = new QPushButton(QStringLiteral("Resume"), page);
     m_resumeButton->setToolTip(QStringLiteral("Resume the latest unfinished session for this project"));
     m_cancelButton = new QPushButton(QStringLiteral("Cancel"), page);
@@ -61,30 +46,18 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
     setWidget(page);
 
     connect(m_startButton, &QPushButton::clicked, this, [this]() {
-        const QString goal = m_goalEdit->toPlainText().trimmed();
         if (m_running || !m_projectAvailable) return;
-        emit startRequested(goal, m_skillCombo->selectedSkillNames());
+        emit startRequested();
     });
     connect(m_resumeButton, &QPushButton::clicked, this, &AgentDock::resumeRequested);
     connect(m_cancelButton, &QPushButton::clicked, this, &AgentDock::cancelRequested);
     updateButtons();
 }
 
-void AgentDock::setGoalText(const QString& text) {
-    m_goalEdit->setPlainText(text);
-    m_goalEdit->setFocus();
-}
-
-void AgentDock::setSkills(const QVector<SkillDefinition>& skills) {
-    m_skillCombo->setSkills(skills);
-}
-
 void AgentDock::updateButtons() {
     m_startButton->setEnabled(m_projectAvailable && !m_running);
     m_resumeButton->setEnabled(m_projectAvailable && !m_running && m_resumable);
     m_cancelButton->setEnabled(m_running);
-    m_goalEdit->setEnabled(!m_running);
-    m_skillCombo->setEnabled(!m_running);
     if (m_running) m_statusLabel->setText(QStringLiteral("Agent is running. Patch proposals require diff approval."));
     else if (!m_projectAvailable) m_statusLabel->setText(QStringLiteral("Open a project to start an agent session."));
     else if (!m_completionStatus.isEmpty()) m_statusLabel->setText(m_completionStatus);

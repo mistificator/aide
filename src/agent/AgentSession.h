@@ -4,6 +4,8 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QDateTime>
+#include <QMap>
+#include <QStringList>
 #include <QVector>
 #include "../ai/AiTaskQueue.h"
 #include "AgentTaskTemplates.h"
@@ -50,6 +52,15 @@ private:
     struct RecentActionRecord {
         int step = 0;
         QString signature;
+        QString action;
+        QString normalizedPath;
+    };
+
+    struct FileReadCoverage {
+        QString displayPath;
+        int totalLines = 0;
+        int lastStep = 0;
+        QVector<AgentLineRange> ranges;
     };
 
     void enqueueNextStep();
@@ -57,12 +68,27 @@ private:
     void appendEvent(const AgentEvent& event);
     void processModelResponse(const QString& response, const AiTask& task);
     bool enqueueIncompleteJsonContinuation(const AiTask& previousTask, const QString& partialResponse);
-    void recordInvalidResponse(const QString& actionLabel, const QString& detail, const QString& fatalReason);
+    void recordInvalidResponse(const QString& actionLabel,
+                               const QString& detail,
+                               const QString& fatalReason,
+                               const QString& thought = {});
     QString buildSystemPrompt(const QString& skillsContext) const;
+    QString buildWorkspaceFilesSection() const;
     QString progressReport(const QString& reason) const;
     QString inferPatchPath(const QJsonObject& arguments) const;
     QStringList allowedActionNames() const;
-    int detectRepeatedActionStep(const QString& signature) const;
+    int detectRepeatedActionStep(const QString& action,
+                                 const QJsonObject& arguments,
+                                 const QString& signature,
+                                 QString* outCustomWarning) const;
+    bool detectCoveredReadBlock(const QJsonObject& arguments, QString* outWarning) const;
+    bool isReadRangeVisibleNow(const QJsonObject& arguments,
+                               QString* outPathKey = nullptr,
+                               int* outReqStart = nullptr,
+                               int* outReqEnd = nullptr) const;
+    bool detectHypothesisStagnation() const;
+    void recordSuccessfulReadCoverage(const QString& toolResult, int step);
+    void rebuildTrackingFromEvents();
     QString sessionDirectory() const;
     QString latestSessionFile() const;
     bool saveSession();
@@ -77,12 +103,20 @@ private:
     bool m_running = false;
     int m_invalidResponses = 0;
     int m_loopWarnings = 0;
+    int m_lastHypothesisResetEventIndex = 0;
+    bool m_forceFinalStep = false;
+    bool m_finalStepRetryUsed = false;
+    QString m_forceFinalReason;
     bool m_jsonContinuationAttempted = false;
     QString m_currentTaskId;
     QString m_pendingToolRequestId;
     QString m_pendingAction;
     QJsonObject m_pendingArguments;
+    QString m_pendingThought;
     QVector<RecentActionRecord> m_recentActions;
+    QMap<QString, FileReadCoverage> m_readCoverage;
+    QMap<QString, QVector<AgentLineRange>> m_lastVisibleReadRanges;
+    QMap<QString, int> m_lastClippedReadLine;
 
     QString m_sessionId;
     QString m_sessionFilePath;

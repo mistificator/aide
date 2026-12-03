@@ -162,6 +162,7 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/ui/AiTaskQueueDock.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
+    src/ui/MainWindowAi.cpp
     src/ui/AppIcon.h
     src/ui/AppIcon.cpp
     src/ui/RecursiveSummaryDialog.h

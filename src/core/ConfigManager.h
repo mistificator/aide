@@ -165,6 +165,9 @@ public:
     QString lastCustomPrompt() const { return m_lastCustomPrompt; }
     void setLastCustomPrompt(const QString& prompt);
 
+    QString lastAgentTaskType() const { return m_lastAgentTaskType; }
+    void setLastAgentTaskType(const QString& taskType);
+
     QByteArray windowGeometry() const { return m_windowGeometry; }
     QByteArray windowState() const { return m_windowState; }
     void setWindowGeometryAndState(const QByteArray& geometry, const QByteArray& state);
@@ -215,6 +218,7 @@ private:
     QString m_lastDialogDir;
     QStringList m_recentProjects;
     QString m_lastCustomPrompt;
+    QString m_lastAgentTaskType;
     QByteArray m_windowGeometry;
     QByteArray m_windowState;
     bool m_projectExplorerFilterSupported = false;

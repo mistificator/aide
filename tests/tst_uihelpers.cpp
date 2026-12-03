@@ -7,6 +7,7 @@
 #include <QSpinBox>
 #include <QStandardItemModel>
 #include <QTemporaryDir>
+#include <QToolButton>
 #include <QTreeWidget>
 #include "core/ProjectManager.h"
 #include "ui/AgentDock.h"
@@ -103,6 +104,7 @@ void TestUiHelpers::skillSelectionAndRefresh() {
 }
 
 void TestUiHelpers::wizardBuildsCompleteRequest() {
+    ConfigManager::instance().setLastAgentTaskType({});
     SkillDefinition skill;
     skill.name = QStringLiteral("testing");
     skill.description = QStringLiteral("Test guidance");
@@ -114,6 +116,15 @@ void TestUiHelpers::wizardBuildsCompleteRequest() {
     QCOMPARE(initial.maxChangedFiles, 0);
     QCOMPARE(initial.selectedSkills, QStringList{QStringLiteral("testing")});
     QVERIFY(initial.goal.contains(QStringLiteral("Initial goal")));
+
+    auto* advancedToggle = wizard.findChild<QToolButton*>(QStringLiteral("advancedDetailsToggle"));
+    auto* advancedContainer = wizard.findChild<QWidget*>(QStringLiteral("advancedDetailsContainer"));
+    QVERIFY(advancedToggle && advancedContainer);
+    QVERIFY(!advancedToggle->isChecked());
+    QVERIFY(advancedContainer->isHidden());
+    advancedToggle->click();
+    QVERIFY(advancedToggle->isChecked());
+    QVERIFY(!advancedContainer->isHidden());
 
     const auto combos = wizard.findChildren<QComboBox*>();
     QComboBox* templates = nullptr;
@@ -144,6 +155,8 @@ void TestUiHelpers::wizardBuildsCompleteRequest() {
     actual->setPlainText(QStringLiteral("Returns one"));
     acceptance->setPlainText(QStringLiteral("Existing API unchanged"));
     constraints->setPlainText(QStringLiteral("No broad refactor"));
+    QVERIFY(advancedToggle->text().contains(QStringLiteral("4 filled")));
+
     mode->setCurrentIndex(mode->findData(static_cast<int>(AgentTaskAccessMode::EditWithDiffApproval)));
     const auto spins = wizard.findChildren<QSpinBox*>();
     QCOMPARE(spins.size(), 2);
@@ -170,6 +183,19 @@ void TestUiHelpers::wizardBuildsCompleteRequest() {
                                         QStringLiteral("No broad refactor"), QStringLiteral("src/core")}) {
         QVERIFY(result.goal.contains(expectedText));
     }
+
+    QPushButton* startButton = nullptr;
+    for (QPushButton* button : wizard.findChildren<QPushButton*>()) {
+        if (button->text() == QStringLiteral("Start Task")) startButton = button;
+    }
+    QVERIFY(startButton);
+    startButton->click();
+    QCOMPARE(ConfigManager::instance().lastAgentTaskType(), QStringLiteral("fix"));
+
+    AgentTaskWizard reopened(QString(), QStringLiteral("src/main.cpp"), {}, {skill});
+    QCOMPARE(reopened.request().taskType, QStringLiteral("fix"));
+    QCOMPARE(reopened.request().accessMode, AgentTaskAccessMode::EditWithDiffApproval);
+    ConfigManager::instance().setLastAgentTaskType({});
 }
 
 void TestUiHelpers::agentWizardHasDistinctIcon() {
@@ -185,13 +211,12 @@ void TestUiHelpers::taskWizardAcceptsEmptyGoal() {
     QSignalSpy started(&agent, &AgentDock::startRequested);
     QPushButton* wizardButton = nullptr;
     for (QPushButton* button : agent.findChildren<QPushButton*>()) {
-        if (button->text() == QStringLiteral("Task Wizard...")) wizardButton = button;
+        if (button->text() == QStringLiteral("New Task...")) wizardButton = button;
     }
     QVERIFY(wizardButton);
     QVERIFY(wizardButton->isEnabled());
     wizardButton->click();
     QCOMPARE(started.size(), 1);
-    QVERIFY(started.first().at(0).toString().isEmpty());
 }
 
 void TestUiHelpers::agentGoalCanBeFilledFromHistory() {
@@ -199,21 +224,16 @@ void TestUiHelpers::agentGoalCanBeFilledFromHistory() {
     item.text = QStringLiteral("Improve the agent history integration");
     ConfigManager::instance().setPromptHistory({item});
     PromptHistoryDock history;
-    AgentDock agent;
     QSignalSpy useAgent(&history, &PromptHistoryDock::useAgentPromptRequested);
-    connect(&history, &PromptHistoryDock::useAgentPromptRequested, &agent, &AgentDock::setGoalText);
     auto* useAgentButton = history.findChild<QPushButton*>(QStringLiteral("useAgentPromptButton"));
     QVERIFY(useAgentButton);
     QVERIFY(useAgentButton->isEnabled());
     useAgentButton->click();
     QCOMPARE(useAgent.size(), 1);
     QCOMPARE(useAgent.first().first().toString(), item.text);
-    QPlainTextEdit* goal = nullptr;
-    for (QPlainTextEdit* edit : agent.findChildren<QPlainTextEdit*>()) {
-        if (edit->placeholderText().startsWith(QStringLiteral("Describe a focused project task"))) goal = edit;
-    }
-    QVERIFY(goal);
-    QCOMPARE(goal->toPlainText(), item.text);
+
+    AgentTaskWizard wizard(useAgent.first().first().toString(), QStringLiteral("src/main.cpp"), {}, {});
+    QCOMPARE(wizard.goalText(), item.text);
     ConfigManager::instance().setPromptHistory({});
 }
 

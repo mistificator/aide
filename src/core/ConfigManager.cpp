@@ -447,6 +447,7 @@ void ConfigManager::loadConfig() {
         m_lastProjectPath = obj["lastProjectPath"].toString();
         m_lastDialogDir = obj["lastDialogDir"].toString();
         m_lastCustomPrompt = obj["lastCustomPrompt"].toString();
+        m_lastAgentTaskType = obj["lastAgentTaskType"].toString().trimmed();
         m_windowGeometry = QByteArray::fromBase64(obj["windowGeometry"].toString().toLatin1());
         m_windowState = QByteArray::fromBase64(obj["windowState"].toString().toLatin1());
         m_syntaxBaseUrl = obj["syntaxBaseUrl"].toString("https://raw.githubusercontent.com/KDE/syntax-highlighting/master/data/syntax/");
@@ -844,6 +845,7 @@ void ConfigManager::saveConfig() {
         {"lastDialogDir", m_lastDialogDir},
         {"recentProjects", recentArr},
         {"lastCustomPrompt", m_lastCustomPrompt},
+        {"lastAgentTaskType", m_lastAgentTaskType},
         {"promptHistory", historyArr},
         {"windowGeometry", QString::fromLatin1(m_windowGeometry.toBase64())},
         {"windowState", QString::fromLatin1(m_windowState.toBase64())},
@@ -1119,6 +1121,13 @@ void ConfigManager::clearRecentProjects() {
 void ConfigManager::setLastCustomPrompt(const QString& prompt) {
     m_lastCustomPrompt = prompt;
     addPromptToHistory(prompt);
+}
+
+void ConfigManager::setLastAgentTaskType(const QString& taskType) {
+    const QString clean = taskType.trimmed();
+    if (m_lastAgentTaskType == clean) return;
+    m_lastAgentTaskType = clean;
+    saveConfig();
 }
 
 void ConfigManager::setWindowGeometryAndState(const QByteArray& geometry, const QByteArray& state) {
