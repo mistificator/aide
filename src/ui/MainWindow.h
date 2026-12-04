@@ -68,6 +68,8 @@ private slots:
     void onGitReview();
     void onAgentStart(const QString& goal, const QStringList& selectedSkills);
     void onAgentResume();
+    void onAgentOpenResult();
+    void onAgentFinished(bool success, const QString& message);
     void onProjectTreeContextMenu(const QPoint& pos);
     void onRenameProjectFile(const QString& filePath);
     void onDeleteProjectFile(const QString& filePath);
@@ -105,6 +107,7 @@ private:
     void applyProjectExplorerFilter();
     void revealProjectFileInTree(const QString& relFilePath);
     void refreshAgentSessionUi();
+    void showAgentResultWindow(const QString& message);
     void refreshGitAvailability();
     ProjectPromptResultDialog* presentProjectPromptResult(const QString& promptTitle,
                                                           const QString& taskId,

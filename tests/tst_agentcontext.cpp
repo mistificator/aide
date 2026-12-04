@@ -211,12 +211,22 @@ void TestAgentContext::tracksClippedReadVisibilityAndResetHints() {
     QVERIFY(normalPrompt.contains(QStringLiteral("visible now: 1-%1; other lines clipped, re-read if needed").arg(vis.end)));
     QVERIFY(normalPrompt.contains(QStringLiteral("HYPOTHESIS RESET: Discard repeated hypothesis and inspect unread handlers.")));
 
-    // When forceFinalStep is active, tools are disabled and hypothesis reset is superseded by the finalization directive
+    // When forcePatchOrFinalStep is active, search/read are disabled while apply_patch and final remain open
+    state.forcePatchOrFinalStep = true;
+    state.forcePatchOrFinalReason = QStringLiteral("Repeated search/read loop detected.");
+    const QString patchOrFinalPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 1200, 600);
+    QVERIFY(patchOrFinalPrompt.contains(QStringLiteral("PATCH OR FINAL STEP (SEARCH/READ DISABLED): Repeated search/read loop detected.")));
+    QVERIFY(patchOrFinalPrompt.contains(QStringLiteral("Call apply_patch now")));
+    QVERIFY(!patchOrFinalPrompt.contains(QStringLiteral("HYPOTHESIS RESET:")));
+    QVERIFY(!patchOrFinalPrompt.contains(QStringLiteral("FINAL STEP (TOOLS DISABLED)")));
+
+    // When forceFinalStep is active, tools are disabled and it supersedes both forcePatchOrFinalStep and hypothesis reset
     state.forceFinalStep = true;
     state.forceFinalReason = QStringLiteral("Repeated action loop detected.");
     const QString finalPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 1200, 600);
     QVERIFY(finalPrompt.contains(QStringLiteral("FINAL STEP (TOOLS DISABLED): Repeated action loop detected.")));
     QVERIFY(finalPrompt.contains(QStringLiteral("Return ONLY {\"action\":\"final\",\"answer\":\"...\"}")));
+    QVERIFY(!finalPrompt.contains(QStringLiteral("PATCH OR FINAL STEP")));
     QVERIFY(!finalPrompt.contains(QStringLiteral("HYPOTHESIS RESET:")));
 }
 

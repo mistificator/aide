@@ -34,6 +34,8 @@ struct AgentContextState {
     int step = 0;
     int maxSteps = 24;
     bool editMode = false;
+    bool forcePatchOrFinalStep = false;
+    QString forcePatchOrFinalReason;
     bool forceFinalStep = false;
     QString forceFinalReason;
     QString hypothesisResetHint;

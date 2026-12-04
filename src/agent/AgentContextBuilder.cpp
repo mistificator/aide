@@ -394,6 +394,16 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
                          .arg(state.forceFinalReason.isEmpty()
                                   ? QStringLiteral("Graceful finalization triggered.")
                                   : state.forceFinalReason));
+    } else if (state.forcePatchOrFinalStep) {
+        lines.append(QStringLiteral(
+                         "=== NEXT ACTION ===\n"
+                         "PATCH OR FINAL STEP (SEARCH/READ DISABLED): %1 You already inspected source files listed in KNOWN FILES. "
+                         "Call apply_patch now with the minimal fix (using the exact sha256 from KNOWN FILES), "
+                         "or return {\"action\":\"final\",\"answer\":\"...\"} explaining the concrete blocker or recommended changes. "
+                         "Do not call search_files, search_text, outline_file, or read_file.")
+                         .arg(state.forcePatchOrFinalReason.isEmpty()
+                                  ? QStringLiteral("Repeated search/read loop detected.")
+                                  : state.forcePatchOrFinalReason));
     } else {
         lines.append(QStringLiteral(
             "=== NEXT ACTION ===\nReturn exactly one valid JSON action now. Keep \"thought\" to one short sentence and always include \"action\". "

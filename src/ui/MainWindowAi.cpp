@@ -71,6 +71,11 @@ bool isValidProjectRelativePath(const QString& relPath) {
     }
     return true;
 }
+
+bool hasSubstantiveAgentAnswer(const QString& answer, const QString& status) {
+    if (status == QStringLiteral("cancelled")) return false;
+    return !answer.trimmed().isEmpty();
+}
 } // namespace
 
 QIcon MainWindow::createStatusLampIcon(const QColor& fillColor, const QColor& glowColor) {
@@ -873,10 +878,58 @@ void MainWindow::refreshAgentSessionUi() {
     if (!m_agentDock || !m_agentSession) return;
     const bool hasProject = m_projectMgr && m_projectMgr->hasOpenProject();
     const bool running = m_agentSession->isRunning();
+    const bool hasResult = hasProject && !running &&
+                           hasSubstantiveAgentAnswer(m_agentSession->finalAnswer(), m_agentSession->status());
     m_agentDock->setProjectAvailable(hasProject);
     m_agentDock->setRunning(running);
     m_agentDock->setResumable(hasProject && !running && m_agentSession->hasResumableSession());
+    m_agentDock->setResultAvailable(hasResult);
     m_agentDock->setStateText(m_agentSession->displayState());
+    m_agentDock->setStepProgress(m_agentSession->currentStep(), m_agentSession->maxSteps());
+}
+
+void MainWindow::showAgentResultWindow(const QString& message) {
+    if (!m_agentSession || !m_projectMgr || message.trimmed().isEmpty()) return;
+    const AgentTaskTemplate taskTemplate = AgentTaskTemplates::byId(m_agentSession->taskType());
+    auto* resultWindow = presentProjectPromptResult(
+        taskTemplate.displayName,
+        QStringLiteral("agent:") + m_agentSession->sessionId(),
+        {}, m_agentSession->goal(), false, false);
+    QString title = QStringLiteral("AI Agent Result — %1").arg(taskTemplate.displayName);
+    if (m_agentSession->accessMode() == AgentTaskAccessMode::EditWithDiffApproval &&
+        m_agentSession->changedFilesCount() == 0 &&
+        m_agentSession->status() == QStringLiteral("completed")) {
+        title += QStringLiteral(" (No Patches Applied)");
+    }
+    resultWindow->setWindowTitle(title);
+    resultWindow->finalizeResponse(message);
+}
+
+void MainWindow::onAgentOpenResult() {
+    if (!m_agentSession || m_agentSession->isRunning()) return;
+    if (!hasSubstantiveAgentAnswer(m_agentSession->finalAnswer(), m_agentSession->status())) return;
+    showAgentResultWindow(m_agentSession->finalAnswer());
+}
+
+void MainWindow::onAgentFinished(bool success, const QString& message) {
+    if (!m_agentDock || !m_agentSession) return;
+    m_agentDock->showStateTab();
+    m_agentDock->setCompletionStatus(success, message);
+    m_agentDock->setResumable(m_agentSession->hasResumableSession());
+    const bool hasResult = hasSubstantiveAgentAnswer(message, m_agentSession->status());
+    m_agentDock->setResultAvailable(hasResult);
+
+    const bool shouldAutoOpenResult =
+        success && hasResult &&
+        (m_agentSession->accessMode() != AgentTaskAccessMode::EditWithDiffApproval ||
+         m_agentSession->changedFilesCount() == 0);
+    if (shouldAutoOpenResult) {
+        showAgentResultWindow(message);
+    }
+
+    statusBar()->showMessage((success ? QStringLiteral("Agent session completed: ")
+                                      : QStringLiteral("Agent session stopped: ")) + message.left(240),
+                             8000);
 }
 
 void MainWindow::onAgentStart(const QString& goal, const QStringList& selectedSkills) {

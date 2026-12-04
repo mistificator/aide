@@ -9,7 +9,6 @@
 #include "AgentDock.h"
 #include "DiffViewerDialog.h"
 #include "PromptHistoryDock.h"
-#include "ProjectPromptResultDialog.h"
 #include "../core/ConfigManager.h"
 #include "../core/ProjectManager.h"
 #include "../core/SkillRegistry.h"
@@ -745,9 +744,11 @@ void MainWindow::setupConnections() {
     connect(m_agentDock, &AgentDock::startRequested, this, [this]() { onAgentStart({}, {}); });
     connect(m_agentDock, &AgentDock::resumeRequested, this, &MainWindow::onAgentResume);
     connect(m_agentDock, &AgentDock::cancelRequested, m_agentSession, &AgentSession::cancel);
+    connect(m_agentDock, &AgentDock::openResultRequested, this, &MainWindow::onAgentOpenResult);
     connect(m_agentSession, &AgentSession::traceAppended, m_agentDock, &AgentDock::appendTrace);
     connect(m_agentSession, &AgentSession::stateChanged, this, [this]() {
         m_agentDock->setStateText(m_agentSession->displayState());
+        m_agentDock->setStepProgress(m_agentSession->currentStep(), m_agentSession->maxSteps());
     });
     connect(m_agentSession, &AgentSession::runningChanged, this, [this](bool running) {
         if (!running && ConfigManager::instance().aiBehavior().autoSummaryMode != AutoSummaryMode::None) {
@@ -761,23 +762,7 @@ void MainWindow::setupConnections() {
         m_summaryWorker->setAgentSessionRunning(running);
         refreshAgentSessionUi();
     });
-    connect(m_agentSession, &AgentSession::finished, this, [this](bool success, const QString& message) {
-        m_agentDock->showStateTab();
-        m_agentDock->setCompletionStatus(success, message);
-        m_agentDock->setResumable(m_agentSession->hasResumableSession());
-        if (success && m_agentSession->accessMode() != AgentTaskAccessMode::EditWithDiffApproval) {
-            const AgentTaskTemplate taskTemplate = AgentTaskTemplates::byId(m_agentSession->taskType());
-            auto* resultWindow = presentProjectPromptResult(
-                taskTemplate.displayName,
-                QStringLiteral("agent:") + m_agentSession->sessionId(),
-                {}, m_agentSession->goal(), false, false);
-            resultWindow->setWindowTitle(QStringLiteral("AI Agent Result — %1").arg(taskTemplate.displayName));
-            resultWindow->finalizeResponse(message);
-        }
-        statusBar()->showMessage((success ? QStringLiteral("Agent session completed: ")
-                                          : QStringLiteral("Agent session stopped: ")) + message.left(240),
-                                 8000);
-    });
+    connect(m_agentSession, &AgentSession::finished, this, &MainWindow::onAgentFinished);
     connect(m_projectMgr, &ProjectManager::projectClosed, this, [this]() {
         m_skillRegistry->setProjectRootPath({});
         m_agentDock->clearSessionView();

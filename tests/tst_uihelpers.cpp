@@ -1,9 +1,12 @@
 #include <QtTest>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QLineEdit>
 #include <QLabel>
 #include <QPlainTextEdit>
+#include <QProgressBar>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QSpinBox>
 #include <QStandardItemModel>
 #include <QTemporaryDir>
@@ -30,6 +33,7 @@ private slots:
     void wizardBuildsCompleteRequest();
     void agentWizardHasDistinctIcon();
     void taskWizardAcceptsEmptyGoal();
+    void agentDockShowsProgressAndFormattedTrace();
     void agentGoalCanBeFilledFromHistory();
     void diffViewerShowsBeforeAndAfter();
     void promptResultStreamingModesAndSnippets();
@@ -219,6 +223,48 @@ void TestUiHelpers::taskWizardAcceptsEmptyGoal() {
     QCOMPARE(started.size(), 1);
 }
 
+void TestUiHelpers::agentDockShowsProgressAndFormattedTrace() {
+    AgentDock dock;
+    auto* progress = dock.findChild<QProgressBar*>(QStringLiteral("agentStepProgressBar"));
+    auto* activityView = dock.findChild<QPlainTextEdit*>(QStringLiteral("agentActivityView"));
+    auto* stateView = dock.findChild<QPlainTextEdit*>(QStringLiteral("agentStateView"));
+    auto* openResultBtn = dock.findChild<QPushButton*>(QStringLiteral("agentOpenResultButton"));
+    QVERIFY(progress && activityView && stateView && openResultBtn);
+    QVERIFY(progress->isHidden());
+    QVERIFY(!openResultBtn->isEnabled());
+
+    QSignalSpy openResultSpy(&dock, &AgentDock::openResultRequested);
+    dock.setProjectAvailable(true);
+    dock.setRunning(true);
+    dock.setResultAvailable(true);
+    QVERIFY(!openResultBtn->isEnabled());
+    dock.setStepProgress(3, 12);
+    QVERIFY(!progress->isHidden());
+    QCOMPARE(progress->value(), 3);
+    QCOMPARE(progress->maximum(), 12);
+
+    dock.appendTrace(QStringLiteral("OK: read_file\ncontent"));
+    dock.appendTrace(QStringLiteral("ERROR: loop_warning\nduplicate"));
+    dock.appendTrace(QStringLiteral("ERROR: invalid_response\nbad json"));
+    const QString activityText = activityView->toPlainText();
+    QVERIFY(activityText.contains(QString::fromUtf8("\xE2\x9C\x93 OK: read_file")));
+    QVERIFY(activityText.contains(QString::fromUtf8("\xE2\x9A\xA0 ERROR: loop_warning")));
+    QVERIFY(activityText.contains(QString::fromUtf8("\xE2\x9C\x97 ERROR: invalid_response")));
+
+    dock.setStateText(QString::fromUtf8("SESSION DETAILS\nStatus: completed | Step: 3/12\n\nRecent activity:\n\n1. \xE2\x9C\x93 read_file ok -> {}\n"));
+    QVERIFY(stateView->toPlainText().contains(QString::fromUtf8("1. \xE2\x9C\x93 read_file ok")));
+
+    dock.setRunning(false);
+    dock.setResultAvailable(true);
+    QVERIFY(openResultBtn->isEnabled());
+    openResultBtn->click();
+    QCOMPARE(openResultSpy.size(), 1);
+
+    dock.clearSessionView();
+    QVERIFY(progress->isHidden());
+    QVERIFY(!openResultBtn->isEnabled());
+}
+
 void TestUiHelpers::agentGoalCanBeFilledFromHistory() {
     PromptHistoryItem item;
     item.text = QStringLiteral("Improve the agent history integration");
@@ -238,8 +284,31 @@ void TestUiHelpers::agentGoalCanBeFilledFromHistory() {
 }
 
 void TestUiHelpers::diffViewerShowsBeforeAndAfter() {
-    DiffViewerDialog dialog(QStringLiteral("file.cpp"), QStringLiteral("int oldValue = 1;\nsame\n"),
-                            QStringLiteral("int newValue = 2;\nsame\n"), QStringLiteral("cpp"));
+    QStringList oldLines;
+    QStringList newLines;
+    for (int i = 0; i < 120; ++i) {
+        if (i == 1) {
+            oldLines.append(QStringLiteral("int oldValue = 1;"));
+            newLines.append(QStringLiteral("int newValue = 2;"));
+            continue;
+        }
+        if (i == 55) {
+            oldLines.append(QStringLiteral("int middle = 55;"));
+            newLines.append(QStringLiteral("int middle = 55;"));
+            newLines.append(QStringLiteral("// added middle line"));
+            continue;
+        }
+        if (i == 110) {
+            oldLines.append(QStringLiteral("int removedTail = 99;"));
+            continue;
+        }
+        const QString common = QStringLiteral("int same_%1 = %1;").arg(i);
+        oldLines.append(common);
+        newLines.append(common);
+    }
+
+    DiffViewerDialog dialog(QStringLiteral("file.cpp"), oldLines.join(QLatin1Char('\n')),
+                            newLines.join(QLatin1Char('\n')), QStringLiteral("cpp"));
     const auto panes = dialog.findChildren<QPlainTextEdit*>();
     QCOMPARE(panes.size(), 2);
     bool foundOld = false;
@@ -251,8 +320,74 @@ void TestUiHelpers::diffViewerShowsBeforeAndAfter() {
     }
     QVERIFY(foundOld);
     QVERIFY(foundNew);
+
+    auto* prevBtn = dialog.findChild<QPushButton*>(QStringLiteral("diffPrevButton"));
+    auto* nextBtn = dialog.findChild<QPushButton*>(QStringLiteral("diffNextButton"));
+    auto* navLabel = dialog.findChild<QLabel*>(QStringLiteral("diffNavLabel"));
+    auto* leftBar = dialog.findChild<QScrollBar*>(QStringLiteral("diffLeftScrollBar"));
+    auto* rightBar = dialog.findChild<QScrollBar*>(QStringLiteral("diffRightScrollBar"));
+    QVERIFY(prevBtn && nextBtn && navLabel && leftBar && rightBar);
+    QVERIFY(prevBtn->isEnabled());
+    QVERIFY(nextBtn->isEnabled());
+    QCOMPARE(dialog.hunkCount(), 3);
+    QCOMPARE(dialog.currentHunkIndex(), 0);
+    QCOMPARE(navLabel->text(), QStringLiteral("Change 1 / 3  (+2 / -2)"));
+
+    dialog.resize(900, 300);
+    dialog.show();
+    QCoreApplication::processEvents();
+    const int scrollAtHunk0 = leftBar->value();
+    QCOMPARE(leftBar->value(), rightBar->value());
+    QVERIFY(!leftBar->grab().isNull());
+    QVERIFY(!rightBar->grab().isNull());
+
+    nextBtn->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(dialog.currentHunkIndex(), 1);
+    QCOMPARE(navLabel->text(), QStringLiteral("Change 2 / 3  (+2 / -2)"));
+    const int scrollAtHunk1 = leftBar->value();
+    QCOMPARE(leftBar->value(), rightBar->value());
+    if (leftBar->maximum() > 0) {
+        QVERIFY(scrollAtHunk1 > scrollAtHunk0);
+    }
+
+    nextBtn->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(dialog.currentHunkIndex(), 2);
+    QCOMPARE(navLabel->text(), QStringLiteral("Change 3 / 3  (+2 / -2)"));
+    const int scrollAtHunk2 = leftBar->value();
+    QCOMPARE(leftBar->value(), rightBar->value());
+    if (leftBar->maximum() > 0) {
+        QVERIFY(scrollAtHunk2 > scrollAtHunk1);
+    }
+
+    // Wrap forward: 2 -> 0
+    nextBtn->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(dialog.currentHunkIndex(), 0);
+    QCOMPARE(navLabel->text(), QStringLiteral("Change 1 / 3  (+2 / -2)"));
+
+    // Wrap backward: 0 -> 2
+    prevBtn->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(dialog.currentHunkIndex(), 2);
+    QCOMPARE(navLabel->text(), QStringLiteral("Change 3 / 3  (+2 / -2)"));
+
     dialog.reject();
     QVERIFY(dialog.result() == QDialog::Rejected);
+
+    // Identical content: no hunks, navigation disabled
+    DiffViewerDialog identical(QStringLiteral("same.cpp"), QStringLiteral("int a = 1;\nint b = 2;\n"),
+                               QStringLiteral("int a = 1;\nint b = 2;\n"), QStringLiteral("cpp"));
+    auto* idPrev = identical.findChild<QPushButton*>(QStringLiteral("diffPrevButton"));
+    auto* idNext = identical.findChild<QPushButton*>(QStringLiteral("diffNextButton"));
+    auto* idLabel = identical.findChild<QLabel*>(QStringLiteral("diffNavLabel"));
+    QVERIFY(idPrev && idNext && idLabel);
+    QCOMPARE(identical.hunkCount(), 0);
+    QCOMPARE(identical.currentHunkIndex(), -1);
+    QVERIFY(!idPrev->isEnabled());
+    QVERIFY(!idNext->isEnabled());
+    QCOMPARE(idLabel->text(), QStringLiteral("No differences"));
 }
 
 void TestUiHelpers::promptResultStreamingModesAndSnippets() {

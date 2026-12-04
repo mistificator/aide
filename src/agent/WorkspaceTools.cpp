@@ -673,8 +673,8 @@ void WorkspaceTools::startTextSearch(const QString& requestId, const QJsonObject
     const quint64 policyGen = m_policyGeneration;
     QPointer<WorkspaceTools> self(this);
     QThreadPool::globalInstance()->start([self, policyGen, requestId, root, canonicalRoot, canonicalScope, scope,
-                                          query, caseSensitive, limit, hasExplicitRegex, rxOptions, initialMode,
-                                          initialRx, regexParseError, files, buffers]() {
+                                          query, caseSensitive, limit, hasExplicitRegex, explicitRegex, rxOptions,
+                                          initialMode, initialRx, regexParseError, files, buffers]() {
         const Qt::CaseSensitivity sensitivity = caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
 
         auto runScan = [&](TextSearchMode mode, const QRegularExpression& rx, QStringList& outMatches, bool& outTruncated) {
@@ -770,11 +770,21 @@ void WorkspaceTools::startTextSearch(const QString& requestId, const QJsonObject
                              .arg(modeTag,
                                   truncated ? QStringLiteral(" (truncated; narrow path/query or repeat with a more specific search)") : QString(),
                                   matches.join('\n'));
-        if (matches.isEmpty() && !regexParseError.isEmpty()) {
-            result.content += QStringLiteral(
-                                  "\nNOTE: query looked like a regular expression but failed to parse (%1). "
-                                  "Fix the regex syntax or pass \"regex\":false for a literal substring search.")
-                                  .arg(regexParseError);
+        if (matches.isEmpty()) {
+            if (!regexParseError.isEmpty()) {
+                result.content += QStringLiteral(
+                                      "\nNOTE: query looked like a regular expression but failed to parse (%1). "
+                                      "Fix the regex syntax or pass \"regex\":false for a literal substring search.")
+                                      .arg(regexParseError);
+            } else if (hasExplicitRegex && !explicitRegex && looksLikeRegexQuery(query)) {
+                result.content += QStringLiteral(
+                    "\nNOTE: \"regex\":false forced literal substring matching, but the query looks like a regular expression. "
+                    "Omit \"regex\" (auto-detected) or set \"regex\":true.");
+            } else if (hasExplicitRegex && !explicitRegex && looksLikeWildcardQuery(query)) {
+                result.content += QStringLiteral(
+                    "\nNOTE: \"regex\":false forced literal substring matching, but the query contains wildcard characters (* or ?). "
+                    "Omit \"regex\" to allow wildcard matching.");
+            }
         }
         result.data["count"] = matches.size();
         result.data["truncated"] = truncated;

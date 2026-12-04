@@ -1,13 +1,27 @@
 // src/ui/AgentDock.cpp
 #include "AgentDock.h"
 #include "AppIcon.h"
-#include <QVBoxLayout>
+#include <QColor>
 #include <QHBoxLayout>
-#include <QPlainTextEdit>
 #include <QLabel>
+#include <QPlainTextEdit>
+#include <QProgressBar>
 #include <QPushButton>
-#include <QTabWidget>
 #include <QScrollBar>
+#include <QTabWidget>
+#include <QTextCharFormat>
+#include <QTextCursor>
+#include <QVBoxLayout>
+
+namespace {
+QTextCharFormat makeFormat(const QColor& color, bool bold = false, bool italic = false) {
+    QTextCharFormat fmt;
+    if (color.isValid()) fmt.setForeground(color);
+    if (bold) fmt.setFontWeight(QFont::Bold);
+    if (italic) fmt.setFontItalic(true);
+    return fmt;
+}
+} // namespace
 
 AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), parent) {
     setMinimumWidth(300);
@@ -20,11 +34,15 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
     m_startButton->setIcon(AppIcon::actionIcon(AppIcon::ActionIcon::AgentTaskWizard));
     m_startButton->setToolTip(QStringLiteral("Open Agent Task Wizard to configure and start a new task"));
     m_resumeButton = new QPushButton(QStringLiteral("Resume"), page);
-    m_resumeButton->setToolTip(QStringLiteral("Resume the latest unfinished session for this project"));
+    m_resumeButton->setToolTip(QStringLiteral("Resume the current unfinished session if it stopped or was interrupted"));
     m_cancelButton = new QPushButton(QStringLiteral("Cancel"), page);
+    m_openResultButton = new QPushButton(QStringLiteral("Open Result"), page);
+    m_openResultButton->setObjectName(QStringLiteral("agentOpenResultButton"));
+    m_openResultButton->setToolTip(QStringLiteral("Open the agent's final report in a Markdown window"));
     buttonRow->addWidget(m_startButton);
     buttonRow->addWidget(m_resumeButton);
     buttonRow->addWidget(m_cancelButton);
+    buttonRow->addWidget(m_openResultButton);
     buttonRow->addStretch();
     layout->addLayout(buttonRow);
 
@@ -32,12 +50,23 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
     m_statusLabel->setWordWrap(true);
     layout->addWidget(m_statusLabel);
 
+    m_progressBar = new QProgressBar(page);
+    m_progressBar->setObjectName(QStringLiteral("agentStepProgressBar"));
+    m_progressBar->setTextVisible(true);
+    m_progressBar->setMinimumHeight(18);
+    m_progressBar->setRange(0, 1);
+    m_progressBar->setValue(0);
+    m_progressBar->hide();
+    layout->addWidget(m_progressBar);
+
     m_tabs = new QTabWidget(page);
     m_activityView = new QPlainTextEdit(m_tabs);
+    m_activityView->setObjectName(QStringLiteral("agentActivityView"));
     m_activityView->setReadOnly(true);
     m_activityView->document()->setMaximumBlockCount(3000);
     m_activityView->setLineWrapMode(QPlainTextEdit::WidgetWidth);
     m_stateView = new QPlainTextEdit(m_tabs);
+    m_stateView->setObjectName(QStringLiteral("agentStateView"));
     m_stateView->setReadOnly(true);
     m_stateView->setLineWrapMode(QPlainTextEdit::WidgetWidth);
     m_tabs->addTab(m_activityView, QStringLiteral("Activity"));
@@ -51,6 +80,10 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
     });
     connect(m_resumeButton, &QPushButton::clicked, this, &AgentDock::resumeRequested);
     connect(m_cancelButton, &QPushButton::clicked, this, &AgentDock::cancelRequested);
+    connect(m_openResultButton, &QPushButton::clicked, this, [this]() {
+        if (m_running || !m_resultAvailable) return;
+        emit openResultRequested();
+    });
     updateButtons();
 }
 
@@ -58,10 +91,13 @@ void AgentDock::updateButtons() {
     m_startButton->setEnabled(m_projectAvailable && !m_running);
     m_resumeButton->setEnabled(m_projectAvailable && !m_running && m_resumable);
     m_cancelButton->setEnabled(m_running);
+    if (m_openResultButton) {
+        m_openResultButton->setEnabled(!m_running && m_resultAvailable);
+    }
     if (m_running) m_statusLabel->setText(QStringLiteral("Agent is running. Patch proposals require diff approval."));
     else if (!m_projectAvailable) m_statusLabel->setText(QStringLiteral("Open a project to start an agent session."));
     else if (!m_completionStatus.isEmpty()) m_statusLabel->setText(m_completionStatus);
-    else m_statusLabel->setText(m_resumable ? QStringLiteral("Ready. An unfinished session can be resumed.")
+    else m_statusLabel->setText(m_resumable ? QStringLiteral("Ready. The last unfinished session can be resumed.")
                                            : QStringLiteral("Ready for a new session."));
 }
 
@@ -72,7 +108,10 @@ void AgentDock::setProjectAvailable(bool available) {
 
 void AgentDock::setRunning(bool running) {
     m_running = running;
-    if (running) m_completionStatus.clear();
+    if (running) {
+        m_completionStatus.clear();
+        m_resultAvailable = false;
+    }
     updateButtons();
 }
 
@@ -81,12 +120,79 @@ void AgentDock::setResumable(bool resumable) {
     updateButtons();
 }
 
+void AgentDock::setResultAvailable(bool available) {
+    m_resultAvailable = available;
+    updateButtons();
+}
+
+void AgentDock::setStepProgress(int step, int maxSteps) {
+    if (!m_progressBar) return;
+    if (maxSteps <= 0 || (step <= 0 && !m_running)) {
+        m_progressBar->setRange(0, 1);
+        m_progressBar->setValue(0);
+        m_progressBar->hide();
+        return;
+    }
+    m_progressBar->setRange(0, maxSteps);
+    m_progressBar->setValue(qBound(0, step, maxSteps));
+    m_progressBar->setFormat(QStringLiteral("Step %v / %m (%p%)"));
+    m_progressBar->show();
+}
+
 void AgentDock::appendTrace(const QString& text) {
     QScrollBar* bar = m_activityView->verticalScrollBar();
     const int prevValue = bar ? bar->value() : 0;
     const bool wasAtBottom = !bar || (bar->value() >= bar->maximum() - 4);
 
-    m_activityView->appendPlainText(text + QStringLiteral("\n"));
+    const int newlineIdx = text.indexOf(QLatin1Char('\n'));
+    QString header = (newlineIdx >= 0) ? text.left(newlineIdx) : text;
+    const QString body = (newlineIdx >= 0) ? text.mid(newlineIdx) : QString();
+
+    QTextCharFormat headerFmt;
+    if (header.startsWith(QStringLiteral("OK: "))) {
+        header = QString::fromUtf8("\xE2\x9C\x93 ") + header; // ✓
+        headerFmt = makeFormat(QColor(QStringLiteral("#50fa7b")), true);
+    } else if (header.startsWith(QStringLiteral("ERROR: loop_warning"))) {
+        header = QString::fromUtf8("\xE2\x9A\xA0 ") + header; // ⚠
+        headerFmt = makeFormat(QColor(QStringLiteral("#ffb86c")), true);
+    } else if (header.startsWith(QStringLiteral("ERROR: "))) {
+        header = QString::fromUtf8("\xE2\x9C\x97 ") + header; // ✗
+        headerFmt = makeFormat(QColor(QStringLiteral("#ff5555")), true);
+    } else if (header.startsWith(QStringLiteral("Session completed:"))) {
+        header = QString::fromUtf8("\xE2\x9C\x93 ") + header;
+        headerFmt = makeFormat(QColor(QStringLiteral("#50fa7b")), true);
+    } else if (header.startsWith(QStringLiteral("Session error:"))) {
+        header = QString::fromUtf8("\xE2\x9C\x97 ") + header;
+        headerFmt = makeFormat(QColor(QStringLiteral("#ff5555")), true);
+    } else if (header.startsWith(QStringLiteral("Session paused:")) ||
+               header.startsWith(QStringLiteral("Session cancelled:"))) {
+        header = QString::fromUtf8("\xE2\x9A\xA0 ") + header;
+        headerFmt = makeFormat(QColor(QStringLiteral("#ffb86c")), true);
+    } else if (header.contains(QStringLiteral("HYPOTHESIS RESET"))) {
+        header = QString::fromUtf8("\xE2\x9A\xA0 ") + header;
+        headerFmt = makeFormat(QColor(QStringLiteral("#ffb86c")), true);
+    } else if (header.contains(QStringLiteral(" thought: "))) {
+        headerFmt = makeFormat(QColor(QStringLiteral("#bd93f9")), false, true);
+    } else if (header.startsWith(QStringLiteral("Step ")) && header.contains(QStringLiteral(" queued"))) {
+        headerFmt = makeFormat(QColor(QStringLiteral("#888899")));
+    } else if (header.startsWith(QStringLiteral("Step "))) {
+        headerFmt = makeFormat(QColor(QStringLiteral("#8be9fd")), true);
+    } else if (header.startsWith(QStringLiteral("Context budget:")) ||
+               header.startsWith(QStringLiteral("Session ")) ||
+               header.startsWith(QStringLiteral("Resumed session "))) {
+        headerFmt = makeFormat(QColor(QStringLiteral("#888899")));
+    }
+
+    QTextCursor cursor = m_activityView->textCursor();
+    cursor.movePosition(QTextCursor::End);
+    if (!m_activityView->document()->isEmpty()) {
+        cursor.insertText(QStringLiteral("\n"), QTextCharFormat());
+    }
+    cursor.insertText(header, headerFmt);
+    if (!body.isEmpty()) {
+        cursor.insertText(body, QTextCharFormat());
+    }
+    cursor.insertText(QStringLiteral("\n"), QTextCharFormat());
 
     if (bar) {
         bar->setValue(wasAtBottom ? bar->maximum() : qMin(prevValue, bar->maximum()));
@@ -94,11 +200,50 @@ void AgentDock::appendTrace(const QString& text) {
 }
 
 void AgentDock::setStateText(const QString& text) {
-    if (m_stateView->toPlainText() == text) return;
+    if (m_lastRawStateText == text) return;
+    m_lastRawStateText = text;
+
     QScrollBar* bar = m_stateView->verticalScrollBar();
     const int prevValue = bar ? bar->value() : 0;
 
-    m_stateView->setPlainText(text);
+    m_stateView->clear();
+    QTextCursor cursor = m_stateView->textCursor();
+    cursor.beginEditBlock();
+
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    const QString okMark = QString::fromUtf8("\xE2\x9C\x93");   // ✓
+    const QString errMark = QString::fromUtf8("\xE2\x9C\x97");  // ✗
+    const QString warnMark = QString::fromUtf8("\xE2\x9A\xA0"); // ⚠
+
+    for (int i = 0; i < lines.size(); ++i) {
+        if (i > 0) {
+            cursor.insertText(QStringLiteral("\n"), QTextCharFormat());
+        }
+        const QString& line = lines[i];
+        QTextCharFormat fmt;
+        if (line == QStringLiteral("RESULT") ||
+            line == QStringLiteral("SESSION DETAILS") ||
+            line == QStringLiteral("Recent activity:") ||
+            line.startsWith(QStringLiteral("Changed unsaved files"))) {
+            fmt = makeFormat(QColor(QStringLiteral("#bd93f9")), true);
+        } else if (line.contains(QLatin1String(". ") + okMark + QLatin1Char(' '))) {
+            fmt = makeFormat(QColor(QStringLiteral("#50fa7b")), true);
+        } else if (line.contains(QLatin1String(". ") + warnMark + QLatin1Char(' '))) {
+            fmt = makeFormat(QColor(QStringLiteral("#ffb86c")), true);
+        } else if (line.contains(QLatin1String(". ") + errMark + QLatin1Char(' '))) {
+            fmt = makeFormat(QColor(QStringLiteral("#ff5555")), true);
+        } else if (line.startsWith(QStringLiteral("Status: completed"))) {
+            fmt = makeFormat(QColor(QStringLiteral("#50fa7b")), true);
+        } else if (line.startsWith(QStringLiteral("Status: error"))) {
+            fmt = makeFormat(QColor(QStringLiteral("#ff5555")), true);
+        } else if (line.startsWith(QStringLiteral("Status: paused")) ||
+                   line.startsWith(QStringLiteral("Status: cancelled"))) {
+            fmt = makeFormat(QColor(QStringLiteral("#ffb86c")), true);
+        }
+        cursor.insertText(line, fmt);
+    }
+
+    cursor.endEditBlock();
 
     if (bar) {
         bar->setValue(qMin(prevValue, bar->maximum()));
@@ -112,8 +257,11 @@ void AgentDock::setCompletionStatus(bool success, const QString& message) {
 
 void AgentDock::clearSessionView() {
     m_completionStatus.clear();
+    m_lastRawStateText.clear();
+    m_resultAvailable = false;
     m_activityView->clear();
     m_stateView->clear();
+    setStepProgress(0, 0);
     updateButtons();
 }
 

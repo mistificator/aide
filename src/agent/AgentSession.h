@@ -38,6 +38,11 @@ public:
     QString sessionId() const { return m_sessionId; }
     QString taskType() const { return m_taskType; }
     QString goal() const { return m_goal; }
+    QString status() const { return m_status; }
+    QString finalAnswer() const { return m_finalAnswer; }
+    int changedFilesCount() const { return m_changedFiles.size(); }
+    int currentStep() const { return m_step; }
+    int maxSteps() const { return m_maxSteps; }
     AgentTaskAccessMode accessMode() const { return m_accessMode; }
 
 signals:
@@ -109,6 +114,8 @@ private:
     int m_invalidResponses = 0;
     int m_loopWarnings = 0;
     int m_lastHypothesisResetEventIndex = 0;
+    bool m_forcePatchOrFinalStep = false;
+    QString m_forcePatchOrFinalReason;
     bool m_forceFinalStep = false;
     bool m_finalStepRetryUsed = false;
     QString m_forceFinalReason;

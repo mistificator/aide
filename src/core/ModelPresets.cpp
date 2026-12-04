@@ -21,21 +21,21 @@ void clampOutputLimitsForContext(ModelPreset& preset) {
 
 QVector<ModelPreset> ModelPresets::all() {
     return {
-        {QStringLiteral("qwen3-coder"), QStringLiteral("Qwen3 Coder / Next (256K)"), 0.2, 0.9, 262144, 8192, 2048, 8192},
-        {QStringLiteral("qwen3"),       QStringLiteral("Qwen3 / Qwen3.5+ (128K)"),   0.2, 0.9, 131072, 8192, 2048, 8192},
-        {QStringLiteral("qwen2.5"),     QStringLiteral("Qwen2.5 / Coder (32K)"),     0.2, 0.9, 32768,  8192, 2048, 4096},
-        {QStringLiteral("gemma4"),      QStringLiteral("Gemma 4 (256K)"),            0.3, 0.95, 262144, 8192, 2048, 8192},
-        {QStringLiteral("gemma3"),      QStringLiteral("Gemma 3 (128K)"),            0.3, 0.95, 131072, 8192, 2048, 6144},
-        {QStringLiteral("gemma2"),      QStringLiteral("Gemma 1 / 2 (8K)"),          0.3, 0.95, 8192,   2048, 1024, 1536},
-        {QStringLiteral("deepseek"),    QStringLiteral("DeepSeek R1 / V3 (128K)"),   0.2, 0.9, 131072, 8192, 2048, 8192},
-        {QStringLiteral("gpt-oss"),     QStringLiteral("OpenAI gpt-oss (128K)"),     0.2, 0.9, 131072, 8192, 2048, 8192},
-        {QStringLiteral("nemotron"),    QStringLiteral("NVIDIA Nemotron (128K)"),    0.1, 0.9, 131072, 8192, 2048, 8192},
-        {QStringLiteral("mistral"),     QStringLiteral("Mistral / Mixtral / Devstral (128K)"), 0.2, 0.9, 131072, 8192, 2048, 6144},
-        {QStringLiteral("llama"),       QStringLiteral("Llama 3.1+ (128K)"),         0.2, 0.9, 131072, 8192, 2048, 6144},
-        {QStringLiteral("phi"),         QStringLiteral("Microsoft Phi-4 (16K)"),     0.2, 0.9, 16384,  4096, 1024, 2048},
-        {QStringLiteral("glm"),         QStringLiteral("GLM-4 / ChatGLM (128K)"),    0.2, 0.9, 131072, 8192, 2048, 6144},
-        {QStringLiteral("kimi"),        QStringLiteral("Kimi K2 (128K)"),            0.2, 0.9, 131072, 8192, 2048, 8192},
-        {QStringLiteral("generic"),     QStringLiteral("Generic / Unknown Model (32K)"), 0.2, 0.9, 32768, 4096, 1024, 4096}
+        {QStringLiteral("qwen3-coder"), QStringLiteral("Qwen3 Coder / Next"),         1.0, 0.95, 262144, 8192, 2048, 8192},
+        {QStringLiteral("qwen3"),       QStringLiteral("Qwen3 / Qwen3.5+"),           0.6, 0.95, 131072, 8192, 2048, 8192},
+        {QStringLiteral("qwen2.5"),     QStringLiteral("Qwen2.5 / Coder"),            0.2, 0.90, 32768,  8192, 2048, 4096},
+        {QStringLiteral("gemma4"),      QStringLiteral("Gemma 4"),                    0.7, 0.95, 262144, 8192, 2048, 8192},
+        {QStringLiteral("gemma3"),      QStringLiteral("Gemma 3"),                    0.7, 0.95, 131072, 8192, 2048, 6144},
+        {QStringLiteral("gemma2"),      QStringLiteral("Gemma 1 / 2"),                0.2, 0.90, 8192,   2048, 1024, 1536},
+        {QStringLiteral("deepseek"),    QStringLiteral("DeepSeek R1 / V3 / V4"),      0.6, 0.95, 131072, 8192, 2048, 8192},
+        {QStringLiteral("gpt-oss"),     QStringLiteral("OpenAI gpt-oss"),             0.6, 0.95, 131072, 8192, 2048, 8192},
+        {QStringLiteral("nemotron"),    QStringLiteral("NVIDIA Nemotron"),            0.6, 0.95, 131072, 8192, 2048, 8192},
+        {QStringLiteral("mistral"),     QStringLiteral("Mistral / Mixtral / Devstral"), 0.2, 0.90, 131072, 8192, 2048, 6144},
+        {QStringLiteral("llama"),       QStringLiteral("Llama 3.1+"),                 0.2, 0.90, 131072, 8192, 2048, 6144},
+        {QStringLiteral("phi"),         QStringLiteral("Microsoft Phi-4"),            0.2, 0.90, 16384,  4096, 1024, 2048},
+        {QStringLiteral("glm"),         QStringLiteral("GLM-4 / ChatGLM"),            0.3, 0.90, 131072, 8192, 2048, 6144},
+        {QStringLiteral("kimi"),        QStringLiteral("Kimi K2"),                    0.6, 0.95, 131072, 8192, 2048, 8192},
+        {QStringLiteral("generic"),     QStringLiteral("Generic / Unknown Model"),    0.4, 0.95, 32768,  4096, 1024, 4096}
     };
 }
 

@@ -4,6 +4,7 @@
 #include <QString>
 
 class QPlainTextEdit;
+class QProgressBar;
 class QLabel;
 class QPushButton;
 class QTabWidget;
@@ -16,6 +17,8 @@ public:
     void setProjectAvailable(bool available);
     void setRunning(bool running);
     void setResumable(bool resumable);
+    void setResultAvailable(bool available);
+    void setStepProgress(int step, int maxSteps);
     void appendTrace(const QString& text);
     void setStateText(const QString& text);
     void setCompletionStatus(bool success, const QString& message);
@@ -26,18 +29,23 @@ signals:
     void startRequested();
     void resumeRequested();
     void cancelRequested();
+    void openResultRequested();
 
 private:
     QPushButton* m_startButton = nullptr;
     QPushButton* m_resumeButton = nullptr;
     QPushButton* m_cancelButton = nullptr;
+    QPushButton* m_openResultButton = nullptr;
     QLabel* m_statusLabel = nullptr;
+    QProgressBar* m_progressBar = nullptr;
     QPlainTextEdit* m_activityView = nullptr;
     QPlainTextEdit* m_stateView = nullptr;
     QTabWidget* m_tabs = nullptr;
     bool m_projectAvailable = false;
     bool m_running = false;
     bool m_resumable = false;
+    bool m_resultAvailable = false;
     QString m_completionStatus;
+    QString m_lastRawStateText;
     void updateButtons();
 };

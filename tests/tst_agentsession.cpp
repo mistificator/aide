@@ -31,6 +31,7 @@ private slots:
     void detectsRepeatedActionLoop();
     void gracefullyFinalizesRepeatedLoopWithFinalStep();
     void detectsHypothesisStagnationAndInjectsOneShotReset();
+    void editModeLoopForcesPatchOrFinalAndAdaptsReset();
     void retriesInvalidFinalStepGracefullyAndStopsIfRetryFails();
     void allowsReadingClippedTailAfterPromptTruncation();
     void allowsReadsAcrossDifferentRangesAndAfterPatch();
@@ -161,6 +162,9 @@ void TestAgentSession::readThenFinalPersistsJournal() {
     QVERIFY(finished.wait(15000));
     QVERIFY(finished.first().at(0).toBool());
     QCOMPARE(finished.first().at(1).toString(), QStringLiteral("main.cpp:1 defines entry point"));
+    QCOMPARE(session.status(), QStringLiteral("completed"));
+    QCOMPARE(session.finalAnswer(), QStringLiteral("main.cpp:1 defines entry point"));
+    QCOMPARE(session.changedFilesCount(), 0);
     QVERIFY(!session.isRunning());
     QCOMPARE(running.size(), 2);
     QVERIFY(session.displayState().contains(QStringLiteral("Status: completed")));
@@ -176,6 +180,7 @@ void TestAgentSession::readThenFinalPersistsJournal() {
     QVERIFY(systemPrompt.contains(QStringLiteral("WORKSPACE FILES IN SCOPE")));
     QVERIFY(systemPrompt.contains(QStringLiteral("src/helper.h")));
     QVERIFY(!systemPrompt.contains(QStringLiteral("relative/file.cpp")));
+    QVERIFY(!systemPrompt.contains(QStringLiteral("\"case_sensitive\":false,\"regex\":false")));
     QVERIFY(systemPrompt.contains(QStringLiteral("src/main.cpp")));
     QVERIFY(systemPrompt.contains(QStringLiteral("omit those prefixes")));
     const QJsonObject second = QJsonDocument::fromJson(server.requests().at(1).body).object();
@@ -343,6 +348,7 @@ void TestAgentSession::infersMissingPatchPathFromReadHash() {
     dialogTimer.stop();
     QVERIFY(finished.first().at(0).toBool());
     QCOMPARE(finished.first().at(1).toString(), QStringLiteral("Patch approved"));
+    QCOMPARE(session.changedFilesCount(), 1);
     CodeEditor* editor = tabs.findEditorByPath(path);
     QVERIFY(editor);
     QCOMPARE(editor->toPlainText(), QStringLiteral("int main() { return 42; }\n"));
@@ -542,6 +548,197 @@ void TestAgentSession::detectsHypothesisStagnationAndInjectsOneShotReset() {
     QVERIFY(!step3Prompt.contains(QStringLiteral("HYPOTHESIS RESET:")));
     QVERIFY(step4Prompt.contains(QStringLiteral("HYPOTHESIS RESET:")));
     QVERIFY(!step5Prompt.contains(QStringLiteral("HYPOTHESIS RESET:")));
+}
+
+void TestAgentSession::editModeLoopForcesPatchOrFinalAndAdaptsReset() {
+    // Scenario A: Edit mode adapts HYPOTHESIS RESET toward apply_patch, catches search duplicates
+    // across limit/path="." variations, and offers PATCH OR FINAL STEP before disabling tools.
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString mainPath = temp.filePath("src/main.cpp");
+        const QByteArray before("int alpha = 1;\nint beta = 2;\nint gamma = 3;\nint main() { return 0; }\n");
+        QVERIFY(TestUtils::writeFile(mainPath, before));
+        ProjectManager project;
+        QVERIFY(project.openProjectFolder(temp.path()));
+        FakeLlmServer server;
+        QVERIFY(server.start());
+        configure(server);
+
+        // Step 1: read target file
+        enqueueAction(server, {
+                                  {QStringLiteral("thought"), QStringLiteral("Read main.cpp before editing")},
+                                  {QStringLiteral("action"), QStringLiteral("read_file")},
+                                  {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}}
+                              });
+        // Steps 2-4: 3 stagnant thoughts about editing without calling apply_patch
+        enqueueAction(server, {
+                                  {QStringLiteral("thought"), QStringLiteral("Modify return value in main function to support dark theme background")},
+                                  {QStringLiteral("action"), QStringLiteral("search_text")},
+                                  {QStringLiteral("arguments"), QJsonObject{
+                                                                            {QStringLiteral("query"), QStringLiteral("alpha")},
+                                                                            {QStringLiteral("path"), QStringLiteral("src")},
+                                                                            {QStringLiteral("limit"), 20}}}
+                              });
+        enqueueAction(server, {
+                                  {QStringLiteral("thought"), QStringLiteral("Modify return value in main function to support dark theme background now")},
+                                  {QStringLiteral("action"), QStringLiteral("search_text")},
+                                  {QStringLiteral("arguments"), QJsonObject{
+                                                                            {QStringLiteral("query"), QStringLiteral("beta")},
+                                                                            {QStringLiteral("path"), QStringLiteral("src")},
+                                                                            {QStringLiteral("limit"), 20}}}
+                              });
+        enqueueAction(server, {
+                                  {QStringLiteral("thought"), QStringLiteral("Modify return value in main function to support dark theme background soon")},
+                                  {QStringLiteral("action"), QStringLiteral("search_text")},
+                                  {QStringLiteral("arguments"), QJsonObject{
+                                                                            {QStringLiteral("query"), QStringLiteral("gamma")},
+                                                                            {QStringLiteral("path"), QStringLiteral("src")},
+                                                                            {QStringLiteral("limit"), 20}}}
+                              });
+        // Step 5: receives edit-mode HYPOTHESIS RESET, ignores it and repeats search with a DIFFERENT limit (1st loop_warning)
+        enqueueAction(server, {
+                                  {QStringLiteral("thought"), QStringLiteral("Double checking alpha with bigger limit")},
+                                  {QStringLiteral("action"), QStringLiteral("search_text")},
+                                  {QStringLiteral("arguments"), QJsonObject{
+                                                                            {QStringLiteral("query"), QStringLiteral("alpha")},
+                                                                            {QStringLiteral("path"), QStringLiteral("src")},
+                                                                            {QStringLiteral("limit"), 50}}}
+                              });
+        // Step 6: repeats beta with another limit -> 2nd loop_warning -> PATCH OR FINAL STEP (SEARCH/READ DISABLED)
+        enqueueAction(server, {
+                                  {QStringLiteral("thought"), QStringLiteral("Double checking beta with bigger limit")},
+                                  {QStringLiteral("action"), QStringLiteral("search_text")},
+                                  {QStringLiteral("arguments"), QJsonObject{
+                                                                            {QStringLiteral("query"), QStringLiteral("beta")},
+                                                                            {QStringLiteral("path"), QStringLiteral("src")},
+                                                                            {QStringLiteral("limit"), 99}}}
+                              });
+        // Step 7: apply_patch is STILL allowed during PATCH OR FINAL STEP
+        enqueueAction(server, {
+                                  {QStringLiteral("thought"), QStringLiteral("Applying minimal patch now")},
+                                  {QStringLiteral("action"), QStringLiteral("apply_patch")},
+                                  {QStringLiteral("arguments"), QJsonObject{
+                                                                            {QStringLiteral("path"), QStringLiteral("src/main.cpp")},
+                                                                            {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before)},
+                                                                            {QStringLiteral("old_text"), QStringLiteral("return 0;")},
+                                                                            {QStringLiteral("new_text"), QStringLiteral("return 7;")}}}
+                              });
+        // Step 8: final summary
+        enqueueAction(server, {
+                                  {QStringLiteral("action"), QStringLiteral("final")},
+                                  {QStringLiteral("answer"), QStringLiteral("Applied patch after patch-or-final step")}
+                              });
+
+        AiProvider provider;
+        AiTaskQueue queue(&provider);
+        EditorTabWidget tabs;
+        WorkspaceTools tools(&project, &tabs);
+        AgentSession session(&project, &queue, &tools);
+        QSignalSpy finished(&session, &AgentSession::finished);
+        QTimer dialogTimer;
+        dialogTimer.setInterval(50);
+        connect(&dialogTimer, &QTimer::timeout, &session, [] {
+            if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
+        });
+
+        AgentTaskRequest editRequest = request();
+        editRequest.accessMode = AgentTaskAccessMode::EditWithDiffApproval;
+        editRequest.maxSteps = 12;
+        editRequest.maxChangedFiles = 2;
+        queue.setLlmConnected(true);
+        dialogTimer.start();
+        session.start(editRequest);
+        QVERIFY(finished.wait(15000));
+        dialogTimer.stop();
+
+        QVERIFY(finished.first().at(0).toBool());
+        QCOMPARE(finished.first().at(1).toString(), QStringLiteral("Applied patch after patch-or-final step"));
+        QCOMPARE(session.changedFilesCount(), 1);
+        QCOMPARE(session.status(), QStringLiteral("completed"));
+        QCOMPARE(session.finalAnswer(), QStringLiteral("Applied patch after patch-or-final step"));
+        QCOMPARE(server.requestCount(), 8);
+
+        // Verify system prompt includes apply_patch in the top Actions and argument schemas block
+        const QString systemPrompt = QJsonDocument::fromJson(server.requests().at(0).body).object()
+                                         .value(QStringLiteral("system")).toString();
+        const int schemasPos = systemPrompt.indexOf(QStringLiteral("Actions and argument schemas:"));
+        const int strategyPos = systemPrompt.indexOf(QStringLiteral("Planning strategy"));
+        QVERIFY(schemasPos >= 0 && strategyPos > schemasPos);
+        const QString topSchemas = systemPrompt.mid(schemasPos, strategyPos - schemasPos);
+        QVERIFY(topSchemas.contains(QStringLiteral("\"action\":\"apply_patch\"")));
+        QVERIFY(!topSchemas.contains(QStringLiteral("\"regex\":false")));
+
+        // Step 5 prompt received edit-mode HYPOTHESIS RESET urging apply_patch NOW
+        const QString step5Prompt = QJsonDocument::fromJson(server.requests().at(4).body).object()
+                                        .value(QStringLiteral("prompt")).toString();
+        QVERIFY(step5Prompt.contains(QStringLiteral("HYPOTHESIS RESET:")));
+        QVERIFY(step5Prompt.contains(QStringLiteral("Call apply_patch NOW")));
+
+        // Step 7 prompt received PATCH OR FINAL STEP (SEARCH/READ DISABLED)
+        const QString step7Prompt = QJsonDocument::fromJson(server.requests().at(6).body).object()
+                                        .value(QStringLiteral("prompt")).toString();
+        QVERIFY(step7Prompt.contains(QStringLiteral("PATCH OR FINAL STEP (SEARCH/READ DISABLED)")));
+
+        CodeEditor* editor = tabs.findEditorByPath(mainPath);
+        QVERIFY(editor);
+        QVERIFY(editor->toPlainText().contains(QStringLiteral("return 7;")));
+    }
+
+    // Scenario B: Ignoring PATCH OR FINAL STEP with another search escalates to FINAL STEP (TOOLS DISABLED)
+    // and finishes cleanly with changedFilesCount() == 0 and a substantive finalAnswer().
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), "int main() { return 0; }\n"));
+        ProjectManager project;
+        QVERIFY(project.openProjectFolder(temp.path()));
+        FakeLlmServer server;
+        QVERIFY(server.start());
+        configure(server);
+
+        const QJsonObject readMain{
+            {QStringLiteral("action"), QStringLiteral("read_file")},
+            {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}}
+        };
+        enqueueAction(server, readMain);
+        enqueueAction(server, readMain); // 1st loop_warning
+        enqueueAction(server, readMain); // 2nd loop_warning -> PATCH OR FINAL STEP
+        enqueueAction(server, {
+                                  {QStringLiteral("action"), QStringLiteral("search_text")},
+                                  {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("query"), QStringLiteral("main")}}}
+                              }); // Ignored PATCH OR FINAL -> escalates to FINAL STEP (TOOLS DISABLED)
+        enqueueAction(server, {
+                                  {QStringLiteral("action"), QStringLiteral("final")},
+                                  {QStringLiteral("answer"), QStringLiteral("Recommend updating src/main.cpp:1 manually.")}
+                              });
+
+        AiProvider provider;
+        AiTaskQueue queue(&provider);
+        WorkspaceTools tools(&project, nullptr);
+        AgentSession session(&project, &queue, &tools);
+        QSignalSpy finished(&session, &AgentSession::finished);
+        AgentTaskRequest editRequest = request();
+        editRequest.accessMode = AgentTaskAccessMode::EditWithDiffApproval;
+        editRequest.maxSteps = 10;
+        editRequest.maxChangedFiles = 2;
+        queue.setLlmConnected(true);
+        session.start(editRequest);
+        QVERIFY(finished.wait(15000));
+
+        QVERIFY(finished.first().at(0).toBool());
+        QCOMPARE(session.changedFilesCount(), 0);
+        QCOMPARE(session.status(), QStringLiteral("completed"));
+        QCOMPARE(session.finalAnswer(), QStringLiteral("Recommend updating src/main.cpp:1 manually."));
+        QCOMPARE(server.requestCount(), 5);
+
+        const QString step4Prompt = QJsonDocument::fromJson(server.requests().at(3).body).object()
+                                        .value(QStringLiteral("prompt")).toString();
+        const QString step5Prompt = QJsonDocument::fromJson(server.requests().at(4).body).object()
+                                        .value(QStringLiteral("prompt")).toString();
+        QVERIFY(step4Prompt.contains(QStringLiteral("PATCH OR FINAL STEP (SEARCH/READ DISABLED)")));
+        QVERIFY(step5Prompt.contains(QStringLiteral("FINAL STEP (TOOLS DISABLED)")));
+    }
 }
 
 void TestAgentSession::retriesInvalidFinalStepGracefullyAndStopsIfRetryFails() {
@@ -802,14 +999,19 @@ void TestAgentSession::blocksNonConsecutiveDuplicateSearchAndCoveredRead() {
     configure(server);
 
     enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("search_text")},
-                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("query"), QStringLiteral("line_10|line_20")}}}});
+                           {QStringLiteral("arguments"), QJsonObject{
+                                                                     {QStringLiteral("query"), QStringLiteral("line_10|line_20")},
+                                                                     {QStringLiteral("limit"), 20}}}});
     enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_file")},
                            {QStringLiteral("arguments"), QJsonObject{
                                                                      {QStringLiteral("path"), QStringLiteral("src/app.cpp")},
                                                                      {QStringLiteral("start_line"), 1},
                                                                      {QStringLiteral("end_line"), 45}}}});
+    // Same search_text query with a different limit MUST still be blocked as duplicate
     enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("search_text")},
-                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("query"), QStringLiteral("line_10|line_20")}}}});
+                           {QStringLiteral("arguments"), QJsonObject{
+                                                                     {QStringLiteral("query"), QStringLiteral("line_10|line_20")},
+                                                                     {QStringLiteral("limit"), 50}}}});
     enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("search_text")},
                            {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("query"), QStringLiteral("line_10")}}}});
     enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_file")},
@@ -1066,6 +1268,9 @@ void TestAgentSession::prunesOldSessionsRespectingLimitsAgeAndProtection() {
     session.start(request());
     QVERIFY(finished.wait(15000));
     QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(session.currentStep(), 1);
+    QCOMPARE(session.maxSteps(), 8);
+    QVERIFY(session.displayState().contains(QString::fromUtf8("1. \xE2\x9C\x93 final ok")));
 
     const QString currentPath = session.sessionFilePath();
     const QDir dir(QFileInfo(currentPath).absolutePath());
@@ -1076,8 +1281,7 @@ void TestAgentSession::prunesOldSessionsRespectingLimitsAgeAndProtection() {
     const QString c1 = dir.filePath(QStringLiteral("c1.json"));
     const QString c2 = dir.filePath(QStringLiteral("c2.json"));
     const QString c3 = dir.filePath(QStringLiteral("c3.json"));
-    const QString pausedRecent = dir.filePath(QStringLiteral("paused_recent.json"));
-    const QString pausedOlder = dir.filePath(QStringLiteral("paused_older.json"));
+    const QString pausedOld = dir.filePath(QStringLiteral("paused_old.json"));
     const QString expiredPaused = dir.filePath(QStringLiteral("expired_paused.json"));
     const QString otherProject = dir.filePath(QStringLiteral("other_project.json"));
     const QString foreignJson = dir.filePath(QStringLiteral("foreign_notes.json"));
@@ -1085,12 +1289,13 @@ void TestAgentSession::prunesOldSessionsRespectingLimitsAgeAndProtection() {
     QVERIFY(writeSyntheticJournal(c1, QStringLiteral("c1"), root, QStringLiteral("completed"), now.addSecs(-3600), now.addSecs(-3600)));
     QVERIFY(writeSyntheticJournal(c2, QStringLiteral("c2"), root, QStringLiteral("completed"), now.addSecs(-7200), now.addSecs(-7200)));
     QVERIFY(writeSyntheticJournal(c3, QStringLiteral("c3"), root, QStringLiteral("completed"), now.addSecs(-10800), now.addSecs(-10800)));
-    // Older than the 3 newest sessions (current, c1, c2), but it is the latest non-expired resumable session
-    QVERIFY(writeSyntheticJournal(pausedRecent, QStringLiteral("paused-recent"), root, QStringLiteral("paused"), now.addSecs(-14400), now.addSecs(-14400)));
-    QVERIFY(writeSyntheticJournal(pausedOlder, QStringLiteral("paused-older"), root, QStringLiteral("paused"), now.addSecs(-18000), now.addSecs(-18000)));
+    QVERIFY(writeSyntheticJournal(pausedOld, QStringLiteral("paused-old"), root, QStringLiteral("paused"), now.addSecs(-14400), now.addSecs(-14400)));
     QVERIFY(writeSyntheticJournal(expiredPaused, QStringLiteral("expired-paused"), root, QStringLiteral("paused"), now.addDays(-45), now.addDays(-45)));
     QVERIFY(writeSyntheticJournal(otherProject, QStringLiteral("other-proj"), temp.path() + QStringLiteral("/unrelated"), QStringLiteral("completed"), now.addDays(-60), now.addDays(-60)));
     QVERIFY(TestUtils::writeFile(foreignJson, R"({"custom":"not an agent journal"})"));
+
+    // Because the newest session (currentPath) is completed, older paused sessions are NOT resumable
+    QVERIFY(!session.hasResumableSession());
 
     const int removed = session.pruneOldSessions(/*maxSessions=*/3, /*maxAgeDays=*/30);
     QCOMPARE(removed, 3);
@@ -1098,14 +1303,12 @@ void TestAgentSession::prunesOldSessionsRespectingLimitsAgeAndProtection() {
     QVERIFY(QFileInfo::exists(currentPath));
     QVERIFY(QFileInfo::exists(c1));
     QVERIFY(QFileInfo::exists(c2));
-    QVERIFY(QFileInfo::exists(pausedRecent));
     QVERIFY(QFileInfo::exists(otherProject));
     QVERIFY(QFileInfo::exists(foreignJson));
 
     QVERIFY(!QFileInfo::exists(c3));
-    QVERIFY(!QFileInfo::exists(pausedOlder));
+    QVERIFY(!QFileInfo::exists(pausedOld));
     QVERIFY(!QFileInfo::exists(expiredPaused));
-    QVERIFY(session.hasResumableSession());
 
     // Automatic pruning on start()/finish() when project exceeds kDefaultMaxStoredSessionsPerProject
     for (int i = 0; i < AgentSession::kDefaultMaxStoredSessionsPerProject + 5; ++i) {
@@ -1139,10 +1342,9 @@ void TestAgentSession::prunesOldSessionsRespectingLimitsAgeAndProtection() {
             ++projectJournalCount;
         }
     }
-    // Up to kDefaultMaxStoredSessionsPerProject + 1 if the protected latest resumable session sits outside the top N
-    QVERIFY2(projectJournalCount <= AgentSession::kDefaultMaxStoredSessionsPerProject + 1,
+    QVERIFY2(projectJournalCount <= AgentSession::kDefaultMaxStoredSessionsPerProject,
              qPrintable(QStringLiteral("Expected <= %1 project journals, got %2")
-                            .arg(AgentSession::kDefaultMaxStoredSessionsPerProject + 1)
+                            .arg(AgentSession::kDefaultMaxStoredSessionsPerProject)
                             .arg(projectJournalCount)));
 }
 
@@ -1168,8 +1370,10 @@ void TestAgentSession::latestSessionFilePicksNewestUnfinishedWithTimeOrdering() 
     QVERIFY(seedFinished.wait(15000));
     QVERIFY(seedFinished.first().at(0).toBool());
 
-    const QDir dir(QFileInfo(seed.sessionFilePath()).absolutePath());
+    const QString seedPath = seed.sessionFilePath();
+    const QDir dir(QFileInfo(seedPath).absolutePath());
     const QString root = project.projectRootPath();
+    QVERIFY(QFile::remove(seedPath));
     QDateTime now = QDateTime::currentDateTimeUtc();
     now = now.addMSecs(-now.time().msec());
 
@@ -1179,26 +1383,30 @@ void TestAgentSession::latestSessionFilePicksNewestUnfinishedWithTimeOrdering() 
     {
         QFile f(corruptPath);
         QVERIFY(f.open(QIODevice::ReadWrite));
-        QVERIFY(f.setFileTime(now.addSecs(10), QFileDevice::FileModificationTime));
+        QVERIFY(f.setFileTime(now.addSecs(-2), QFileDevice::FileModificationTime));
     }
 
-    // Completed session with newer mtime must be skipped
-    const QString completedPath = dir.filePath(QStringLiteral("completed_newest.json"));
-    QVERIFY(writeSyntheticJournal(completedPath, QStringLiteral("done-new"), root,
-                                  QStringLiteral("completed"), now.addSecs(5), now.addSecs(5)));
-
-    // Two unfinished sessions whose mtimes are 1s apart (within 2s tie-breaker window):
-    // tie_newer has a 1s older mtime but a newer updated_at, so it must win.
+    // Case 1: If the newest valid session is completed, Resume must be disabled
+    // even when older unfinished sessions exist.
+    const QString completedNewestPath = dir.filePath(QStringLiteral("completed_newest.json"));
     const QString tieOlderPath = dir.filePath(QStringLiteral("tie_older.json"));
     const QString tieNewerPath = dir.filePath(QStringLiteral("tie_newer.json"));
     const QString oldPausedPath = dir.filePath(QStringLiteral("old_paused.json"));
+    QVERIFY(writeSyntheticJournal(completedNewestPath, QStringLiteral("done-new"), root,
+                                  QStringLiteral("completed"), now.addSecs(-5), now.addSecs(-5)));
     QVERIFY(writeSyntheticJournal(tieOlderPath, QStringLiteral("tie-older"), root,
-                                  QStringLiteral("paused"), now.addSecs(-120), now.addSecs(-5)));
+                                  QStringLiteral("paused"), now.addSecs(-30), now.addSecs(-15)));
     QVERIFY(writeSyntheticJournal(tieNewerPath, QStringLiteral("tie-newer"), root,
-                                  QStringLiteral("error"), now.addSecs(-30), now.addSecs(-6)));
+                                  QStringLiteral("error"), now.addSecs(-20), now.addSecs(-16)));
     QVERIFY(writeSyntheticJournal(oldPausedPath, QStringLiteral("old-paused"), root,
                                   QStringLiteral("paused"), now.addSecs(-7200), now.addSecs(-7200)));
 
+    AgentSession checkCompleted(&project, &queue, &tools);
+    QVERIFY(!checkCompleted.hasResumableSession());
+    QVERIFY(!checkCompleted.resumeLatest());
+
+    // Case 2: Once the newest valid session is unfinished, tie-breaker within 2s mtime window picks newer updated_at
+    QVERIFY(QFile::remove(completedNewestPath));
     enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
                            {QStringLiteral("answer"), QStringLiteral("Resumed newest unfinished session")}});
 
@@ -1210,6 +1418,7 @@ void TestAgentSession::latestSessionFilePicksNewestUnfinishedWithTimeOrdering() 
     QVERIFY(resumedFinished.wait(15000));
     QVERIFY(resumedFinished.first().at(0).toBool());
     QCOMPARE(resumedFinished.first().at(1).toString(), QStringLiteral("Resumed newest unfinished session"));
+    QVERIFY(!resumed.hasResumableSession());
 }
 
 void TestAgentSession::supportsRegexAndWildcardsInSearchTools() {
@@ -1283,14 +1492,24 @@ void TestAgentSession::supportsRegexAndWildcardsInSearchTools() {
     QCOMPARE(mulRes.data.value(QStringLiteral("mode")).toString(), QStringLiteral("literal"));
     QCOMPARE(mulRes.data.value(QStringLiteral("count")).toInt(), 1);
 
-    // 4. Explicit regex=false disables auto-regex
-    const WorkspaceToolResult forcedLiteral = runTool(
+    // 4. Explicit regex=false disables auto-regex and adds a helpful hint on 0 matches for regex/wildcard queries
+    const WorkspaceToolResult forcedLiteralRegex = runTool(
         QStringLiteral("search_text"),
         QJsonObject{{QStringLiteral("query"), QStringLiteral("QApplication.*styleHints")},
                     {QStringLiteral("regex"), false}});
-    QVERIFY(forcedLiteral.success);
-    QCOMPARE(forcedLiteral.data.value(QStringLiteral("mode")).toString(), QStringLiteral("literal"));
-    QCOMPARE(forcedLiteral.data.value(QStringLiteral("count")).toInt(), 0);
+    QVERIFY(forcedLiteralRegex.success);
+    QCOMPARE(forcedLiteralRegex.data.value(QStringLiteral("mode")).toString(), QStringLiteral("literal"));
+    QCOMPARE(forcedLiteralRegex.data.value(QStringLiteral("count")).toInt(), 0);
+    QVERIFY(forcedLiteralRegex.content.contains(QStringLiteral("forced literal substring matching, but the query looks like a regular expression")));
+
+    const WorkspaceToolResult forcedLiteralWildcard = runTool(
+        QStringLiteral("search_text"),
+        QJsonObject{{QStringLiteral("query"), QStringLiteral("QApplication*styleHints()")},
+                    {QStringLiteral("regex"), false}});
+    QVERIFY(forcedLiteralWildcard.success);
+    QCOMPARE(forcedLiteralWildcard.data.value(QStringLiteral("mode")).toString(), QStringLiteral("literal"));
+    QCOMPARE(forcedLiteralWildcard.data.value(QStringLiteral("count")).toInt(), 0);
+    QVERIFY(forcedLiteralWildcard.content.contains(QStringLiteral("forced literal substring matching, but the query contains wildcard characters")));
 
     // 5. Invalid auto-regex falls back cleanly with a parse-error note
     const WorkspaceToolResult autoBadRegex = runTool(

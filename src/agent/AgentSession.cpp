@@ -321,7 +321,7 @@ QString exampleSchemaForAction(const QString& action) {
         return QStringLiteral("{\"thought\":\"...\",\"action\":\"search_files\",\"arguments\":{\"query\":\"optional\",\"path\":\"optional\",\"limit\":50}}");
     }
     if (action == QStringLiteral("search_text")) {
-        return QStringLiteral("{\"thought\":\"...\",\"action\":\"search_text\",\"arguments\":{\"query\":\"text, * wildcard, or regex\",\"path\":\"optional\",\"case_sensitive\":false,\"regex\":false,\"limit\":80}}");
+        return QStringLiteral("{\"thought\":\"...\",\"action\":\"search_text\",\"arguments\":{\"query\":\"text, * wildcard, or regex\",\"path\":\"optional\",\"case_sensitive\":false,\"limit\":80}}");
     }
     if (action == QStringLiteral("outline_file")) {
         return QStringLiteral("{\"thought\":\"...\",\"action\":\"outline_file\",\"arguments\":{\"path\":\"src/main.cpp\"}}");
@@ -381,6 +381,9 @@ QStringList AgentSession::allowedActionNames() const {
     if (m_forceFinalStep) {
         return {QStringLiteral("final")};
     }
+    if (m_forcePatchOrFinalStep) {
+        return {QStringLiteral("apply_patch"), QStringLiteral("final")};
+    }
     QStringList names{
         QStringLiteral("search_files"),
         QStringLiteral("search_text"),
@@ -397,7 +400,15 @@ QStringList AgentSession::allowedActionNames() const {
 QString AgentSession::actionSignature(const QString& action, const QJsonObject& arguments) {
     QJsonObject normalized = arguments;
     if (normalized.contains(QStringLiteral("path")) && normalized.value(QStringLiteral("path")).isString()) {
-        normalized.insert(QStringLiteral("path"), normalizedPathKey(normalized.value(QStringLiteral("path")).toString()));
+        const QString normPath = normalizedPathKey(normalized.value(QStringLiteral("path")).toString());
+        if (normPath.isEmpty()) {
+            normalized.remove(QStringLiteral("path"));
+        } else {
+            normalized.insert(QStringLiteral("path"), normPath);
+        }
+    }
+    if (action == QStringLiteral("search_text") || action == QStringLiteral("search_files")) {
+        normalized.remove(QStringLiteral("limit"));
     }
     return action + QLatin1Char(':') + QString::fromUtf8(QJsonDocument(normalized).toJson(QJsonDocument::Compact));
 }
@@ -663,32 +674,42 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         instructions = m_projectManager->buildInheritedInstructionContext(subprojectRel, targetRel);
     }
 
-    QStringList sections;
-    sections.append(QStringLiteral(
-        "You are the coding agent inside AIDE. Work incrementally on large projects with a small context. "
-        "Return exactly one JSON object and no Markdown fences or commentary. Choose one action per response. "
-        "Keep \"thought\" to one short sentence (never add extra top-level fields like \"plan\" or \"verified\"), and always include \"action\".\n"
+    QString actionSchemas = QStringLiteral(
         "Actions and argument schemas:\n"
         "{\"thought\":\"one short sentence\",\"action\":\"search_files\",\"arguments\":{\"query\":\"optional path substring or * wildcard\",\"path\":\"optional directory\",\"limit\":50}}\n"
-        "{\"thought\":\"one short sentence\",\"action\":\"search_text\",\"arguments\":{\"query\":\"text, * wildcard, or regex (2+ chars)\",\"path\":\"optional file/directory\",\"case_sensitive\":false,\"regex\":false,\"limit\":80}}\n"
+        "{\"thought\":\"one short sentence\",\"action\":\"search_text\",\"arguments\":{\"query\":\"text, * wildcard, or regex (2+ chars)\",\"path\":\"optional file/directory\",\"case_sensitive\":false,\"limit\":80}}\n"
         "{\"thought\":\"one short sentence\",\"action\":\"outline_file\",\"arguments\":{\"path\":\"src/main.cpp\"}}\n"
-        "{\"thought\":\"one short sentence\",\"action\":\"read_file\",\"arguments\":{\"path\":\"src/main.cpp\",\"start_line\":1,\"end_line\":120}}\n"
-        "{\"thought\":\"one short sentence\",\"action\":\"final\",\"answer\":\"concise final report with files and line references\"}\n"
-        "Planning strategy (follow in order):\n"
-        "1. LOCATE FIRST: use exact paths from WORKSPACE FILES IN SCOPE (never invent prefixes like src/). Use search_text (supports literal substrings, * / ? wildcards, and regex like a.*b|c; set regex:true to force regex or regex:false for exact literal) or outline_file on UI strings, signal/slot names, and state fields to pinpoint exact files and line numbers before calling read_file.\n"
-        "2. TARGETED READS: call read_file with focused windows (60-180 lines centered around matched lines; max 400) instead of reading large files sequentially from line 1. If a read result was clipped in the prompt, read only the uncovered lines starting after the last visible line.\n"
-        "3. FULL-PATH VERIFICATION: for two-step or state bugs (action A followed by action B), inspect the exact implementation of BOTH actions A and B, and use search_text to find ALL reads, writes, AND resets of shared state variables (search by the raw member variable name, not only getter methods). If source code disproves a hypothesis, discard it immediately instead of repeating it.\n"
-        "4. ACT OR REPORT: never re-read lines already visible in recent steps. Finish with final as soon as the goal is satisfied or explain the concrete blocker.\n"
-        "Rules: the path src/main.cpp above is only a schema example. The outline is heuristic, so inspect exact source lines before relying on details. "
-        "read_file adds display prefixes such as '     10: ' to source lines; omit those prefixes when quoting or patching source and preserve actual source whitespace and newlines. "
-        "Never return partial JSON; complete the entire action within the response. "
-        "Do not request terminal, shell, build, test, MCP or external tools. The user performs build and test validation."));
+        "{\"thought\":\"one short sentence\",\"action\":\"read_file\",\"arguments\":{\"path\":\"src/main.cpp\",\"start_line\":1,\"end_line\":120}}\n");
+    if (m_accessMode == AgentTaskAccessMode::EditWithDiffApproval) {
+        actionSchemas += QStringLiteral(
+            "{\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"unique exact fragment\",\"new_text\":\"complete replacement fragment\"}}\n");
+    }
+    actionSchemas += QStringLiteral(
+        "{\"thought\":\"one short sentence\",\"action\":\"final\",\"answer\":\"concise final report with files and line references\"}\n");
+
+    QStringList sections;
+    sections.append(
+        QStringLiteral(
+            "You are the coding agent inside AIDE. Work incrementally on large projects with a small context. "
+            "Return exactly one JSON object and no Markdown fences or commentary. Choose one action per response. "
+            "Keep \"thought\" to one short sentence (never add extra top-level fields like \"plan\" or \"verified\"), and always include \"action\".\n") +
+        actionSchemas +
+        QStringLiteral(
+            "Planning strategy (follow in order):\n"
+            "1. LOCATE FIRST: use exact paths from WORKSPACE FILES IN SCOPE (never invent prefixes like src/). Use search_text (automatically supports literal substrings, * / ? wildcards, and regex like a.*b|c — omit \"regex\" unless you specifically need \"regex\":false for literal regex metacharacters) or outline_file on UI strings, signal/slot names, and state fields to pinpoint exact files and line numbers before calling read_file.\n"
+            "2. TARGETED READS: call read_file with focused windows (60-180 lines centered around matched lines; max 400) instead of reading large files sequentially from line 1. If a read result was clipped in the prompt, read only the uncovered lines starting after the last visible line.\n"
+            "3. FULL-PATH VERIFICATION: for two-step or state bugs (action A followed by action B), inspect the exact implementation of BOTH actions A and B, and use search_text to find ALL reads, writes, AND resets of shared state variables (search by the raw member variable name, not only getter methods). If source code disproves a hypothesis, discard it immediately instead of repeating it.\n"
+            "4. ACT OR REPORT: never re-read lines already visible in recent steps. In edit mode, as soon as you have read the target lines and verified the change, call apply_patch immediately instead of running more speculative searches. Finish with final as soon as the goal is satisfied or explain the concrete blocker.\n"
+            "Rules: the path src/main.cpp above is only a schema example. The outline is heuristic, so inspect exact source lines before relying on details. "
+            "read_file adds display prefixes such as '     10: ' to source lines; omit those prefixes when quoting or patching source and preserve actual source whitespace and newlines. "
+            "Never return partial JSON; complete the entire action within the response. "
+            "Do not request terminal, shell, build, test, MCP or external tools. The user performs build and test validation."));
     sections.append(QStringLiteral("AUTHORIZED PROJECT SCOPE: %1. Every read, search and edit must stay inside this scope; attempts outside it are rejected by the workspace layer.")
                         .arg(m_scope.isEmpty() ? QStringLiteral("project root") : m_scope));
     if (m_accessMode == AgentTaskAccessMode::EditWithDiffApproval) {
         sections.append(QStringLiteral(
                             "EDIT ACTION: {\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"unique exact fragment\",\"new_text\":\"complete replacement fragment\"}}\n"
-                            "Edit rules: read exact source lines before editing. Once you verify the root cause in exact source lines, apply the minimal fix with apply_patch instead of re-reading the same code. "
+                            "Edit rules: read exact source lines before editing. Once you verify the root cause or implementation target in exact source lines, apply the minimal change with apply_patch instead of re-reading or searching the same code. "
                             "apply_patch requires the current whole-file SHA256 returned by read_file (or KNOWN FILES) and a unique old_text fragment. "
                             "Omit read_file display prefixes from both old_text and new_text and preserve the actual source whitespace and newlines. "
                             "Use the smallest unique contiguous old_text fragment; never resend the whole file or a large function. Split broad refactoring into several small patch actions. "
@@ -753,6 +774,8 @@ void AgentSession::start(const AgentTaskRequest& request, const QString& skillsC
     m_invalidResponses = 0;
     m_loopWarnings = 0;
     m_lastHypothesisResetEventIndex = 0;
+    m_forcePatchOrFinalStep = false;
+    m_forcePatchOrFinalReason.clear();
     m_forceFinalStep = false;
     m_finalStepRetryUsed = false;
     m_forceFinalReason.clear();
@@ -782,6 +805,7 @@ QString AgentSession::latestSessionFile() const {
     if (entries.isEmpty()) return {};
 
     QString bestFile;
+    QString bestStatus;
     QDateTime bestUpdated;
     QDateTime bestMtime;
     const QString currentRoot = QDir::cleanPath(m_projectManager->projectRootPath());
@@ -799,8 +823,6 @@ QString AgentSession::latestSessionFile() const {
                 .compare(currentRoot, Qt::CaseInsensitive) != 0) {
             continue;
         }
-        const QString status = root.value(QStringLiteral("status")).toString();
-        if (status == QStringLiteral("completed")) continue;
 
         QDateTime updated = QDateTime::fromString(
                                 root.value(QStringLiteral("updated_at")).toString(), Qt::ISODate).toUTC();
@@ -808,9 +830,13 @@ QString AgentSession::latestSessionFile() const {
 
         if (bestFile.isEmpty() || updated > bestUpdated) {
             bestFile = info.absoluteFilePath();
+            bestStatus = root.value(QStringLiteral("status")).toString();
             bestUpdated = updated;
             bestMtime = mtime;
         }
+    }
+    if (bestFile.isEmpty() || bestStatus == QStringLiteral("completed")) {
+        return {};
     }
     return bestFile;
 }
@@ -1010,6 +1036,8 @@ bool AgentSession::resumeLatest() {
     m_lastVisibleReadRanges.clear();
     m_lastClippedReadLine.clear();
     m_lastHypothesisResetEventIndex = m_events.size();
+    m_forcePatchOrFinalStep = false;
+    m_forcePatchOrFinalReason.clear();
     m_forceFinalStep = false;
     m_finalStepRetryUsed = false;
     m_forceFinalReason.clear();
@@ -1055,23 +1083,31 @@ QString AgentSession::progressReport(const QString& reason) const {
 void AgentSession::enqueueNextStep() {
     if (!m_running) return;
     m_jsonContinuationAttempted = false;
-    if (!m_forceFinalStep && m_step >= m_maxSteps) {
+    if (!m_forceFinalStep && !m_forcePatchOrFinalStep && m_step >= m_maxSteps) {
         finish(false, progressReport(QString("Agent reached the %1-step limit before producing a final result.").arg(m_maxSteps)),
                QStringLiteral("paused"));
         return;
     }
     ++m_step;
-    if (m_forceFinalStep && m_step > m_maxSteps) {
+    if ((m_forceFinalStep || m_forcePatchOrFinalStep) && m_step > m_maxSteps) {
         m_maxSteps = m_step;
     }
 
     QString hypothesisResetHint;
-    if (!m_forceFinalStep && m_step < m_maxSteps && detectHypothesisStagnation()) {
+    if (!m_forceFinalStep && !m_forcePatchOrFinalStep && m_step < m_maxSteps && detectHypothesisStagnation()) {
         m_lastHypothesisResetEventIndex = m_events.size();
-        hypothesisResetHint = QStringLiteral(
-            "Your last three thoughts repeated the same hypothesis without confirming a root cause. "
-            "Discard that assumption now. Inspect any unread code paths mentioned in the goal (for example, the second action in a two-step bug), "
-            "and use search_text on raw shared state variable names (not only getter methods) to verify every read, write, and reset across files.");
+        if (m_accessMode == AgentTaskAccessMode::EditWithDiffApproval &&
+            m_changedFiles.isEmpty() && !m_readCoverage.isEmpty()) {
+            hypothesisResetHint = QStringLiteral(
+                "Your last three thoughts repeated the same implementation idea without calling apply_patch. "
+                "Stop searching and re-reading files. Call apply_patch NOW with the minimal change using the exact sha256 from KNOWN FILES, "
+                "or return final explaining the exact blocker.");
+        } else {
+            hypothesisResetHint = QStringLiteral(
+                "Your last three thoughts repeated the same hypothesis without confirming a root cause. "
+                "Discard that assumption now. Inspect any unread code paths mentioned in the goal (for example, the second action in a two-step bug), "
+                "and use search_text on raw shared state variable names (not only getter methods) to verify every read, write, and reset across files.");
+        }
         emit traceAppended(QString("Step %1: repeated hypothesis detected; injecting HYPOTHESIS RESET hint.").arg(m_step));
     }
 
@@ -1084,6 +1120,8 @@ void AgentSession::enqueueNextStep() {
     state.step = m_step;
     state.maxSteps = m_maxSteps;
     state.editMode = (m_accessMode == AgentTaskAccessMode::EditWithDiffApproval);
+    state.forcePatchOrFinalStep = m_forcePatchOrFinalStep;
+    state.forcePatchOrFinalReason = m_forcePatchOrFinalReason;
     state.forceFinalStep = m_forceFinalStep;
     state.forceFinalReason = m_forceFinalReason;
     state.hypothesisResetHint = hypothesisResetHint;
@@ -1119,11 +1157,14 @@ void AgentSession::enqueueNextStep() {
     task.temperatureOverride = qMin(cfg.temperature, 0.2);
     m_currentTaskId = m_taskQueue->enqueueTask(task);
     saveSession();
+    const QString modeNote = m_forceFinalStep
+                                 ? QStringLiteral(", final report only")
+                                 : (m_forcePatchOrFinalStep ? QStringLiteral(", patch or final only") : QString());
     emit traceAppended(QString("Step %1 queued (compaction level %2, %3 detailed events%4). Prompt ~%5 tokens; output limit %6.")
                            .arg(m_step)
                            .arg(agentContext.compactionLevel)
                            .arg(agentContext.maxDetailedEvents)
-                           .arg(m_forceFinalStep ? QStringLiteral(", final report only") : QString())
+                           .arg(modeNote)
                            .arg(prepared.estimatedPromptTokens)
                            .arg(task.maxOutputTokens));
 }
@@ -1176,6 +1217,8 @@ void AgentSession::recordInvalidResponse(const QString& actionLabel,
             return;
         }
         m_finalStepRetryUsed = true;
+        m_forcePatchOrFinalStep = false;
+        m_forcePatchOrFinalReason.clear();
         m_forceFinalStep = true;
         m_forceFinalReason = QStringLiteral("The final step did not return a valid final JSON action.");
     }
@@ -1284,6 +1327,8 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
         }
         m_invalidResponses = 0;
         m_loopWarnings = 0;
+        m_forcePatchOrFinalStep = false;
+        m_forcePatchOrFinalReason.clear();
         m_forceFinalStep = false;
         m_finalStepRetryUsed = false;
         m_forceFinalReason.clear();
@@ -1303,6 +1348,30 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
                progressReport(QStringLiteral("Stopped a repeated-action loop: ") + clip(signature, 500)),
                QStringLiteral("error"));
         return;
+    }
+
+    if (m_forcePatchOrFinalStep) {
+        m_forcePatchOrFinalStep = false;
+        m_forcePatchOrFinalReason.clear();
+        if (action != QStringLiteral("apply_patch")) {
+            const QString signature = actionSignature(action, arguments);
+            m_forceFinalStep = true;
+            m_forceFinalReason = QStringLiteral("Repeated search/read action ignored patch-or-final restriction (%1).")
+                                     .arg(clip(signature, 200));
+            if (!thought.isEmpty()) {
+                emit traceAppended(QString("Step %1 thought: %2").arg(m_step).arg(thought));
+            }
+            appendEvent({m_step,
+                         QStringLiteral("loop_warning"),
+                         arguments,
+                         QStringLiteral("Search/read action '%1' is disabled after repeated loop. Tools are now disabled — return a final report now.")
+                             .arg(action),
+                         false,
+                         QDateTime::currentDateTimeUtc(),
+                         thought});
+            QTimer::singleShot(0, this, &AgentSession::enqueueNextStep);
+            return;
+        }
     }
 
     if (action == QStringLiteral("apply_patch") && arguments.value(QStringLiteral("path")).toString().trimmed().isEmpty()) {
@@ -1336,6 +1405,24 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
             emit traceAppended(QString("Step %1 thought: %2").arg(m_step).arg(thought));
         }
         if (m_loopWarnings >= 2) {
+            const bool canForcePatchOrFinal =
+                m_accessMode == AgentTaskAccessMode::EditWithDiffApproval &&
+                m_changedFiles.isEmpty() &&
+                !m_readCoverage.isEmpty() &&
+                m_step < m_maxSteps;
+            if (canForcePatchOrFinal) {
+                m_forcePatchOrFinalStep = true;
+                m_forcePatchOrFinalReason = QStringLiteral("Repeated search/read loop detected (%1).").arg(clip(signature, 200));
+                appendEvent({m_step,
+                             QStringLiteral("loop_warning"),
+                             arguments,
+                             loopBlockMessage + QStringLiteral(" Repeated search/read loop detected; search and read tools are disabled for the next step — call apply_patch now or return final."),
+                             false,
+                             QDateTime::currentDateTimeUtc(),
+                             thought});
+                QTimer::singleShot(0, this, &AgentSession::enqueueNextStep);
+                return;
+            }
             m_forceFinalStep = true;
             m_forceFinalReason = QStringLiteral("Repeated action loop detected (%1).").arg(clip(signature, 200));
             appendEvent({m_step,
@@ -1504,6 +1591,8 @@ void AgentSession::finish(bool success, const QString& message, const QString& s
     m_currentTaskId.clear();
     m_pendingToolRequestId.clear();
     m_pendingThought.clear();
+    m_forcePatchOrFinalStep = false;
+    m_forcePatchOrFinalReason.clear();
     m_forceFinalStep = false;
     m_finalStepRetryUsed = false;
     m_forceFinalReason.clear();
@@ -1552,12 +1641,18 @@ QString AgentSession::displayState() const {
         const int first = qMax(0, m_events.size() - 12);
         for (int i = first; i < m_events.size(); ++i) {
             const auto& event = m_events[i];
-            lines.append(QString("%1. %2 %3 -> %4\n%5")
+            const QString mark = event.success
+                                     ? QString::fromUtf8("\xE2\x9C\x93")  // ✓
+                                     : (event.action == QStringLiteral("loop_warning")
+                                            ? QString::fromUtf8("\xE2\x9A\xA0")  // ⚠
+                                            : QString::fromUtf8("\xE2\x9C\x97")); // ✗
+            lines.append(QString("%1. %2 %3 %4 -> %5\n%6")
                              .arg(event.step)
-                             .arg(event.action)
-                             .arg(event.success ? QStringLiteral("ok") : QStringLiteral("error"))
-                             .arg(compactActionArguments(event.arguments))
-                             .arg(clip(event.result, 500)));
+                             .arg(mark,
+                                  event.action,
+                                  event.success ? QStringLiteral("ok") : QStringLiteral("error"),
+                                  compactActionArguments(event.arguments),
+                                  clip(event.result, 500)));
         }
     }
     return lines.join(QStringLiteral("\n\n"));
