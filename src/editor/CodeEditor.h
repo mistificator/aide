@@ -5,6 +5,7 @@
 #include <QVector>
 #include "../syntax/ColorScheme.h"
 #include "../core/ConfigManager.h"
+#include "../core/SkillRegistry.h"
 
 class QWidget;
 class QLabel;
@@ -16,6 +17,9 @@ enum class AiEditAction {
     AddDocumentation, GenerateUnitTests, CompleteCode, CustomPrompt
 };
 
+QString aiEditActionKey(AiEditAction action);
+QString aiEditActionLabel(AiEditAction action, ProjectMode projectMode);
+
 class CodeEditor : public QPlainTextEdit {
     Q_OBJECT
 public:
@@ -24,6 +28,7 @@ public:
     bool loadFile(const QString& filePath);
     bool saveFile();
     bool saveFileAs(const QString& newFilePath);
+    void setFilePathAfterRename(const QString& newFilePath);
     void replaceContentUnsaved(const QString& newContent);
 
     QString filePath() const { return m_filePath; }
@@ -33,6 +38,10 @@ public:
     void applyColorScheme(const ColorScheme& scheme);
     void setSyntaxLanguage(const QString& langId);
     QString syntaxLanguage() const;
+
+    void setProjectMode(ProjectMode mode) { m_projectMode = mode; }
+    ProjectMode projectMode() const { return m_projectMode; }
+    void setAvailableSkills(const QVector<SkillDefinition>& skills) { m_availableSkills = skills; }
 
     void triggerAiAction(AiEditAction action);
     void triggerCustomPromptWithText(const QString& initialPromptText);
@@ -53,14 +62,14 @@ public:
     void beginAiStreamEdit();
     void beginAiStreamContinueEdit();
     void appendAiStreamChunk(const QString& chunk);
-    void finishAiStreamEdit();
+    void finishAiStreamEdit(const QString& resultText);
     void cancelAndRollbackAiEdit();
 
     void lineNumberAreaPaintEvent(QPaintEvent* event);
     int lineNumberAreaWidth() const;
 
 signals:
-    void aiActionRequested(CodeEditor* editor, AiEditAction action, const QString& selectedText, const QString& customInstruction);
+    void aiActionRequested(CodeEditor* editor, AiEditAction action, const QString& selectedText, const QString& customInstruction, const QStringList& selectedSkillNames);
     void aiContinueRequested(CodeEditor* editor, const QString& followUpInstruction, bool seamlessAppend);
     void cancelAiRequested(CodeEditor* editor);
     void diffRequested(CodeEditor* editor);
@@ -84,6 +93,8 @@ private:
     QWidget* m_lineNumberArea = nullptr;
     LexicalHighlighter* m_highlighter = nullptr;
     ColorScheme m_scheme;
+    ProjectMode m_projectMode = ProjectMode::Code;
+    QVector<SkillDefinition> m_availableSkills;
 
     QWidget* m_busyBanner = nullptr;
     QLabel* m_busyLabel = nullptr;

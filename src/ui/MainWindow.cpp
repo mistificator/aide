@@ -4,60 +4,54 @@
 #include "ContextInspectorDock.h"
 #include "AiPreferencesDialog.h"
 #include "EditorPreferencesDialog.h"
-#include "RecursiveSummaryDialog.h"
 #include "AiDebugConsoleDock.h"
 #include "AiTaskQueueDock.h"
+#include "AgentDock.h"
 #include "DiffViewerDialog.h"
-#include "MarkdownRenderer.h"
 #include "PromptHistoryDock.h"
-#include "ProjectPromptResultDialog.h"
 #include "../core/ConfigManager.h"
 #include "../core/ProjectManager.h"
+#include "../core/SkillRegistry.h"
+#include "../core/SystemProxyManager.h"
 #include "../editor/EditorTabWidget.h"
 #include "../ai/AiProvider.h"
 #include "../ai/AiTaskQueue.h"
 #include "../ai/SummaryWorker.h"
+#include "../agent/AgentSession.h"
+#include "../agent/WorkspaceTools.h"
 #include "../syntax/ThemeAndSyntaxDownloader.h"
-#include "../core/SystemProxyManager.h"
 
-#include <QComboBox>
-#include <QPlainTextEdit>
-#include <QDialogButtonBox>
-#include <QMenuBar>
-#include <QStatusBar>
-#include <QTreeView>
-#include <QFileSystemModel>
-#include <QFileDialog>
-#include <QInputDialog>
-#include <QMessageBox>
-#include <QProgressDialog>
+#include <QApplication>
 #include <QCloseEvent>
+#include <QComboBox>
+#include <QDialog>
+#include <QDir>
 #include <QDragEnterEvent>
 #include <QDropEvent>
-#include <QMimeData>
-#include <QUrl>
-#include <QStackedWidget>
-#include <QLabel>
-#include <QDir>
-#include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
-#include <QDialog>
-#include <QVBoxLayout>
+#include <QFileSystemModel>
 #include <QHBoxLayout>
-#include <QLineEdit>
-#include <QPushButton>
-#include <QTextEdit>
 #include <QHeaderView>
-#include <QApplication>
-#include <QSplitter>
-#include <QGroupBox>
-#include <QFormLayout>
-#include <QSpinBox>
-#include <QCheckBox>
-#include <QToolBar>
+#include <QInputDialog>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMenu>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QMimeData>
+#include <QPlainTextEdit>
+#include <QProgressDialog>
+#include <QPushButton>
+#include <QSignalBlocker>
+#include <QStackedWidget>
+#include <QStatusBar>
+#include <QTextEdit>
 #include <QTimer>
-#include <QPainter>
-#include <QRadialGradient>
+#include <QToolBar>
+#include <QTreeView>
+#include <QUrl>
+#include <QVBoxLayout>
 #include <algorithm>
 
 class ProjectTreeModel : public QFileSystemModel {
@@ -193,6 +187,7 @@ public:
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent),
     m_projectMgr(new ProjectManager(this)),
+    m_skillRegistry(new SkillRegistry(this)),
     m_aiProvider(new AiProvider(this)),
     m_taskQueue(new AiTaskQueue(m_aiProvider, this)),
     m_summaryWorker(new SummaryWorker(m_projectMgr, m_taskQueue, this)),
@@ -203,6 +198,8 @@ MainWindow::MainWindow(QWidget* parent)
     setAcceptDrops(true);
 
     setupUiAndDocks();
+    m_workspaceTools = new WorkspaceTools(m_projectMgr, m_tabWidget, this);
+    m_agentSession = new AgentSession(m_projectMgr, m_taskQueue, m_workspaceTools, this);
     setupMenus();
     setupConnections();
 
@@ -314,9 +311,23 @@ void MainWindow::setupUiAndDocks() {
     filterRow->addWidget(filterLbl);
     filterRow->addWidget(m_projectFilterCombo, 1);
 
+    auto* modeRow = new QHBoxLayout();
+    modeRow->setContentsMargins(0, 2, 0, 0);
+    auto* modeLbl = new QLabel("AI Mode:", pathHeaderBox);
+    modeLbl->setStyleSheet("color: #888899; font-size: 10px; font-weight: bold; border: none; background: transparent;");
+    m_projectModeCombo = new QComboBox(pathHeaderBox);
+    m_projectModeCombo->addItem("Code", static_cast<int>(ProjectMode::Code));
+    m_projectModeCombo->addItem("Documents / Book", static_cast<int>(ProjectMode::Documents));
+    m_projectModeCombo->setToolTip(
+        "Project-wide AI action labels and prompt templates. Stored in the root .aide file. Existing summaries are preserved.");
+    m_projectModeCombo->setEnabled(false);
+    modeRow->addWidget(modeLbl);
+    modeRow->addWidget(m_projectModeCombo, 1);
+
     pathHeaderLay->addWidget(pathTitleLbl);
     pathHeaderLay->addWidget(m_projectPathLabel);
     pathHeaderLay->addLayout(filterRow);
+    pathHeaderLay->addLayout(modeRow);
 
     m_projectTree = new QTreeView(projExplorerPage);
     m_projectTree->setUniformRowHeights(true);
@@ -381,6 +392,12 @@ void MainWindow::setupUiAndDocks() {
     m_promptHistoryDock->setObjectName("PromptHistoryDock");
     addDockWidget(Qt::RightDockWidgetArea, m_promptHistoryDock);
     tabifyDockWidget(m_inspectorDock, m_promptHistoryDock);
+
+    m_agentDock = new AgentDock(this);
+    m_agentDock->setObjectName("AgentDock");
+    addDockWidget(Qt::RightDockWidgetArea, m_agentDock);
+    tabifyDockWidget(m_promptHistoryDock, m_agentDock);
+    m_agentDock->hide();
     m_inspectorDock->raise();
 
     // Док 3: AI Task Queue
@@ -444,7 +461,7 @@ void MainWindow::setupMenus() {
     fileMenu->addSeparator();
     fileMenu->addAction("Save", QKeySequence::Save, m_tabWidget, &EditorTabWidget::saveCurrentDocument);
     fileMenu->addAction("Save As...", QKeySequence::SaveAs, m_tabWidget, &EditorTabWidget::saveCurrentDocumentAs);
-    fileMenu->addAction("Save All", QKeySequence("Ctrl+Shift+S"), m_tabWidget, &EditorTabWidget::saveAllDocuments);
+    fileMenu->addAction("Save All", QKeySequence("Ctrl+Alt+S"), m_tabWidget, &EditorTabWidget::saveAllDocuments);
     fileMenu->addAction("Save Project (.aide)", this, [this]() {
         if (m_projectMgr->saveProjectFile()) statusBar()->showMessage("Project and subprojects (.aide) saved.", 3000);
     });
@@ -513,6 +530,7 @@ void MainWindow::setupMenus() {
     viewMenu->addAction(m_projectDock->toggleViewAction());
     viewMenu->addAction(m_inspectorDock->toggleViewAction());
     viewMenu->addAction(m_promptHistoryDock->toggleViewAction());
+    viewMenu->addAction(m_agentDock->toggleViewAction());
     viewMenu->addAction(m_taskQueueDock->toggleViewAction());
     viewMenu->addAction(m_debugConsoleDock->toggleViewAction());
     viewMenu->addSeparator();
@@ -609,6 +627,14 @@ void MainWindow::setupMenus() {
 
     // 4.2. Project
     QMenuCompat* projectAiMenu = static_cast<QMenuCompat *>(aiMenu->addMenu("&Project"));
+    m_actAgentSession = projectAiMenu->addAction(
+        AppIcon::actionIcon(AppIcon::ActionIcon::AgentTaskWizard),
+        "Agent Session (Auto Context)...",
+        QKeySequence("Ctrl+Shift+A"),
+        this,
+        [this]() { onAgentStart({}, {}); });
+    m_actAgentSession->setToolTip("Task Wizard with guided workflows, scoped project tools, session memory and diff-approved patches");
+
     m_actProjCustomPrompt = projectAiMenu->addAction(
         AppIcon::actionIcon(AppIcon::ActionIcon::ProjectCustomPrompt),
         "Custom Prompt...",
@@ -616,6 +642,17 @@ void MainWindow::setupMenus() {
         this,
         [this]() { onProjectCustomPrompt(); });
     m_actProjCustomPrompt->setToolTip("Project Custom Prompt... (Ctrl+Shift+P)");
+
+    m_actGitReview = projectAiMenu->addAction(
+        AppIcon::actionIcon(AppIcon::ActionIcon::ProjectCustomPrompt),
+        "Review Git Changes...",
+        this,
+        [this]() { onGitReview(); });
+    m_actGitReview->setToolTip("Read-only AI review of uncommitted changes, the last commit, or two selected commits");
+    m_actGitReview->setEnabled(false);
+    connect(projectAiMenu, &QMenu::aboutToShow, this, [this]() {
+        updateAiActionsState();
+    });
 
     projectAiMenu->addSeparator();
     m_actProjSummaryRebuild = projectAiMenu->addAction(
@@ -649,6 +686,7 @@ void MainWindow::setupMenus() {
     m_aiToolBar->addWidget(m_toolbarProfileCombo);
     m_aiToolBar->addSeparator();
 
+    m_aiToolBar->addAction(m_actAgentSession);
     m_aiToolBar->addAction(m_actProjCustomPrompt);
     m_aiToolBar->addAction(m_actProjSummaryRebuild);
     m_aiToolBar->addAction(m_actProjRecursiveSummary);
@@ -698,6 +736,54 @@ void MainWindow::setupMenus() {
 }
 
 void MainWindow::setupConnections() {
+    connect(m_skillRegistry, &SkillRegistry::skillsChanged, this, [this]() {
+        m_tabWidget->setAvailableSkills(m_skillRegistry->skills());
+    });
+    m_tabWidget->setAvailableSkills(m_skillRegistry->skills());
+    connect(m_projectMgr, &ProjectManager::projectLoaded, m_skillRegistry, &SkillRegistry::setProjectRootPath);
+    connect(m_agentDock, &AgentDock::startRequested, this, [this]() { onAgentStart({}, {}); });
+    connect(m_agentDock, &AgentDock::resumeRequested, this, &MainWindow::onAgentResume);
+    connect(m_agentDock, &AgentDock::cancelRequested, m_agentSession, &AgentSession::cancel);
+    connect(m_agentDock, &AgentDock::openResultRequested, this, &MainWindow::onAgentOpenResult);
+    connect(m_agentSession, &AgentSession::traceAppended, m_agentDock, &AgentDock::appendTrace);
+    connect(m_agentSession, &AgentSession::stateChanged, this, [this]() {
+        m_agentDock->setStateText(m_agentSession->displayState());
+        m_agentDock->setStepProgress(m_agentSession->currentStep(), m_agentSession->maxSteps());
+    });
+    connect(m_agentSession, &AgentSession::runningChanged, this, [this](bool running) {
+        if (!running && ConfigManager::instance().aiBehavior().autoSummaryMode != AutoSummaryMode::None) {
+            for (int i = 0; i < m_tabWidget->count(); ++i) {
+                if (auto* ed = m_tabWidget->editorAt(i); ed && !ed->filePath().isEmpty()) {
+                    m_summaryWorker->checkAndScheduleFileSummary(ed->filePath(), ed->toPlainText().toUtf8());
+                }
+            }
+        }
+        m_taskQueue->setBackgroundTasksPaused(running);
+        m_summaryWorker->setAgentSessionRunning(running);
+        refreshAgentSessionUi();
+    });
+    connect(m_agentSession, &AgentSession::finished, this, &MainWindow::onAgentFinished);
+    connect(m_projectMgr, &ProjectManager::projectClosed, this, [this]() {
+        m_skillRegistry->setProjectRootPath({});
+        m_agentDock->clearSessionView();
+        refreshAgentSessionUi();
+    });
+
+    connect(m_projectModeCombo, &QComboBox::currentIndexChanged, this, [this](int index) {
+        if (index < 0 || !m_projectMgr->hasOpenProject()) return;
+        const auto mode = static_cast<ProjectMode>(m_projectModeCombo->itemData(index).toInt());
+        m_projectMgr->setProjectMode(mode);
+        statusBar()->showMessage(
+            mode == ProjectMode::Documents
+                ? QStringLiteral("Project AI mode: Documents / Book (saved in root .aide)")
+                : QStringLiteral("Project AI mode: Code (saved in root .aide)"),
+            4000);
+    });
+    connect(m_projectMgr, &ProjectManager::projectModeChanged, this, [this](ProjectMode) {
+        updateProjectModeUi();
+        updateAiActionsState();
+    });
+
     connect(m_projectTree, &QTreeView::doubleClicked, this, [this](const QModelIndex& idx) {
         if (!m_fsModel->isDir(idx)) {
             m_tabWidget->openFile(m_fsModel->filePath(idx));
@@ -769,8 +855,7 @@ void MainWindow::setupConnections() {
                 m_inspectorDock->resetLiveSummary(oldRelPath, false);
                 const QString oldAbsPath = m_projectMgr->toAbsolutePath(oldRelPath);
                 if (auto* ed = m_tabWidget->findEditorByPath(oldAbsPath)) {
-                    ed->loadFile(newAbsPath);
-                    m_tabWidget->refreshEditorModeBar(ed);
+                    m_tabWidget->handleFileRenamed(ed, newAbsPath);
                     if (m_tabWidget->currentEditor() == ed) {
                         m_inspectorDock->setActiveFile(newAbsPath);
                     }
@@ -782,9 +867,14 @@ void MainWindow::setupConnections() {
                 }
             });
     connect(m_projectMgr, &ProjectManager::projectLoaded, this, [this](const QString&) {
+        updateProjectModeUi();
+        refreshGitAvailability();
         updateAiActionsState();
+        refreshAgentSessionUi();
     });
     connect(m_projectMgr, &ProjectManager::projectClosed, this, [this]() {
+        m_gitRepositoryAvailable = false;
+        updateProjectModeUi();
         updateAiActionsState();
     });
     connect(m_tabWidget, &EditorTabWidget::documentSaved, this, [this](const QString&, const QByteArray&) {
@@ -792,12 +882,17 @@ void MainWindow::setupConnections() {
     });
 
     connect(m_taskQueue, &AiTaskQueue::queueStatusChanged, this, [this](int high, int low, bool busy) {
+        const QList<AiTask> foreground = m_taskQueue->highQueueTasks();
+        const int agents = static_cast<int>(std::count_if(foreground.begin(), foreground.end(), [](const AiTask& task) {
+            return task.priority == TaskPriority::Medium_AgentStep;
+        }));
+        const int users = high - agents;
         if (!busy && high == 0 && low == 0) {
             m_queueStatusBtn->setText("AI: Idle");
         } else if (!m_taskQueue->isLlmConnected() && !busy) {
-            m_queueStatusBtn->setText(QString("AI: Waiting for LLM (User: %1 | Bg: %2)").arg(high).arg(low));
+            m_queueStatusBtn->setText(QString("AI: Waiting for LLM (User: %1 | Agent: %2 | Bg: %3)").arg(users).arg(agents).arg(low));
         } else {
-            m_queueStatusBtn->setText(QString("AI: Busy (User: %1 | Background: %2)").arg(high).arg(low));
+            m_queueStatusBtn->setText(QString("AI: Busy (User: %1 | Agent: %2 | Background: %3)").arg(users).arg(agents).arg(low));
         }
     });
 
@@ -829,6 +924,14 @@ void MainWindow::setupConnections() {
     connect(m_promptHistoryDock, &PromptHistoryDock::useProjectPromptRequested, this, [this](const QString& promptText) {
         onProjectCustomPrompt(promptText);
     });
+    connect(m_promptHistoryDock, &PromptHistoryDock::useAgentPromptRequested, this, [this](const QString& promptText) {
+        if (!m_projectMgr->hasOpenProject()) {
+            QMessageBox::information(this, QStringLiteral("AI Agent"),
+                                     QStringLiteral("Please open a project folder first to start an agent task."));
+            return;
+        }
+        onAgentStart(promptText, {});
+    });
 
     connect(m_projectFilterCombo, &QComboBox::currentIndexChanged, this, [this](int idx) {
         bool filterOnly = m_projectFilterCombo->itemData(idx).toBool();
@@ -858,6 +961,7 @@ void MainWindow::setupConnections() {
     });
 
     connect(m_aiProvider, &AiProvider::modelsFetched, this, &MainWindow::onModelsFetchedForStatus);
+    connect(m_aiProvider, &AiProvider::modelContextDetected, this, &MainWindow::onModelContextDetected);
 
     connect(&LocalLlmProcessManager::instance(), &LocalLlmProcessManager::debugLog,
             m_debugConsoleDock, &AiDebugConsoleDock::appendLog);
@@ -893,278 +997,6 @@ void MainWindow::revealProjectFileInTree(const QString& relFilePath) {
             m_projectTree->scrollTo(idx, QAbstractItemView::PositionAtCenter);
         }
     });
-}
-
-QIcon MainWindow::createStatusLampIcon(const QColor& fillColor, const QColor& glowColor) {
-    QIcon icon;
-    for (int sz : {14, 16, 20}) {
-        QPixmap px(sz, sz);
-        px.fill(Qt::transparent);
-        QPainter p(&px);
-        p.setRenderHint(QPainter::Antialiasing, true);
-
-        const QPointF center(sz * 0.5, sz * 0.5);
-        const double radius = sz * 0.34;
-
-        // Внешнее свечение лампы
-        QRadialGradient glow(center, sz * 0.48);
-        QColor g0 = glowColor;
-        g0.setAlpha(150);
-        QColor g1 = glowColor;
-        g1.setAlpha(0);
-        glow.setColorAt(0.0, g0);
-        glow.setColorAt(1.0, g1);
-        p.setPen(Qt::NoPen);
-        p.setBrush(glow);
-        p.drawEllipse(center, sz * 0.48, sz * 0.48);
-
-        // Основной корпус лампы с бликом
-        QRadialGradient lampGrad(QPointF(center.x() - radius * 0.3, center.y() - radius * 0.3), radius * 1.3);
-        lampGrad.setColorAt(0.0, fillColor.lighter(135));
-        lampGrad.setColorAt(0.7, fillColor);
-        lampGrad.setColorAt(1.0, fillColor.darker(130));
-
-        p.setPen(QPen(QColor(25, 26, 36, 200), 1.0));
-        p.setBrush(lampGrad);
-        p.drawEllipse(center, radius, radius);
-
-        icon.addPixmap(px);
-    }
-    return icon;
-}
-
-void MainWindow::setLlmConnectionState(LlmConnectionState state,
-                                       const QString& statusText,
-                                       const QString& toolTipText) {
-    m_llmConnState = state;
-    if (!m_llmConnStatusBtn) return;
-
-    static const QIcon grayLamp   = createStatusLampIcon(QColor("#7c7f93"), QColor("#6272a4"));
-    static const QIcon yellowLamp = createStatusLampIcon(QColor("#f1fa8c"), QColor("#ffb86c"));
-    static const QIcon greenLamp  = createStatusLampIcon(QColor("#50fa7b"), QColor("#50fa7b"));
-
-    const auto& cfg = ConfigManager::instance().aiConfig();
-    if (state == LlmConnectionState::Connected) {
-        m_llmConnStatusBtn->setIcon(greenLamp);
-        m_llmConnStatusBtn->setStyleSheet("QPushButton { color: #50fa7b; font-weight: bold; }");
-        m_llmConnStatusBtn->setText(statusText.isEmpty() ? "LLM: Connected" : statusText);
-        m_llmConnStatusBtn->setToolTip(
-            toolTipText.isEmpty()
-                ? QString("Connected to LLM (%1 — %2)\nClick to re-test connection.")
-                      .arg(cfg.profileName, cfg.endpointUrl)
-                : toolTipText);
-    } else if (state == LlmConnectionState::Connecting) {
-        m_llmConnStatusBtn->setIcon(yellowLamp);
-        m_llmConnStatusBtn->setStyleSheet("QPushButton { color: #f1fa8c; font-weight: bold; }");
-        m_llmConnStatusBtn->setText(statusText.isEmpty() ? "LLM: Connecting..." : statusText);
-        m_llmConnStatusBtn->setToolTip(
-            toolTipText.isEmpty()
-                ? QString("Testing connection / waiting for LLM port (%1 — %2)...\n"
-                          "Task queue is paused until connection turns green.")
-                      .arg(cfg.profileName, cfg.endpointUrl)
-                : toolTipText);
-    } else {
-        m_llmConnStatusBtn->setIcon(grayLamp);
-        m_llmConnStatusBtn->setStyleSheet("QPushButton { color: #888899; }");
-        m_llmConnStatusBtn->setText(statusText.isEmpty() ? "LLM: Disconnected" : statusText);
-        m_llmConnStatusBtn->setToolTip(
-            toolTipText.isEmpty()
-                ? QString("No connection to LLM (%1 — %2).\n"
-                          "Task queue is paused. Click to retry Test / Fetch.")
-                      .arg(cfg.profileName, cfg.endpointUrl)
-                : toolTipText);
-    }
-}
-
-void MainWindow::refreshProfileSelectors() {
-    m_updatingProfileCombos = true;
-    const auto profiles = ConfigManager::instance().aiProfiles();
-    const QString activeName = ConfigManager::instance().activeAiProfileName();
-
-    auto populateCombo = [&](QComboBox* combo) {
-        if (!combo) return;
-        combo->blockSignals(true);
-        combo->clear();
-        int activeIdx = 0;
-        for (int i = 0; i < profiles.size(); ++i) {
-            combo->addItem(profiles[i].profileName, profiles[i].profileName);
-            if (profiles[i].profileName == activeName) {
-                activeIdx = i;
-            }
-        }
-        combo->setCurrentIndex(activeIdx);
-        combo->blockSignals(false);
-    };
-
-    populateCombo(m_toolbarProfileCombo);
-    populateCombo(m_statusProfileCombo);
-    m_updatingProfileCombos = false;
-}
-
-void MainWindow::onQuickProfileSelected(int index) {
-    if (m_updatingProfileCombos || index < 0) return;
-
-    auto* senderCombo = qobject_cast<QComboBox*>(sender());
-    if (!senderCombo) return;
-
-    const QString selectedProfileName = senderCombo->itemData(index).toString().trimmed();
-    if (selectedProfileName.isEmpty()) return;
-
-    auto& cfgMgr = ConfigManager::instance();
-    if (cfgMgr.activeAiProfileName() == selectedProfileName) return;
-
-    cfgMgr.setActiveAiProfile(selectedProfileName);
-    refreshProfileSelectors();
-
-    // Если включён автозапуск локальной LLM — останавливаем процесс старого профиля и запускаем новый
-    if (cfgMgr.aiBehavior().autoStartLocalExecutable) {
-        LocalLlmProcessManager::instance().syncWithProfile(cfgMgr.aiConfig(), true);
-    }
-
-    // Автоматически запускаем Test / Fetch для нового профиля (очередь ждёт зелёной лампы)
-    startLlmConnectionCheck(true);
-
-    m_inspectorDock->refreshDisplay();
-    statusBar()->showMessage(QString("Switched AI Profile to '%1' — testing connection...").arg(selectedProfileName), 4000);
-}
-
-void MainWindow::startLlmConnectionCheck(bool allowLocalStartupRetries) {
-    m_llmConnectRetryTimer.stop();
-
-    // Пока соединение не подтверждено, очередь не должна молотить вхолостую
-    m_taskQueue->setLlmConnected(false);
-
-    const auto cfg = ConfigManager::instance().aiConfig();
-    auto& procMgr = LocalLlmProcessManager::instance();
-
-    const bool hasLocalExec = cfg.useLocalExecutable && !cfg.localExecutablePath.trimmed().isEmpty();
-    const bool localStartingOrRunning = hasLocalExec &&
-                                        (allowLocalStartupRetries ||
-                                         procMgr.isTransitioning() ||
-                                         procMgr.isExecutableRunning(cfg.localExecutablePath));
-
-    // Локальная LLM может долго загружать веса в память (до ~90-120 секунд) до открытия HTTP-порта
-    m_llmConnectRetriesLeft = localStartingOrRunning ? 60 : 0;
-
-    if (procMgr.transitionState() == LocalLlmProcessManager::TransitionState::Stopping) {
-        setLlmConnectionState(LlmConnectionState::Disconnected, "LLM: Stopping...");
-        return;
-    }
-
-    if (procMgr.transitionState() == LocalLlmProcessManager::TransitionState::Starting ||
-        procMgr.transitionState() == LocalLlmProcessManager::TransitionState::Restarting) {
-        setLlmConnectionState(LlmConnectionState::Connecting, "LLM: Starting Local Process...");
-        m_llmConnectRetryTimer.start(1500);
-        return;
-    }
-
-    setLlmConnectionState(LlmConnectionState::Connecting, "LLM: Connecting...");
-    probeLlmConnectionNow();
-}
-
-void MainWindow::probeLlmConnectionNow() {
-    m_llmConnectRetryTimer.stop();
-    const auto cfg = ConfigManager::instance().aiConfig();
-
-    if (cfg.endpointUrl.trimmed().isEmpty()) {
-        setLlmConnectionState(LlmConnectionState::Disconnected, "LLM: Disconnected");
-        m_taskQueue->setLlmConnected(false);
-        return;
-    }
-
-    setLlmConnectionState(LlmConnectionState::Connecting, "LLM: Connecting...");
-    m_aiProvider->fetchAvailableModels(cfg);
-}
-
-void MainWindow::onModelsFetchedForStatus(const QStringList& models) {
-    if (!models.isEmpty()) {
-        m_llmConnectRetryTimer.stop();
-        m_llmConnectRetriesLeft = 0;
-
-        const auto cfg = ConfigManager::instance().aiConfig();
-        QString labelModel = cfg.modelName.trimmed();
-        if (labelModel.isEmpty()) {
-            labelModel = models.first();
-        }
-        if (labelModel.length() > 24) {
-            labelModel = labelModel.left(22) + "..";
-        }
-
-        setLlmConnectionState(
-            LlmConnectionState::Connected,
-            QString("LLM: Connected (%1)").arg(labelModel),
-            QString("Connected to %1 (%2)\nAvailable models: %3\nActive model: %4\nClick to re-test connection.")
-                .arg(cfg.profileName, cfg.endpointUrl)
-                .arg(models.size())
-                .arg(cfg.modelName.isEmpty() ? models.first() : cfg.modelName));
-
-        // Зелёная лампа — разрешаем очереди обрабатывать задачи
-        m_taskQueue->setLlmConnected(true);
-        return;
-    }
-
-    // Если список моделей пуст (порт ещё не отвечает или ошибка соединения):
-    // проверяем, не загружается ли сейчас локальный исполняемый файл LLM
-    const auto cfg = ConfigManager::instance().aiConfig();
-    auto& procMgr = LocalLlmProcessManager::instance();
-    const bool localAlive = cfg.useLocalExecutable &&
-                            !cfg.localExecutablePath.trimmed().isEmpty() &&
-                            (procMgr.isTransitioning() || procMgr.isExecutableRunning(cfg.localExecutablePath));
-
-    if (m_llmConnectRetriesLeft > 0 && localAlive) {
-        --m_llmConnectRetriesLeft;
-        setLlmConnectionState(
-            LlmConnectionState::Connecting,
-            "LLM: Waiting for local port...",
-            QString("Local LLM process is running, waiting for HTTP server (%1) to become ready...\n"
-                    "Remaining automatic retries: %2")
-                .arg(cfg.endpointUrl)
-                .arg(m_llmConnectRetriesLeft));
-        m_llmConnectRetryTimer.start(2000);
-        return;
-    }
-
-    m_llmConnectRetryTimer.stop();
-    m_llmConnectRetriesLeft = 0;
-    m_taskQueue->setLlmConnected(false);
-    setLlmConnectionState(LlmConnectionState::Disconnected, "LLM: Disconnected");
-}
-
-void MainWindow::onLocalLlmProcessStateChanged() {
-    auto& procMgr = LocalLlmProcessManager::instance();
-    const auto tState = procMgr.transitionState();
-    const auto cfg = ConfigManager::instance().aiConfig();
-
-    if (tState == LocalLlmProcessManager::TransitionState::Starting ||
-        tState == LocalLlmProcessManager::TransitionState::Restarting) {
-        m_llmConnectRetryTimer.stop();
-        m_taskQueue->setLlmConnected(false);
-        m_llmConnectRetriesLeft = 60;
-        setLlmConnectionState(LlmConnectionState::Connecting, "LLM: Starting Local Process...");
-        return;
-    }
-
-    if (tState == LocalLlmProcessManager::TransitionState::Stopping) {
-        m_llmConnectRetryTimer.stop();
-        m_llmConnectRetriesLeft = 0;
-        m_taskQueue->setLlmConnected(false);
-        setLlmConnectionState(LlmConnectionState::Disconnected, "LLM: Stopping...");
-        return;
-    }
-
-    // Переход завершён (Idle): проверяем, запущен ли процесс
-    if (cfg.useLocalExecutable && !cfg.localExecutablePath.trimmed().isEmpty()) {
-        if (procMgr.isExecutableRunning(cfg.localExecutablePath)) {
-            if (m_llmConnState != LlmConnectionState::Connected) {
-                startLlmConnectionCheck(true);
-            }
-        } else {
-            m_llmConnectRetryTimer.stop();
-            m_llmConnectRetriesLeft = 0;
-            m_taskQueue->setLlmConnected(false);
-            setLlmConnectionState(LlmConnectionState::Disconnected, "LLM: Disconnected");
-        }
-    }
 }
 
 void MainWindow::onProjectSearchTextChanged(const QString& text) {
@@ -1281,792 +1113,6 @@ void MainWindow::onExportProjectWiki() {
         m_tabWidget->openFile(rootReadmePath);
         updateCentralViewState();
     }
-}
-
-void MainWindow::rebuildSingleFileSummary(const QString& filePath,
-                                          bool checkLimits,
-                                          int maxTokensOverride,
-                                          int ctxWindowOverride) {
-    if (filePath.isEmpty()) return;
-    QByteArray content;
-    if (auto* ed = m_tabWidget->findEditorByPath(filePath)) {
-        content = ed->toPlainText().toUtf8();
-    } else {
-        QFile f(filePath);
-        if (!f.open(QIODevice::ReadOnly)) return;
-        content = f.readAll();
-    }
-    if (content.trimmed().isEmpty()) return;
-
-    const auto& cfg = ConfigManager::instance().aiConfig();
-    int maxTokens = maxTokensOverride > 0 ? maxTokensOverride : cfg.maxOutputSummaryTokens;
-    int ctxWindow = ctxWindowOverride > 0 ? ctxWindowOverride : cfg.contextWindow;
-
-    if (checkLimits) {
-        QString relPath = m_projectMgr->toRelativePath(filePath);
-        QString ownerSub = m_projectMgr->owningProjectRelPathForFile(filePath);
-        QString sysPrompt = m_projectMgr->projectSystemPrompt(ownerSub);
-        QString userPrompt = ConfigManager::instance().promptTemplate("FileSummary")
-                             + QString("\n\nFile: %1\n\n%2").arg(relPath, QString::fromUtf8(content));
-        if (!verifyAndAdjustContextLimits("Rebuild File Summary (" + relPath + ")",
-                                          sysPrompt,
-                                          userPrompt,
-                                          qMax(512, maxTokens),
-                                          true,
-                                          maxTokens,
-                                          ctxWindow)) {
-            return;
-        }
-    }
-
-    m_summaryWorker->forceRebuildFileSummary(filePath, content, maxTokens, ctxWindow);
-}
-
-int MainWindow::enqueueBatchFilesWithProgress(const QStringList& files,
-                                              const QString& titlePrefix,
-                                              int* outMaxTokens,
-                                              int* outCtxWindow) {
-    if (files.isEmpty()) return 0;
-
-    QProgressDialog progress(
-        QString("Reading %1 selected file(s)...").arg(files.size()),
-        "Cancel",
-        0,
-        files.size(),
-        this);
-    progress.setWindowTitle(titlePrefix);
-    progress.setWindowModality(Qt::WindowModal);
-    progress.setMinimumDuration(200);
-    progress.setMinimumWidth(420);
-
-    const auto openBuffers = collectOpenEditorBuffers();
-    QVector<BatchFileSummaryItem> batchItems;
-    batchItems.reserve(files.size());
-
-    QString largestPath;
-    QByteArray largestContent;
-
-    for (int i = 0; i < files.size(); ++i) {
-        if ((i % 15) == 0 || i + 1 == files.size()) {
-            progress.setValue(i);
-            progress.setLabelText(
-                QString("Reading project files (%1 / %2)...\n%3")
-                    .arg(i + 1)
-                    .arg(files.size())
-                    .arg(m_projectMgr->toRelativePath(files[i])));
-            QApplication::processEvents();
-            if (progress.wasCanceled()) {
-                statusBar()->showMessage("Summary scheduling cancelled.", 3000);
-                return 0;
-            }
-        }
-
-        const QString abs = QFileInfo(files[i]).absoluteFilePath();
-        QByteArray raw;
-        if (openBuffers.contains(abs)) {
-            raw = openBuffers.value(abs).toUtf8();
-        } else {
-            QFile f(abs);
-            if (f.open(QIODevice::ReadOnly)) {
-                raw = f.readAll();
-            }
-        }
-        if (raw.trimmed().isEmpty()) continue;
-
-        if (raw.size() > largestContent.size()) {
-            largestContent = raw;
-            largestPath = abs;
-        }
-        batchItems.append({abs, std::move(raw)});
-    }
-    progress.setValue(files.size());
-
-    if (batchItems.isEmpty()) return 0;
-
-    const auto& cfg = ConfigManager::instance().aiConfig();
-    int maxTokens = cfg.maxOutputSummaryTokens;
-    int ctxWindow = cfg.contextWindow;
-
-    if (!largestPath.isEmpty()) {
-        const QString relPath = m_projectMgr->toRelativePath(largestPath);
-        const QString ownerSub = m_projectMgr->owningProjectRelPathForFile(relPath);
-        const QString sysPrompt = m_projectMgr->projectSystemPrompt(ownerSub);
-        const QString userPrompt = ConfigManager::instance().promptTemplate("FileSummary")
-                                   + QString("\n\nFile: %1\n\n%2").arg(relPath, QString::fromUtf8(largestContent));
-        if (!verifyAndAdjustContextLimits(
-                QString("%1 (Largest File: %2)").arg(titlePrefix, relPath),
-                sysPrompt,
-                userPrompt,
-                qMax(512, maxTokens),
-                true,
-                maxTokens,
-                ctxWindow)) {
-            return 0;
-        }
-    }
-
-    if (outMaxTokens) *outMaxTokens = maxTokens;
-    if (outCtxWindow) *outCtxWindow = ctxWindow;
-
-    return m_summaryWorker->scheduleFileSummariesBatch(batchItems, maxTokens, ctxWindow);
-}
-
-void MainWindow::clearSingleFileSummary(const QString& filePath) {
-    if (filePath.isEmpty()) return;
-    QString relPath = m_projectMgr->toRelativePath(filePath);
-    m_taskQueue->cancelFileSummaryTask(relPath);
-
-    QString sha256;
-    if (auto* ed = m_tabWidget->findEditorByPath(filePath)) {
-        sha256 = ProjectManager::computeSha256(ed->toPlainText().toUtf8());
-    } else {
-        QFile f(filePath);
-        if (f.open(QIODevice::ReadOnly)) {
-            sha256 = ProjectManager::computeSha256(f.readAll());
-        }
-    }
-    m_projectMgr->clearFileSummary(filePath, sha256);
-    statusBar()->showMessage("File summary cleared (marked as created & empty).", 3000);
-}
-
-QMap<QString, QString> MainWindow::collectOpenEditorBuffers() const {
-    QMap<QString, QString> buffers;
-    for (int i = 0; i < m_tabWidget->count(); ++i) {
-        if (auto* ed = m_tabWidget->editorAt(i); ed && !ed->filePath().isEmpty()) {
-            buffers.insert(QFileInfo(ed->filePath()).absoluteFilePath(), ed->toPlainText());
-        }
-    }
-    return buffers;
-}
-
-int MainWindow::roundUpTokenStep(int needed, int maxCap) {
-    static constexpr int kSteps[] = {
-        1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768,
-        49152, 65536, 98304, 131072, 196608, 262144, 524288, 1048576
-    };
-    for (int step : kSteps) {
-        if (step >= needed && step <= maxCap) return step;
-    }
-    int aligned = ((needed + 4095) / 4096) * 4096;
-    return qBound(1024, aligned, maxCap);
-}
-
-bool MainWindow::verifyAndAdjustContextLimits(const QString& taskTitle,
-                                              const QString& systemPrompt,
-                                              const QString& userPrompt,
-                                              int minRecommendedOutputTokens,
-                                              bool isSummaryTask,
-                                              int& inOutMaxOutputTokens,
-                                              int& inOutContextWindow) {
-    const int promptChars = systemPrompt.length() + userPrompt.length();
-    const int promptTokens = (promptChars + 3) / 4;
-    const int framingOverhead = 128;
-    const int effectivePromptTokens = promptTokens + framingOverhead;
-
-    const int maxOutCap = isSummaryTask ? 65536 : 262144;
-    const int minOutNeeded = qBound(64, minRecommendedOutputTokens, maxOutCap);
-    const bool outputLimitTooSmall = (inOutMaxOutputTokens < minOutNeeded);
-
-    const int activeOutputReserve = qMax(minOutNeeded, qMin(inOutMaxOutputTokens, 4096));
-    const int requiredContextTokens = effectivePromptTokens + activeOutputReserve;
-    const bool contextTooSmall = (requiredContextTokens > inOutContextWindow);
-
-    if (!contextTooSmall && !outputLimitTooSmall) {
-        return true;
-    }
-
-    const int suggestedMaxOut = outputLimitTooSmall
-                                    ? roundUpTokenStep(minOutNeeded, maxOutCap)
-                                    : inOutMaxOutputTokens;
-    const int neededCtxWithSuggestedOut = effectivePromptTokens + qMax(minOutNeeded, qMin(suggestedMaxOut, 8192));
-    const int suggestedCtxWindow = contextTooSmall
-                                       ? qMax(inOutContextWindow, roundUpTokenStep(neededCtxWithSuggestedOut, 1048576))
-                                       : inOutContextWindow;
-
-    QDialog dlg(this);
-    dlg.setWindowTitle("Context Window & Token Limit Check — " + taskTitle);
-    dlg.setMinimumWidth(540);
-    auto* mainLay = new QVBoxLayout(&dlg);
-
-    QString problemDesc;
-    if (contextTooSmall && outputLimitTooSmall) {
-        problemDesc = "The estimated prompt and output size exceed both the configured <b>Context Window</b> "
-                      "and <b>Max Output Tokens</b>.";
-    } else if (contextTooSmall) {
-        problemDesc = "The estimated prompt and response reserve exceed the configured <b>Context Window</b> "
-                      "(the LLM may truncate the prompt or fail to generate a full response).";
-    } else {
-        problemDesc = "The configured <b>Max Output Tokens</b> limit is smaller than the recommended output reserve "
-                      "for this task (the response may be cut off mid-generation).";
-    }
-
-    auto* infoLbl = new QLabel(
-        QString("<div style='line-height:1.45;'>"
-                "%1<br><br>"
-                "• <b>Estimated Input Prompt:</b> ~%2 tokens (%3 chars)<br>"
-                "• <b>Recommended Output Reserve:</b> ~%4 tokens<br>"
-                "• <b>Estimated Required Context:</b> ~%5 tokens<br>"
-                "• <b>Current Context Window:</b> <span style='color:%6; font-weight:bold;'>%7 tokens</span><br>"
-                "• <b>Current Max Output Tokens:</b> <span style='color:%8; font-weight:bold;'>%9 tokens</span>"
-                "</div>")
-            .arg(problemDesc)
-            .arg(effectivePromptTokens)
-            .arg(promptChars)
-            .arg(minOutNeeded)
-            .arg(neededCtxWithSuggestedOut)
-            .arg(contextTooSmall ? "#ff5555" : "#50fa7b")
-            .arg(inOutContextWindow)
-            .arg(outputLimitTooSmall ? "#ff5555" : "#50fa7b")
-            .arg(inOutMaxOutputTokens),
-        &dlg);
-    infoLbl->setWordWrap(true);
-    mainLay->addWidget(infoLbl);
-
-    auto* adjGroup = new QGroupBox("Adjust Context Window / Output Token Limits", &dlg);
-    auto* form = new QFormLayout(adjGroup);
-
-    auto* ctxSpin = new QSpinBox(adjGroup);
-    ctxSpin->setRange(1024, 1048576);
-    ctxSpin->setSingleStep(4096);
-    ctxSpin->setValue(suggestedCtxWindow);
-
-    auto* outSpin = new QSpinBox(adjGroup);
-    outSpin->setRange(64, maxOutCap);
-    outSpin->setSingleStep(isSummaryTask ? 256 : 1024);
-    outSpin->setValue(suggestedMaxOut);
-
-    form->addRow("New Context Window (tokens):", ctxSpin);
-    form->addRow(isSummaryTask ? "New Max Summary Tokens:" : "New Max Output Code Tokens:", outSpin);
-
-    const auto activeProfName = ConfigManager::instance().activeAiProfileName();
-    auto* saveProfileCheck = new QCheckBox(
-        QString("Save updated limits to active AI profile (%1)").arg(activeProfName),
-        adjGroup);
-    saveProfileCheck->setChecked(true);
-    form->addRow("", saveProfileCheck);
-    mainLay->addWidget(adjGroup);
-
-    auto* btnRow = new QHBoxLayout();
-    auto* increaseBtn = new QPushButton("Increase && Run", &dlg);
-    increaseBtn->setDefault(true);
-    increaseBtn->setStyleSheet(
-        "QPushButton { background-color: #50fa7b; color: #191a24; font-weight: bold; border-radius: 4px; padding: 6px 12px; }"
-        "QPushButton:hover { background-color: #69ff94; }");
-
-    auto* continueAsIsBtn = new QPushButton("Continue Without Changes", &dlg);
-    continueAsIsBtn->setToolTip("Run the prompt immediately using the current context window and token limits");
-
-    auto* cancelBtn = new QPushButton("Cancel", &dlg);
-
-    btnRow->addWidget(increaseBtn);
-    btnRow->addWidget(continueAsIsBtn);
-    btnRow->addStretch();
-    btnRow->addWidget(cancelBtn);
-    mainLay->addLayout(btnRow);
-
-    int userChoice = 0;
-    connect(increaseBtn, &QPushButton::clicked, &dlg, [&]() {
-        userChoice = 1;
-        dlg.accept();
-    });
-    connect(continueAsIsBtn, &QPushButton::clicked, &dlg, [&]() {
-        userChoice = 2;
-        dlg.accept();
-    });
-    connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
-
-    if (dlg.exec() != QDialog::Accepted || userChoice == 0) {
-        return false;
-    }
-
-    if (userChoice == 1) {
-        inOutContextWindow = ctxSpin->value();
-        inOutMaxOutputTokens = outSpin->value();
-        if (saveProfileCheck->isChecked()) {
-            AiConnectionConfig updatedCfg = ConfigManager::instance().aiConfig();
-            updatedCfg.contextWindow = inOutContextWindow;
-            if (isSummaryTask) {
-                updatedCfg.maxOutputSummaryTokens = inOutMaxOutputTokens;
-            } else {
-                updatedCfg.maxOutputCodeTokens = inOutMaxOutputTokens;
-            }
-            ConfigManager::instance().setAiConfig(updatedCfg);
-        }
-    }
-    return true;
-}
-
-void MainWindow::onRecursiveProjectSummary(const QString& startDir) {
-    if (!m_projectMgr->hasOpenProject()) {
-        QMessageBox::information(this, "Recursive Summary", "Please open a project folder first.");
-        return;
-    }
-
-    QString targetDir = startDir.isEmpty() ? m_projectMgr->projectRootPath() : startDir;
-    RecursiveSummaryDialog dlg(m_projectMgr, targetDir, this);
-    if (dlg.exec() != QDialog::Accepted) return;
-
-    const QStringList files = dlg.selectedFilePaths();
-    if (files.isEmpty()) return;
-
-    const int scheduled = enqueueBatchFilesWithProgress(files, "Recursive Summary");
-    if (scheduled > 0) {
-        statusBar()->showMessage(
-            QString("Queued %1 file(s) for background AI summary generation.").arg(scheduled),
-            5000);
-    }
-}
-
-void MainWindow::onRebuildProjectSummary(const QString& subprojectRel) {
-    if (!m_projectMgr->hasOpenProject()) return;
-
-    const QString cleanSubRel = m_projectMgr->toRelativePath(subprojectRel);
-    if (!cleanSubRel.isEmpty()) {
-        m_projectMgr->ensureSubprojectNode(cleanSubRel);
-    }
-
-    const QString targetName = cleanSubRel.isEmpty()
-                                   ? QStringLiteral("Root Project")
-                                   : QString("Subproject '%1'").arg(cleanSubRel);
-
-    const QStringList unindexedFiles = m_projectMgr->unindexedAllowedFilePaths(cleanSubRel, true);
-    const int indexedCount = m_projectMgr->indexedFilesCount(cleanSubRel, true);
-
-    if (!unindexedFiles.isEmpty()) {
-        QMessageBox msgBox(this);
-        msgBox.setWindowTitle("Rebuild Summary — " + targetName);
-        msgBox.setIcon(QMessageBox::Question);
-
-        if (indexedCount == 0) {
-            msgBox.setText(
-                QString("<b>%1</b> currently has <b>0 indexed files</b>, and <b>%2 allowed source file(s)</b> without a summary.<br><br>"
-                        "Would you like to generate summaries for those %2 file(s) now and then automatically synthesize the %1 summary (bottom-up across all subfolders)?")
-                    .arg(targetName)
-                    .arg(unindexedFiles.size()));
-        } else {
-            msgBox.setText(
-                QString("<b>%1</b> currently has only <b>%2 indexed file(s)</b>, while <b>%3 allowed source file(s)</b> do not have summaries yet.<br><br>"
-                        "If you rebuild now, only the %2 already-indexed file(s) will be included. "
-                        "Would you like to index all %3 missing file(s) first and then automatically synthesize the complete summary?")
-                    .arg(targetName)
-                    .arg(indexedCount)
-                    .arg(unindexedFiles.size()));
-        }
-
-        QPushButton* indexAndBuildBtn = msgBox.addButton(
-            QString("Index Missing (%1) && Rebuild Summary").arg(unindexedFiles.size()),
-            QMessageBox::AcceptRole);
-        QPushButton* buildExistingOnlyBtn = nullptr;
-        if (indexedCount > 0) {
-            buildExistingOnlyBtn = msgBox.addButton(
-                QString("Use Existing Summaries Only (%1)").arg(indexedCount),
-                QMessageBox::ActionRole);
-        }
-        QPushButton* cancelBtn = msgBox.addButton(QMessageBox::Cancel);
-        msgBox.setDefaultButton(indexAndBuildBtn);
-        msgBox.exec();
-
-        if (msgBox.clickedButton() == cancelBtn) {
-            return;
-        }
-        if (msgBox.clickedButton() == indexAndBuildBtn) {
-            int maxTokens = 0;
-            int ctxWindow = 0;
-            int scheduled = enqueueBatchFilesWithProgress(
-                unindexedFiles,
-                "Indexing " + targetName,
-                &maxTokens,
-                &ctxWindow);
-            if (scheduled > 0) {
-                m_summaryWorker->forceRebuildProjectSummary(maxTokens, ctxWindow, cleanSubRel);
-                statusBar()->showMessage(
-                    QString("Queued %1 file(s); %2 summary (and nested virtual subprojects) will be synthesized automatically.")
-                        .arg(scheduled)
-                        .arg(targetName),
-                    5000);
-            }
-            return;
-        }
-        (void)buildExistingOnlyBtn;
-    }
-
-    QString digest = m_projectMgr->buildAggregatedFilesDigest(cleanSubRel);
-    if (digest.trimmed().isEmpty()) {
-        m_summaryWorker->forceRebuildProjectSummary(0, 0, cleanSubRel);
-        statusBar()->showMessage(
-            QString("Scheduled %1 summary (will run as soon as pending file summaries finish).").arg(targetName),
-            4000);
-        return;
-    }
-
-    const auto& cfg = ConfigManager::instance().aiConfig();
-    int maxTokens = cfg.maxOutputSummaryTokens;
-    int ctxWindow = cfg.contextWindow;
-
-    QString sysPrompt = m_projectMgr->projectSystemPrompt(cleanSubRel);
-    QString userPrompt = ConfigManager::instance().promptTemplate("ProjectSummary") + "\n\n" + digest;
-    QString title = cleanSubRel.isEmpty()
-                        ? QStringLiteral("Rebuild Project Summary")
-                        : QString("Rebuild Subproject Summary (%1)").arg(cleanSubRel);
-
-    if (!verifyAndAdjustContextLimits(title,
-                                      sysPrompt,
-                                      userPrompt,
-                                      qMax(1024, maxTokens),
-                                      true,
-                                      maxTokens,
-                                      ctxWindow)) {
-        return;
-    }
-
-    m_summaryWorker->forceRebuildProjectSummary(maxTokens, ctxWindow, cleanSubRel);
-    statusBar()->showMessage(QString("Queued %1 summary generation.").arg(targetName), 4000);
-}
-
-void MainWindow::onContinueProjectSummary(const QString& subprojectRel) {
-    m_summaryWorker->continueProjectSummary({}, 0, 0, subprojectRel);
-    statusBar()->showMessage("Continuing project / subproject summary generation...", 3000);
-}
-
-void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
-    if (!m_projectMgr->hasOpenProject()) {
-        QMessageBox::information(this, "Custom Prompt for Project",
-                                 "Please open a project folder first (File -> Open Folder / Project...).");
-        return;
-    }
-
-    QDialog dlg(this);
-    dlg.setWindowTitle("AI Custom Prompt for Project");
-    dlg.resize(840, 680);
-    auto* lay = new QVBoxLayout(&dlg);
-
-    int indexedCount = m_projectMgr->indexedFilesCount();
-    int subprojectsCount = m_projectMgr->subprojectRelPaths().size();
-    bool hasSummary = !m_projectMgr->projectSummary().trimmed().isEmpty() || (indexedCount > 0);
-    auto* statusLbl = new QLabel(
-        QString("<b>Project:</b> %1<br>"
-                "<span style='color:#888899;'>Project Summary Ready: <b>%2</b> | Indexed Project Files: <b>%3</b> | Indexed Subprojects: <b>%4</b></span>")
-            .arg(QDir::toNativeSeparators(m_projectMgr->projectRootPath()),
-                 hasSummary ? "Yes" : "No (Empty)",
-                 QString::number(indexedCount),
-                 QString::number(subprojectsCount)),
-        &dlg);
-    statusLbl->setWordWrap(true);
-    lay->addWidget(statusLbl);
-
-    auto* ctxRow = new QHBoxLayout();
-    ctxRow->addWidget(new QLabel("Project Context Option:", &dlg));
-    auto* ctxCombo = new QComboBox(&dlg);
-    ctxCombo->addItem("1. Project Summary Only",
-                      static_cast<int>(ProjectCustomPromptContextMode::ProjectSummaryOnly));
-    ctxCombo->addItem("2. Selected Project Files (Concatenated Internal Markdown)",
-                      static_cast<int>(ProjectCustomPromptContextMode::IndexedSourcesMarkdownOnly));
-    ctxCombo->addItem("3. Both Project Summary and Selected Files Markdown",
-                      static_cast<int>(ProjectCustomPromptContextMode::BothSummaryAndSourcesMarkdown));
-
-    auto beh = ConfigManager::instance().aiBehavior();
-    ctxCombo->setCurrentIndex(qBound(0, static_cast<int>(beh.projectCustomPromptContextMode), 2));
-    ctxRow->addWidget(ctxCombo, 1);
-    lay->addLayout(ctxRow);
-
-    auto* split = new QSplitter(Qt::Vertical, &dlg);
-    split->setChildrenCollapsible(false);
-
-    auto* filesBox = new QGroupBox("Project Files to Include in Prompt Context (Indexed files are pre-selected):", split);
-    auto* filesLay = new QVBoxLayout(filesBox);
-    auto* fileSelector = new ProjectFileSelectorWidget(
-        m_projectMgr,
-        m_projectMgr->projectRootPath(),
-        FileSelectorPreset::IndexedFilesDefault,
-        filesBox);
-    auto* selectedCountLbl = new QLabel(filesBox);
-    selectedCountLbl->setStyleSheet("font-weight: bold; color: #bd93f9;");
-    filesLay->addWidget(fileSelector, 1);
-    filesLay->addWidget(selectedCountLbl);
-
-    auto* promptBox = new QWidget(split);
-    auto* promptLay = new QVBoxLayout(promptBox);
-    promptLay->setContentsMargins(0, 4, 0, 0);
-    promptLay->addWidget(new QLabel(
-        "Enter instructions for the LLM (response will be generated as a Markdown document in a separate window):",
-        promptBox));
-    auto* promptEdit = new QPlainTextEdit(promptBox);
-    promptEdit->setPlaceholderText(
-        "e.g. Analyze the project architecture, propose new classes/files, or generate implementation files...");
-    QString seedText = initialPromptText.isEmpty() ? ConfigManager::instance().lastCustomPrompt() : initialPromptText;
-    promptEdit->setPlainText(seedText);
-    promptLay->addWidget(promptEdit, 1);
-
-    split->addWidget(filesBox);
-    split->addWidget(promptBox);
-    split->setStretchFactor(0, 3);
-    split->setStretchFactor(1, 2);
-    split->setSizes({340, 220});
-    lay->addWidget(split, 1);
-
-    auto* estimateLbl = new QLabel(&dlg);
-    estimateLbl->setWordWrap(true);
-    lay->addWidget(estimateLbl);
-
-    auto* btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
-    if (auto* okBtn = btns->button(QDialogButtonBox::Ok)) {
-        okBtn->setText("Run Project Prompt");
-    }
-    lay->addWidget(btns);
-
-    const auto openBuffers = collectOpenEditorBuffers();
-    const QString sysPrompt = m_projectMgr->projectSystemPrompt();
-    const QString mdSuffix = ConfigManager::instance().promptTemplate("ProjectCustomPrompt");
-    const int projSummaryChars = m_projectMgr->projectSummary().length();
-
-    auto updateLiveContextEstimate = [&]() {
-        auto mode = static_cast<ProjectCustomPromptContextMode>(ctxCombo->currentData().toInt());
-        bool usesFiles = (mode != ProjectCustomPromptContextMode::ProjectSummaryOnly);
-        bool usesProjSum = (mode != ProjectCustomPromptContextMode::IndexedSourcesMarkdownOnly);
-
-        filesBox->setEnabled(usesFiles);
-
-        int selCount = fileSelector->selectedFilesCount();
-        qint64 selBytes = fileSelector->selectedFilesTotalBytes();
-        if (usesFiles) {
-            selectedCountLbl->setText(
-                fileSelector->isLoading()
-                    ? QStringLiteral("Loading project tree...")
-                    : QString("Selected for prompt context: %1 file(s) (~%2 KB)")
-                          .arg(selCount)
-                          .arg(selBytes / 1024));
-        } else {
-            selectedCountLbl->setText("File selection is inactive in '1. Project Summary Only' mode.");
-        }
-
-        qint64 estProjCtxChars = 0;
-        if (usesProjSum) estProjCtxChars += projSummaryChars;
-        if (usesFiles) estProjCtxChars += selBytes + (selCount * 96);
-
-        QString customInst = promptEdit->toPlainText().trimmed();
-        qint64 totalChars = sysPrompt.length() + customInst.length() + mdSuffix.length() + estProjCtxChars;
-        int promptTok = static_cast<int>((totalChars + 3) / 4) + 128;
-        int recOutTok = qMax(2048, qMin(16384, promptTok / 3));
-        int reqCtxTok = promptTok + recOutTok;
-
-        const auto& aiCfg = ConfigManager::instance().aiConfig();
-        bool exceedsCtx = (reqCtxTok > aiCfg.contextWindow);
-        bool exceedsOut = (recOutTok > aiCfg.maxOutputCodeTokens);
-
-        if (exceedsCtx || exceedsOut) {
-            estimateLbl->setStyleSheet("color: #ffb86c; font-weight: bold;");
-            estimateLbl->setText(
-                QString("Estimated Context: ~%1 tok (Prompt: ~%2 tok + Output reserve: ~%3 tok) | "
-                        "Configured Context Window: %4 tok, Max Output: %5 tok — Adjust limits on run if needed.")
-                    .arg(reqCtxTok)
-                    .arg(promptTok)
-                    .arg(recOutTok)
-                    .arg(aiCfg.contextWindow)
-                    .arg(aiCfg.maxOutputCodeTokens));
-        } else {
-            estimateLbl->setStyleSheet("color: #50fa7b;");
-            estimateLbl->setText(
-                QString("Estimated Context: ~%1 tok (Prompt: ~%2 tok + Output reserve: ~%3 tok) | "
-                        "Fits within Context Window (%4 tok)")
-                    .arg(reqCtxTok)
-                    .arg(promptTok)
-                    .arg(recOutTok)
-                    .arg(aiCfg.contextWindow));
-        }
-    };
-
-    connect(ctxCombo, &QComboBox::currentIndexChanged, &dlg, [&](int) { updateLiveContextEstimate(); });
-    connect(fileSelector, &ProjectFileSelectorWidget::selectionChanged, &dlg, [&](int) { updateLiveContextEstimate(); });
-    connect(promptEdit, &QPlainTextEdit::textChanged, &dlg, updateLiveContextEstimate);
-    updateLiveContextEstimate();
-
-    QString finalCustomInst;
-    QString finalFullUserPrompt;
-    int finalMaxOutputTokens = ConfigManager::instance().aiConfig().maxOutputCodeTokens;
-    int finalContextWindow = ConfigManager::instance().aiConfig().contextWindow;
-
-    connect(btns, &QDialogButtonBox::accepted, &dlg, [&]() {
-        QString customInst = promptEdit->toPlainText().trimmed();
-        if (customInst.isEmpty()) {
-            QMessageBox::warning(&dlg, "Empty Prompt", "Please enter instructions for the LLM.");
-            return;
-        }
-
-        auto selectedMode = static_cast<ProjectCustomPromptContextMode>(ctxCombo->currentData().toInt());
-        QStringList selectedFiles = fileSelector->selectedFilePaths();
-
-        const bool isEmptyProject = (fileSelector->totalFilesCount() == 0) &&
-                                    (m_projectMgr->indexedFilesCount() == 0) &&
-                                    m_projectMgr->projectSummary().trimmed().isEmpty();
-
-        bool userConfirmedEmptySelection = false;
-        if (!isEmptyProject &&
-            selectedMode != ProjectCustomPromptContextMode::ProjectSummaryOnly &&
-            selectedFiles.isEmpty()) {
-            auto ans = QMessageBox::question(
-                &dlg,
-                "No Project Files Selected",
-                "No files are checked in the project tree.\n"
-                "Do you want to continue without source files in the context?",
-                QMessageBox::Yes | QMessageBox::No);
-            if (ans == QMessageBox::No) return;
-            userConfirmedEmptySelection = true;
-        }
-
-        int includedFiles = 0;
-        QString projectContext = m_projectMgr->buildProjectCustomPromptContext(
-            selectedMode, selectedFiles, openBuffers, &includedFiles);
-
-        if (!isEmptyProject && !userConfirmedEmptySelection && projectContext.trimmed().isEmpty()) {
-            auto ans = QMessageBox::question(
-                &dlg,
-                "Empty Project Context",
-                "The selected project context is currently empty (no selected files or project summary found).\n"
-                "Do you want to send the prompt anyway?",
-                QMessageBox::Yes | QMessageBox::No);
-            if (ans == QMessageBox::No) return;
-        }
-
-        QString fullUserPrompt = customInst;
-        if (!mdSuffix.trimmed().isEmpty()) {
-            fullUserPrompt += "\n\n" + mdSuffix.trimmed();
-        }
-        if (!projectContext.trimmed().isEmpty()) {
-            fullUserPrompt += "\n\n" + projectContext;
-        }
-
-        const auto& cfg = ConfigManager::instance().aiConfig();
-        int maxTokens = cfg.maxOutputCodeTokens;
-        int ctxWindow = cfg.contextWindow;
-        int promptTokens = (sysPrompt.length() + fullUserPrompt.length() + 3) / 4;
-        int minRecOutput = qMax(2048, qMin(16384, promptTokens / 3));
-
-        if (!verifyAndAdjustContextLimits("Custom Prompt for Project",
-                                          sysPrompt,
-                                          fullUserPrompt,
-                                          minRecOutput,
-                                          false,
-                                          maxTokens,
-                                          ctxWindow)) {
-            updateLiveContextEstimate();
-            return;
-        }
-
-        if (beh.projectCustomPromptContextMode != selectedMode) {
-            beh.projectCustomPromptContextMode = selectedMode;
-            ConfigManager::instance().setAiBehavior(beh);
-        }
-
-        finalCustomInst = customInst;
-        finalFullUserPrompt = fullUserPrompt;
-        finalMaxOutputTokens = maxTokens;
-        finalContextWindow = ctxWindow;
-        dlg.accept();
-    });
-
-    connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-
-    if (dlg.exec() != QDialog::Accepted) return;
-
-    ConfigManager::instance().setLastCustomPrompt(finalCustomInst);
-
-    const auto& cfg = ConfigManager::instance().aiConfig();
-
-    AiTask task;
-    task.priority = TaskPriority::High_UserAction;
-    task.targetType = TaskTargetType::ProjectCustomPrompt;
-    task.filePath = "[Project Custom Prompt]";
-    task.llmModel = cfg.llmIdentifier();
-    task.maxOutputTokens = finalMaxOutputTokens;
-    task.contextWindow = finalContextWindow;
-    task.systemPrompt = sysPrompt;
-    task.userPrompt = finalFullUserPrompt;
-    task.stream = true;
-
-    QString taskId = m_taskQueue->enqueueTask(task);
-
-    auto* resWin = new ProjectPromptResultDialog(
-        finalCustomInst, m_projectMgr->projectRootPath(), taskId, sysPrompt, finalFullUserPrompt, this);
-    m_projectPromptWindows.insert(taskId, resWin);
-
-    connect(resWin, &ProjectPromptResultDialog::cancelTaskRequested, m_taskQueue, &AiTaskQueue::cancelTaskById);
-    connect(resWin, &ProjectPromptResultDialog::continueRequestTriggered, this,
-            [this](ProjectPromptResultDialog* dlgPtr,
-                   const QString& sysP,
-                   const QVector<AiChatMessage>& history,
-                   const QString& followUpUserPrompt,
-                   bool seamlessAppend) {
-                if (!dlgPtr) return;
-                const auto& aiCfg = ConfigManager::instance().aiConfig();
-                QString mdSuffix = ConfigManager::instance().promptTemplate("ProjectCustomPrompt");
-                QString effectiveUser = (!seamlessAppend && !mdSuffix.trimmed().isEmpty())
-                                            ? (followUpUserPrompt + "\n\n" + mdSuffix.trimmed())
-                                            : followUpUserPrompt;
-
-                AiTask contTask;
-                contTask.priority = TaskPriority::High_UserAction;
-                contTask.targetType = TaskTargetType::ProjectCustomPrompt;
-                contTask.filePath = "[Project Custom Prompt — Continue]";
-                contTask.llmModel = aiCfg.llmIdentifier();
-                contTask.maxOutputTokens = aiCfg.maxOutputCodeTokens;
-                contTask.contextWindow = aiCfg.contextWindow;
-                contTask.systemPrompt = sysP;
-                contTask.conversationHistory = history;
-                contTask.userPrompt = effectiveUser;
-                contTask.isContinuation = true;
-                contTask.appendToPreviousOutput = seamlessAppend;
-                contTask.stream = true;
-
-                QString newId = m_taskQueue->enqueueTask(contTask);
-                m_projectPromptWindows.insert(newId, dlgPtr);
-                dlgPtr->beginFollowUpStream(newId, followUpUserPrompt, seamlessAppend);
-            });
-    connect(resWin, &ProjectPromptResultDialog::openContentInEditorRequested, this,
-            [this](const QString& suggestedPath, const QString& code, const QString& langId) {
-                CodeEditor* ed = m_tabWidget->newDocument();
-                if (ed) {
-                    ed->setPlainText(code);
-                    if (!langId.isEmpty()) {
-                        ed->setSyntaxLanguage(langId);
-                    } else if (!suggestedPath.isEmpty()) {
-                        ed->setSyntaxLanguage(ConfigManager::instance().languageIdForFile(suggestedPath));
-                    }
-                    m_tabWidget->refreshEditorModeBar(ed);
-                    updateCentralViewState();
-                    raise();
-                    activateWindow();
-                    ed->setFocus();
-                }
-            });
-    connect(resWin, &ProjectPromptResultDialog::replaceFileInEditorRequested, this,
-            [this](const QString& existingFilePath, const QString& newCode, const QString& langId) {
-                if (existingFilePath.isEmpty()) return;
-                if (auto* ed = m_tabWidget->openFile(existingFilePath)) {
-                    ed->replaceContentUnsaved(newCode);
-                    if (!langId.isEmpty()) {
-                        ed->setSyntaxLanguage(langId);
-                    }
-                    updateCentralViewState();
-                    raise();
-                    activateWindow();
-                    ed->setFocus();
-                    statusBar()->showMessage(
-                        "Replaced content in editor (unsaved): " + QDir::toNativeSeparators(existingFilePath) +
-                            " — press Ctrl+S to save or Ctrl+Z to undo.",
-                        5000);
-                }
-            });
-    connect(resWin, &ProjectPromptResultDialog::fileSavedToDisk, this, [this](const QString& savedPath) {
-        if (auto* ed = m_tabWidget->findEditorByPath(savedPath)) {
-            ed->loadFile(savedPath);
-        }
-        m_projectMgr->reconcileProjectStructure();
-        statusBar()->showMessage("Saved: " + QDir::toNativeSeparators(savedPath), 4000);
-    });
-
-    resWin->show();
-    resWin->raise();
-    resWin->activateWindow();
 }
 
 void MainWindow::onRenameProjectFile(const QString& filePath) {
@@ -2196,11 +1242,18 @@ void MainWindow::onProjectTreeContextMenu(const QPoint& pos) {
                         .arg(subRel),
                     QMessageBox::Yes | QMessageBox::No,
                     QMessageBox::No);
-                if (ans == QMessageBox::Yes && m_projectMgr->removeSubproject(clickedPath)) {
-                    m_inspectorDock->inspectProjectScope(subRel);
-                    m_projectTree->viewport()->update();
-                    statusBar()->showMessage(
-                        QString("Merged .aide from '%1' into parent project (virtual subproject preserved).").arg(subRel), 4000);
+                if (ans == QMessageBox::Yes) {
+                    if (m_projectMgr->removeSubproject(clickedPath)) {
+                        m_inspectorDock->inspectProjectScope(subRel);
+                        m_projectTree->viewport()->update();
+                        statusBar()->showMessage(
+                            QString("Merged .aide from '%1' into parent project (virtual subproject preserved).").arg(subRel), 4000);
+                    } else {
+                        QMessageBox::warning(
+                            this,
+                            "Merge Subproject Failed",
+                            "Could not save the parent project or remove the standalone .aide file. The original project structure was restored.");
+                    }
                 }
             });
         }
@@ -2248,6 +1301,82 @@ void MainWindow::updateCentralViewState() {
     updateAiActionsState();
 }
 
+void MainWindow::updateProjectModeUi() {
+    const ProjectMode mode = m_projectMgr ? m_projectMgr->projectMode() : ProjectMode::Code;
+    const bool documents = (mode == ProjectMode::Documents);
+
+    if (m_projectModeCombo) {
+        m_projectModeCombo->setEnabled(m_projectMgr && m_projectMgr->hasOpenProject());
+        const int index = m_projectModeCombo->findData(static_cast<int>(mode));
+        if (index >= 0 && index != m_projectModeCombo->currentIndex()) {
+            const QSignalBlocker blocker(m_projectModeCombo);
+            m_projectModeCombo->setCurrentIndex(index);
+        }
+    }
+    if (m_tabWidget) m_tabWidget->setProjectMode(mode);
+
+    if (m_actCodeExplain) {
+        m_actCodeExplain->setText(aiEditActionLabel(AiEditAction::ExplainCode, mode));
+        m_actCodeExplain->setToolTip(m_actCodeExplain->text() + " (Current File / Selection)");
+    }
+    if (m_actAddDocs) {
+        m_actAddDocs->setText(aiEditActionLabel(AiEditAction::AddDocumentation, mode));
+        m_actAddDocs->setToolTip(m_actAddDocs->text() + " (Current File / Selection)");
+    }
+
+    const AiEditAction otherActions[] = {
+        AiEditAction::RefactorCode,
+        AiEditAction::FindBugs,
+        AiEditAction::OptimizePerformance,
+        AiEditAction::GenerateUnitTests,
+        AiEditAction::CompleteCode
+    };
+    const int count = qMin(static_cast<int>(m_otherFileAiActions.size()), static_cast<int>(std::size(otherActions)));
+    for (int i = 0; i < count; ++i) {
+        if (m_otherFileAiActions[i]) {
+            m_otherFileAiActions[i]->setText(aiEditActionLabel(otherActions[i], mode));
+        }
+    }
+
+    if (m_actFileCustomPrompt) {
+        m_actFileCustomPrompt->setToolTip(documents ? "Document Custom Prompt..." : "File Custom Prompt...");
+    }
+    if (m_actFileSummaryRebuild) {
+        m_actFileSummaryRebuild->setText(documents ? "Rebuild Document Summary" : "Rebuild Summary");
+        m_actFileSummaryRebuild->setToolTip(m_actFileSummaryRebuild->text());
+    }
+    if (m_actFileSummaryRemove) {
+        m_actFileSummaryRemove->setText(documents ? "Remove Document Summary" : "Remove Summary");
+        m_actFileSummaryRemove->setToolTip(documents
+                                               ? "Completely remove summary for the current document"
+                                               : "Completely remove summary for the current file");
+    }
+    if (m_actProjCustomPrompt) {
+        m_actProjCustomPrompt->setToolTip(documents
+                                              ? "Document Collection Custom Prompt... (Ctrl+Shift+P)"
+                                              : "Project Custom Prompt... (Ctrl+Shift+P)");
+    }
+    if (m_actProjSummaryRebuild) {
+        m_actProjSummaryRebuild->setText(documents ? "Rebuild Collection Summary" : "Rebuild Summary");
+        m_actProjSummaryRebuild->setToolTip(documents
+                                                ? "Rebuild Document Collection / Section Summary"
+                                                : "Rebuild Project / Subproject Summary");
+    }
+    if (m_actProjRecursiveSummary) {
+        m_actProjRecursiveSummary->setText(documents
+                                               ? "Generate Document Summaries (Recursive)..."
+                                               : "Generate Summaries (Recursive)...");
+        m_actProjRecursiveSummary->setToolTip(documents
+                                                  ? "Generate Summaries for Project Documents (Recursive)..."
+                                                  : "Generate Summaries for Project Files (Recursive)...");
+    }
+    if (m_actProjExportWiki) {
+        m_actProjExportWiki->setText(documents
+                                         ? "Export Document Summaries as Wiki (Markdown)..."
+                                         : "Export Project Summaries as Wiki (Markdown)...");
+    }
+}
+
 void MainWindow::updateAiActionsState() {
     const bool hasProj = (m_projectMgr && m_projectMgr->hasOpenProject());
     CodeEditor* ed = m_tabWidget ? m_tabWidget->currentEditor() : nullptr;
@@ -2260,6 +1389,11 @@ void MainWindow::updateAiActionsState() {
     if (m_actFileSummaryRemove)   m_actFileSummaryRemove->setEnabled(hasSavedFileDoc);
 
     if (m_actProjCustomPrompt)     m_actProjCustomPrompt->setEnabled(hasProj);
+    if (m_actGitReview) {
+        m_actGitReview->setEnabled(hasProj && m_gitRepositoryAvailable &&
+                                   m_projectMgr->projectMode() == ProjectMode::Code);
+    }
+    if (m_actAgentSession)         m_actAgentSession->setEnabled(hasProj);
     if (m_actProjSummaryRebuild)   m_actProjSummaryRebuild->setEnabled(hasProj);
     if (m_actProjRecursiveSummary) m_actProjRecursiveSummary->setEnabled(hasProj);
     if (m_actProjExportWiki)       m_actProjExportWiki->setEnabled(hasProj);
@@ -2288,6 +1422,9 @@ void MainWindow::applyProjectExplorerFilter() {
 void MainWindow::openProjectAtPath(const QString& dirPath) {
     if (dirPath.isEmpty() || !QDir(dirPath).exists()) return;
 
+    if (m_agentSession) m_agentSession->cancel();
+    m_summaryWorker->cancelProjectWork();
+
     QProgressDialog progress(
         QString("Scanning project directory:\n%1").arg(QDir::toNativeSeparators(dirPath)),
         "Cancel",
@@ -2309,12 +1446,22 @@ void MainWindow::openProjectAtPath(const QString& dirPath) {
         return !progress.wasCanceled();
     };
 
-    const bool opened = m_projectMgr->openProjectFolder(dirPath, progressCb);
+    QString openError;
+    const bool opened = m_projectMgr->openProjectFolder(dirPath, progressCb, &openError);
+    m_summaryWorker->resumeProjectWork();
     progress.close();
 
     if (!opened) {
         updateCentralViewState();
-        statusBar()->showMessage("Opening project cancelled.", 4000);
+        if (!openError.isEmpty()) {
+            QMessageBox::warning(
+                this,
+                "Open Project Failed",
+                "The project could not be opened. Its .aide file was left unchanged.\n\n" + openError);
+            statusBar()->showMessage("Could not open project.", 4000);
+        } else {
+            statusBar()->showMessage("Opening project cancelled.", 4000);
+        }
         return;
     }
 
@@ -2359,8 +1506,9 @@ void MainWindow::onOpenFolder() {
 }
 
 void MainWindow::onCloseAllProjects() {
-    m_taskQueue->cancelAllBackgroundTasks();
     if (!m_tabWidget->closeAllDocuments()) return;
+    if (m_agentSession) m_agentSession->cancel();
+    m_summaryWorker->cancelProjectWork();
     m_projectMgr->closeProject();
     m_tabWidget->setProjectRootPath({});
     m_projectPathLabel->setText("-");
@@ -2447,246 +1595,6 @@ void MainWindow::onActiveEditorChanged(CodeEditor* editor) {
     }
     m_inspectorDock->setActiveFile(editor->filePath());
     m_langStatusLabel->setText("Lang: " + editor->syntaxLanguage());
-}
-
-QString MainWindow::actionKeyForEnum(AiEditAction action) {
-    switch (action) {
-    case AiEditAction::ExplainCode:         return "ExplainCode";
-    case AiEditAction::RefactorCode:        return "RefactorCode";
-    case AiEditAction::FindBugs:            return "FindBugs";
-    case AiEditAction::OptimizePerformance: return "OptimizePerformance";
-    case AiEditAction::AddDocumentation:    return "AddDocumentation";
-    case AiEditAction::GenerateUnitTests:   return "GenerateUnitTests";
-    case AiEditAction::CompleteCode:        return "CompleteCode";
-    case AiEditAction::CustomPrompt:        return "CustomPrompt";
-    }
-    return "RefactorCode";
-}
-
-void MainWindow::onEditorAiAction(CodeEditor* editor,
-                                  AiEditAction action,
-                                  const QString& selectedText,
-                                  const QString& customInstruction) {
-    if (!editor) return;
-    QString sysCtx = m_projectMgr->buildEffectiveSystemContext(editor->filePath());
-    QString customSuffix = ConfigManager::instance().promptTemplate("CustomPrompt");
-    QString instruction = (action == AiEditAction::CustomPrompt)
-                              ? (customSuffix.isEmpty() ? customInstruction : (customInstruction + "\n" + customSuffix))
-                              : ConfigManager::instance().promptTemplate(actionKeyForEnum(action));
-
-    QString fullUserPrompt = instruction + "\n\n" + selectedText;
-
-    const auto& cfg = ConfigManager::instance().aiConfig();
-    int maxTokens = cfg.maxOutputCodeTokens;
-    int ctxWindow = cfg.contextWindow;
-
-    int targetCodeTokens = (selectedText.length() + 3) / 4;
-    int minRecOutput = (action == AiEditAction::ExplainCode)
-                           ? 2048
-                           : qMax(1024, targetCodeTokens + 512);
-
-    if (!verifyAndAdjustContextLimits("Editor AI Action (" + actionKeyForEnum(action) + ")",
-                                      sysCtx,
-                                      fullUserPrompt,
-                                      minRecOutput,
-                                      false,
-                                      maxTokens,
-                                      ctxWindow)) {
-        return;
-    }
-
-    AiTask task;
-    task.priority = TaskPriority::High_UserAction;
-    task.targetType = (action == AiEditAction::ExplainCode)
-                          ? TaskTargetType::ExplainToDialog
-                          : TaskTargetType::ModifyEditorCode;
-    task.targetEditor = editor;
-    task.filePath = editor->filePath();
-    task.llmModel = cfg.llmIdentifier();
-    task.maxOutputTokens = maxTokens;
-    task.contextWindow = ctxWindow;
-    task.systemPrompt = sysCtx;
-    task.userPrompt = fullUserPrompt;
-    task.stream = true;
-
-    m_taskQueue->enqueueTask(task);
-}
-
-void MainWindow::onEditorAiContinue(CodeEditor* editor, const QString& followUpInstruction, bool seamlessAppend) {
-    if (!editor || !editor->hasLastAiContext()) return;
-
-    const auto& cfg = ConfigManager::instance().aiConfig();
-    QString customSuffix = ConfigManager::instance().promptTemplate("CustomPrompt");
-
-    QString userPrompt;
-    if (seamlessAppend) {
-        userPrompt = QStringLiteral(
-            "Continue outputting ONLY the remaining raw code from the exact point where you stopped, "
-            "without repeating any already generated lines and without markdown fences:");
-    } else {
-        QTextCursor c = editor->textCursor();
-        QString currentCode = c.hasSelection() ? c.selectedText().replace(QChar(0x2029), '\n') : editor->toPlainText();
-        userPrompt = followUpInstruction
-                     + (customSuffix.isEmpty() ? QString() : ("\n" + customSuffix))
-                     + "\n\nCurrent code state:\n" + currentCode;
-    }
-
-    AiTask task;
-    task.priority = TaskPriority::High_UserAction;
-    task.targetType = (editor->lastAiAction() == AiEditAction::ExplainCode)
-                          ? TaskTargetType::ExplainToDialog
-                          : TaskTargetType::ModifyEditorCode;
-    task.targetEditor = editor;
-    task.filePath = editor->filePath();
-    task.llmModel = cfg.llmIdentifier();
-    task.maxOutputTokens = cfg.maxOutputCodeTokens;
-    task.contextWindow = cfg.contextWindow;
-    task.systemPrompt = editor->lastAiSystemPrompt();
-    task.conversationHistory = editor->lastAiHistory();
-    task.userPrompt = userPrompt;
-    task.isContinuation = true;
-    task.appendToPreviousOutput = seamlessAppend;
-    task.stream = true;
-
-    m_taskQueue->enqueueTask(task);
-}
-
-void MainWindow::onTaskStreamChunk(const AiTask& task, const QString& chunk) {
-    if (task.targetType == TaskTargetType::ProjectCustomPrompt) {
-        if (auto win = m_projectPromptWindows.value(task.taskId)) {
-            win->appendStreamChunk(chunk);
-        }
-    }
-}
-
-void MainWindow::onTaskCompleted(const AiTask& task, const QString& resultText) {
-    if (task.targetEditor) {
-        QVector<AiChatMessage> updatedHistory = task.conversationHistory;
-        updatedHistory.append({"user", task.userPrompt});
-        updatedHistory.append({"assistant", resultText});
-        task.targetEditor->setLastAiConversationContext(
-            task.systemPrompt,
-            updatedHistory,
-            task.targetType == TaskTargetType::ExplainToDialog ? AiEditAction::ExplainCode : AiEditAction::CustomPrompt);
-        updateAiActionsState();
-    }
-
-    if (task.targetType == TaskTargetType::ProjectCustomPrompt) {
-        if (auto win = m_projectPromptWindows.take(task.taskId)) {
-            win->finalizeResponse(resultText);
-        }
-        return;
-    }
-
-    if (task.targetType != TaskTargetType::ExplainToDialog) return;
-
-    auto* resWin = new ProjectPromptResultDialog(
-        "Explain Code: " + (task.filePath.isEmpty() ? QStringLiteral("Selection") : QFileInfo(task.filePath).fileName()),
-        m_projectMgr->projectRootPath(),
-        task.taskId,
-        task.systemPrompt,
-        task.userPrompt,
-        this);
-    resWin->setWindowTitle("AI Code Explanation");
-    resWin->finalizeResponse(resultText);
-
-    connect(resWin, &ProjectPromptResultDialog::cancelTaskRequested, m_taskQueue, &AiTaskQueue::cancelTaskById);
-    connect(resWin, &ProjectPromptResultDialog::continueRequestTriggered, this,
-            [this](ProjectPromptResultDialog* dlgPtr,
-                   const QString& sysP,
-                   const QVector<AiChatMessage>& history,
-                   const QString& followUpUserPrompt,
-                   bool seamlessAppend) {
-                if (!dlgPtr) return;
-                const auto& aiCfg = ConfigManager::instance().aiConfig();
-                AiTask contTask;
-                contTask.priority = TaskPriority::High_UserAction;
-                contTask.targetType = TaskTargetType::ProjectCustomPrompt;
-                contTask.filePath = "[Explain Code — Continue]";
-                contTask.llmModel = aiCfg.llmIdentifier();
-                contTask.maxOutputTokens = aiCfg.maxOutputCodeTokens;
-                contTask.contextWindow = aiCfg.contextWindow;
-                contTask.systemPrompt = sysP;
-                contTask.conversationHistory = history;
-                contTask.userPrompt = followUpUserPrompt;
-                contTask.isContinuation = true;
-                contTask.appendToPreviousOutput = seamlessAppend;
-                contTask.stream = true;
-
-                QString newId = m_taskQueue->enqueueTask(contTask);
-                m_projectPromptWindows.insert(newId, dlgPtr);
-                dlgPtr->beginFollowUpStream(newId, followUpUserPrompt, seamlessAppend);
-            });
-
-    resWin->show();
-}
-
-void MainWindow::onTaskFailed(const AiTask& task, const QString& errorText) {
-    if (task.targetType == TaskTargetType::ProjectCustomPrompt) {
-        if (auto win = m_projectPromptWindows.take(task.taskId)) {
-            win->markFailedOrCancelled("AI Request Error: " + errorText);
-        }
-    }
-    statusBar()->showMessage("AI Request Error: " + errorText, 6000);
-    if (task.priority == TaskPriority::High_UserAction)
-        QMessageBox::warning(this, "AI Request Failed", "Error communicating with LLM endpoint:\n" + errorText);
-}
-
-void MainWindow::onTaskCancelled(const AiTask& task) {
-    if (task.targetType == TaskTargetType::ProjectCustomPrompt) {
-        if (auto win = m_projectPromptWindows.take(task.taskId)) {
-            win->markFailedOrCancelled("Generation cancelled by user.");
-        }
-    }
-}
-
-void MainWindow::onAiPreferences() {
-    const AiConnectionConfig prevCfg = ConfigManager::instance().aiConfig();
-    AiPreferencesDialog dlg(m_aiProvider, this);
-    if (dlg.exec() == QDialog::Accepted) {
-        auto& cfgMgr = ConfigManager::instance();
-        cfgMgr.setAiProfiles(dlg.resultProfiles(), dlg.resultActiveProfileName());
-        cfgMgr.setAiConfig(dlg.resultConfig());
-        cfgMgr.setAiBehavior(dlg.resultBehavior());
-        cfgMgr.setPromptTemplates(dlg.resultPrompts());
-
-        refreshProfileSelectors();
-
-        if (cfgMgr.aiBehavior().autoStartLocalExecutable) {
-            LocalLlmProcessManager::instance().syncWithProfile(cfgMgr.aiConfig(), true);
-        }
-
-        // Если изменился профиль, URL, ключ, бэкенд или мы ещё не подключены — запускаем Test/Fetch
-        const AiConnectionConfig newCfg = cfgMgr.aiConfig();
-        if (m_llmConnState != LlmConnectionState::Connected ||
-            prevCfg.profileName != newCfg.profileName ||
-            prevCfg.backend != newCfg.backend ||
-            prevCfg.endpointUrl != newCfg.endpointUrl ||
-            prevCfg.apiKey != newCfg.apiKey ||
-            prevCfg.localExecutablePath != newCfg.localExecutablePath ||
-            prevCfg.localCommandLineArgs != newCfg.localCommandLineArgs) {
-            startLlmConnectionCheck(true);
-        }
-
-        m_projectMgr->saveProjectFile();
-        m_inspectorDock->refreshDisplay();
-        m_projectTree->viewport()->update();
-        if (cfgMgr.aiBehavior().autoSummaryMode != AutoSummaryMode::None) {
-            for (int i = 0; i < m_tabWidget->count(); ++i) {
-                if (auto* ed = m_tabWidget->editorAt(i); ed && !ed->filePath().isEmpty()) {
-                    m_summaryWorker->checkAndScheduleFileSummary(ed->filePath(), ed->toPlainText().toUtf8());
-                }
-            }
-        }
-    } else {
-        const auto& cfgMgr = ConfigManager::instance();
-        if (cfgMgr.aiBehavior().autoStartLocalExecutable) {
-            LocalLlmProcessManager::instance().syncWithProfile(cfgMgr.aiConfig(), true);
-        }
-        if (m_llmConnState != LlmConnectionState::Connected) {
-            startLlmConnectionCheck(true);
-        }
-    }
 }
 
 void MainWindow::onFindReplaceDialog() {
@@ -2784,32 +1692,12 @@ void MainWindow::dropEvent(QDropEvent* event) {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    if (!m_tabWidget->closeAllDocuments()) {
+        event->ignore();
+        return;
+    }
+    if (m_agentSession) m_agentSession->cancel();
     ConfigManager::instance().setWindowGeometryAndState(saveGeometry(), saveState());
     m_projectMgr->saveProjectFile();
-    if (m_tabWidget->closeAllDocuments()) event->accept();
-    else event->ignore();
-}
-
-void MainWindow::removeSingleFileSummary(const QString& filePath) {
-    if (filePath.isEmpty()) return;
-    QString relPath = m_projectMgr->toRelativePath(filePath);
-    m_taskQueue->cancelFileSummaryTask(relPath);
-    m_inspectorDock->resetLiveSummary(relPath, false);
-    m_projectMgr->removeFileSummary(filePath);
-    statusBar()->showMessage("File summary removed: " + relPath, 3000);
-}
-
-void MainWindow::continueSingleFileSummary(const QString& filePath) {
-    if (filePath.isEmpty()) return;
-    QByteArray content;
-    if (auto* ed = m_tabWidget->findEditorByPath(filePath)) {
-        content = ed->toPlainText().toUtf8();
-    } else {
-        QFile f(filePath);
-        if (!f.open(QIODevice::ReadOnly)) return;
-        content = f.readAll();
-    }
-    if (content.trimmed().isEmpty()) return;
-    m_summaryWorker->continueFileSummary(filePath, content);
-    statusBar()->showMessage("Continuing file summary generation...", 3000);
+    event->accept();
 }

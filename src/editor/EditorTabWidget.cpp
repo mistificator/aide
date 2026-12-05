@@ -248,6 +248,20 @@ void EditorTabWidget::setProjectRootPath(const QString& rootPath) {
     }
 }
 
+void EditorTabWidget::setProjectMode(ProjectMode mode) {
+    m_projectMode = mode;
+    for (int i = 0; i < count(); ++i) {
+        if (auto* ed = editorAt(i)) ed->setProjectMode(mode);
+    }
+}
+
+void EditorTabWidget::setAvailableSkills(const QVector<SkillDefinition>& skills) {
+    m_availableSkills = skills;
+    for (int i = 0; i < count(); ++i) {
+        if (auto* ed = editorAt(i)) ed->setAvailableSkills(skills);
+    }
+}
+
 void EditorTabWidget::refreshEditorModeBar(CodeEditor* ed) {
     int idx = indexOfEditor(ed);
     if (idx < 0) return;
@@ -265,6 +279,14 @@ void EditorTabWidget::refreshEditorModeBar(CodeEditor* ed) {
             page->mdViewer->setDocumentContent(ed->toPlainText(), m_projectRootPath);
         }
     }
+}
+
+void EditorTabWidget::handleFileRenamed(CodeEditor* ed, const QString& newFilePath) {
+    if (!ed || indexOfEditor(ed) < 0) return;
+    ed->setFilePathAfterRename(newFilePath);
+    updateTabTitle(ed);
+    refreshEditorModeBar(ed);
+    if (ed == currentEditor()) emit activeEditorChanged(ed);
 }
 
 void EditorTabWidget::toggleCurrentMarkdownViewMode() {
@@ -449,6 +471,8 @@ CodeEditor* EditorTabWidget::openFile(const QString& filePath) {
 }
 
 void EditorTabWidget::registerEditor(CodeEditor* ed) {
+    ed->setProjectMode(m_projectMode);
+    ed->setAvailableSkills(m_availableSkills);
     connect(ed->document(), &QTextDocument::modificationChanged, this, [this, ed](bool) {
         updateTabTitle(ed);
     });

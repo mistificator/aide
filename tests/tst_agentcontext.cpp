@@ -1,0 +1,351 @@
+#include <QtTest>
+#include <QJsonDocument>
+#include "agent/AgentContextBuilder.h"
+
+class TestAgentContext : public QObject {
+    Q_OBJECT
+private slots:
+    void compactArgumentsExcludePatchBodies();
+    void stateKeepsPinnedInformation();
+    void oldEventsAreAggregatedAndRecentEventsRemain();
+    void mergesReadRangesAndOmitsThoughtEcho();
+    void tracksClippedReadVisibilityAndResetHints();
+    void largeContextWindowUsesExpandedExcerptBudgets();
+    void editBudgetReminderTriggersOnlyInEditModeWithoutPatches();
+    void preparationChoosesSmallerBudgetWithoutMutatingJournal();
+    void preparationRejectsOversizedPinnedGoal();
+    void emptyJournalFitsAtFirstLevel();
+};
+
+static AgentContextState makeState() {
+    AgentContextState state;
+    state.sessionId = QStringLiteral("session-1");
+    state.goal = QStringLiteral("Preserve every constraint exactly.");
+    state.activeFileRel = QStringLiteral("src/main.cpp");
+    state.step = 8;
+    state.maxSteps = 24;
+    state.changedFiles = QJsonArray{QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}};
+    return state;
+}
+
+void TestAgentContext::compactArgumentsExcludePatchBodies() {
+    const QJsonObject patchArgs{
+        {QStringLiteral("path"), QStringLiteral("src/a.cpp")},
+        {QStringLiteral("start_line"), 10},
+        {QStringLiteral("end_line"), 20},
+        {QStringLiteral("expected_sha256"), QStringLiteral("hash")},
+        {QStringLiteral("old_text"), QStringLiteral("secret old source")},
+        {QStringLiteral("new_text"), QStringLiteral("large replacement")}
+    };
+    const QJsonObject compactPatch = QJsonDocument::fromJson(
+                                         AgentContextBuilder::compactActionArguments(patchArgs).toUtf8()).object();
+    QCOMPARE(compactPatch.size(), 4);
+    QCOMPARE(compactPatch[QStringLiteral("path")].toString(), QStringLiteral("src/a.cpp"));
+    QCOMPARE(compactPatch[QStringLiteral("start_line")].toInt(), 10);
+    QCOMPARE(compactPatch[QStringLiteral("end_line")].toInt(), 20);
+    QCOMPARE(compactPatch[QStringLiteral("expected_sha256")].toString(), QStringLiteral("hash"));
+    QVERIFY(!compactPatch.contains(QStringLiteral("old_text")));
+    QVERIFY(!compactPatch.contains(QStringLiteral("new_text")));
+
+    const QJsonObject searchArgs{
+        {QStringLiteral("path"), QStringLiteral("src")},
+        {QStringLiteral("query"), QStringLiteral("QApplication.*styleHints|Fusion")},
+        {QStringLiteral("case_sensitive"), true},
+        {QStringLiteral("regex"), true},
+        {QStringLiteral("limit"), 40},
+        {QStringLiteral("extra_blob"), QStringLiteral("should be dropped")}
+    };
+    const QJsonObject compactSearch = QJsonDocument::fromJson(
+                                          AgentContextBuilder::compactActionArguments(searchArgs).toUtf8()).object();
+    QCOMPARE(compactSearch.size(), 5);
+    QCOMPARE(compactSearch[QStringLiteral("path")].toString(), QStringLiteral("src"));
+    QCOMPARE(compactSearch[QStringLiteral("query")].toString(), QStringLiteral("QApplication.*styleHints|Fusion"));
+    QCOMPARE(compactSearch[QStringLiteral("case_sensitive")].toBool(), true);
+    QVERIFY(compactSearch.contains(QStringLiteral("regex")));
+    QCOMPARE(compactSearch[QStringLiteral("regex")].toBool(), true);
+    QCOMPARE(compactSearch[QStringLiteral("limit")].toInt(), 40);
+    QVERIFY(!compactSearch.contains(QStringLiteral("extra_blob")));
+
+    // Explicit regex=false must also be preserved and visible in the rendered event header
+    AgentContextState state = makeState();
+    state.changedFiles = QJsonArray();
+    AgentEvent literalSearch;
+    literalSearch.step = 1;
+    literalSearch.action = QStringLiteral("search_text");
+    literalSearch.arguments = QJsonObject{
+        {QStringLiteral("path"), QStringLiteral("src")},
+        {QStringLiteral("query"), QStringLiteral("a.*b")},
+        {QStringLiteral("regex"), false}
+    };
+    literalSearch.result = QStringLiteral("TEXT MATCHES: 0\n");
+    literalSearch.success = true;
+    state.events.append(literalSearch);
+
+    const QString prompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
+    QVERIFY(prompt.contains(QStringLiteral("\"regex\":false")));
+    QVERIFY(prompt.contains(QStringLiteral("\"query\":\"a.*b\"")));
+}
+
+void TestAgentContext::stateKeepsPinnedInformation() {
+    AgentContextState state = makeState();
+    state.goal += QString(2000, QChar('g'));
+    const QString prompt = AgentContextBuilder::buildStatePrompt(state, 0, 10, 10);
+    QVERIFY(prompt.contains(state.goal));
+    QVERIFY(prompt.contains(QStringLiteral("src/main.cpp")));
+    QVERIFY(prompt.contains(QStringLiteral("Current step: 8 of 24")));
+    QVERIFY(prompt.contains(QStringLiteral("No actions yet")));
+}
+
+void TestAgentContext::oldEventsAreAggregatedAndRecentEventsRemain() {
+    AgentContextState state = makeState();
+    for (int i = 0; i < 8; ++i) {
+        AgentEvent event;
+        event.step = i + 1;
+        event.action = QStringLiteral("read_file");
+        event.arguments = QJsonObject{{QStringLiteral("path"), QStringLiteral("src/%1.cpp").arg(i)}};
+        event.result = QStringLiteral("RESULT_%1_").arg(i) + QString(300, QChar('a' + i));
+        event.success = i != 0;
+        state.events.append(event);
+    }
+    const QString prompt = AgentContextBuilder::buildStatePrompt(state, 3, 100, 80);
+    QVERIFY(prompt.contains(QStringLiteral("Older events compacted: 5")));
+    QVERIFY(prompt.contains(QStringLiteral("Earlier failures to avoid repeating")));
+    QVERIFY(!prompt.contains(QStringLiteral("RESULT_2_")));
+    QVERIFY(prompt.contains(QStringLiteral("Step 8 | read_file | ok")));
+    QVERIFY(prompt.contains(QStringLiteral("RESULT_7_")));
+    QVERIFY(prompt.contains(QStringLiteral("characters omitted from prompt")));
+    QVERIFY(prompt.contains(QStringLiteral("src/0.cpp")));
+}
+
+void TestAgentContext::mergesReadRangesAndOmitsThoughtEcho() {
+    AgentContextState state = makeState();
+    state.changedFiles = QJsonArray();
+
+    auto makeReadEvent = [](int step, const QString& path, const QString& sha,
+                            int start, int end, int total, const QString& thought) {
+        AgentEvent ev;
+        ev.step = step;
+        ev.action = QStringLiteral("read_file");
+        ev.arguments = QJsonObject{
+            {QStringLiteral("path"), path},
+            {QStringLiteral("start_line"), start},
+            {QStringLiteral("end_line"), end}
+        };
+        ev.result = QStringLiteral("FILE: %1\nSHA256 (entire current file/buffer): %2\nLINES: %3-%4 OF %5\nCONTENT:\n%3: code")
+                        .arg(path, sha)
+                        .arg(start)
+                        .arg(end)
+                        .arg(total);
+        ev.success = true;
+        ev.thought = thought;
+        return ev;
+    };
+
+    state.events.append(makeReadEvent(1, QStringLiteral("src/a.cpp"), QStringLiteral("sha-a"), 10, 40, 200,
+                                      QStringLiteral("Initial hypothesis about parent_webpage")));
+    state.events.append(makeReadEvent(2, QStringLiteral("src/a.cpp"), QStringLiteral("sha-a"), 25, 50, 200,
+                                      QStringLiteral("Check overlapping tail")));
+    state.events.append(makeReadEvent(3, QStringLiteral("src/a.cpp"), QStringLiteral("sha-a"), 51, 70, 200,
+                                      QStringLiteral("Continue adjacent lines")));
+    state.events.append(makeReadEvent(4, QStringLiteral("src/b.cpp"), QStringLiteral("sha-b1"), 1, 30, 50,
+                                      QStringLiteral("Inspect second file")));
+
+    AgentEvent patchEvent;
+    patchEvent.step = 5;
+    patchEvent.action = QStringLiteral("apply_patch");
+    patchEvent.arguments = QJsonObject{{QStringLiteral("path"), QStringLiteral("src/b.cpp")}};
+    patchEvent.result = QStringLiteral("PATCH APPLIED TO UNSAVED EDITOR BUFFER: src/b.cpp\nSHA256 BEFORE: sha-b1\nSHA256 AFTER: sha-b2\n");
+    patchEvent.success = true;
+    patchEvent.thought = QStringLiteral("Apply minimal fix to b.cpp");
+    state.events.append(patchEvent);
+
+    const QString prompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
+    QVERIFY(prompt.contains(QStringLiteral("src/a.cpp | sha256=sha-a | read_lines=10-70 of 200 | step 3")));
+    QVERIFY(prompt.contains(QStringLiteral("src/b.cpp | sha256=sha-b2 | patched_unsaved")));
+    // Past thoughts must NOT be echoed back into the prompt (prevents hypothesis echo chamber)
+    QVERIFY(!prompt.contains(QStringLiteral("Thought:")));
+    QVERIFY(!prompt.contains(QStringLiteral("Initial hypothesis about parent_webpage")));
+    QVERIFY(!prompt.contains(QStringLiteral("Apply minimal fix to b.cpp")));
+}
+
+void TestAgentContext::tracksClippedReadVisibilityAndResetHints() {
+    AgentContextState state = makeState();
+    state.changedFiles = QJsonArray();
+    state.hypothesisResetHint = QStringLiteral("Discard repeated hypothesis and inspect unread handlers.");
+
+    QStringList numbered;
+    for (int i = 1; i <= 120; ++i) {
+        numbered.append(QStringLiteral("%1: int variable_line_%2 = %2; // padding text for clipping").arg(i, 6).arg(i));
+    }
+
+    AgentEvent bigRead;
+    bigRead.step = 1;
+    bigRead.action = QStringLiteral("read_file");
+    bigRead.arguments = QJsonObject{
+        {QStringLiteral("path"), QStringLiteral("src/big.cpp")},
+        {QStringLiteral("start_line"), 1},
+        {QStringLiteral("end_line"), 120}
+    };
+    bigRead.result = QStringLiteral(
+                         "FILE: src/big.cpp\nSHA256 (entire current file/buffer): sha-big\n"
+                         "LINES: 1-120 OF 200\nCONTENT (the 'N: ' prefixes are display labels, not source text):\n") +
+                     numbered.join(QLatin1Char('\n'));
+    bigRead.success = true;
+    state.events.append(bigRead);
+
+    QMap<QString, QVector<AgentLineRange>> visibleRanges;
+    QMap<QString, int> clippedLines;
+    const QString normalPrompt = AgentContextBuilder::buildStatePrompt(
+        state, 10, 1200, 600, &visibleRanges, &clippedLines);
+
+    QVERIFY(visibleRanges.contains(QStringLiteral("src/big.cpp")));
+    QCOMPARE(visibleRanges.value(QStringLiteral("src/big.cpp")).size(), 1);
+    const AgentLineRange vis = visibleRanges.value(QStringLiteral("src/big.cpp")).first();
+    QCOMPARE(vis.start, 1);
+    QVERIFY(vis.end > 1 && vis.end < 120);
+    QCOMPARE(clippedLines.value(QStringLiteral("src/big.cpp")), vis.end);
+    // The last reported visible line must actually appear complete in the prompt, and the next line must be clipped/incomplete
+    QVERIFY(normalPrompt.contains(QStringLiteral("int variable_line_%1 = %1; // padding text for clipping").arg(vis.end)));
+    QVERIFY(!normalPrompt.contains(QStringLiteral("int variable_line_%1 = %1; // padding text for clipping").arg(vis.end + 1)));
+
+    QVERIFY(normalPrompt.contains(QStringLiteral("visible now: 1-%1; other lines clipped, re-read if needed").arg(vis.end)));
+    QVERIFY(normalPrompt.contains(QStringLiteral("HYPOTHESIS RESET: Discard repeated hypothesis and inspect unread handlers.")));
+
+    // When forcePatchOrFinalStep is active, search/read are disabled while apply_patch and final remain open
+    state.forcePatchOrFinalStep = true;
+    state.forcePatchOrFinalReason = QStringLiteral("Repeated search/read loop detected.");
+    const QString patchOrFinalPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 1200, 600);
+    QVERIFY(patchOrFinalPrompt.contains(QStringLiteral("PATCH OR FINAL STEP (SEARCH/READ DISABLED): Repeated search/read loop detected.")));
+    QVERIFY(patchOrFinalPrompt.contains(QStringLiteral("Call apply_patch now")));
+    QVERIFY(!patchOrFinalPrompt.contains(QStringLiteral("HYPOTHESIS RESET:")));
+    QVERIFY(!patchOrFinalPrompt.contains(QStringLiteral("FINAL STEP (TOOLS DISABLED)")));
+
+    // When forceFinalStep is active, tools are disabled and it supersedes both forcePatchOrFinalStep and hypothesis reset
+    state.forceFinalStep = true;
+    state.forceFinalReason = QStringLiteral("Repeated action loop detected.");
+    const QString finalPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 1200, 600);
+    QVERIFY(finalPrompt.contains(QStringLiteral("FINAL STEP (TOOLS DISABLED): Repeated action loop detected.")));
+    QVERIFY(finalPrompt.contains(QStringLiteral("Return ONLY {\"action\":\"final\",\"answer\":\"...\"}")));
+    QVERIFY(!finalPrompt.contains(QStringLiteral("PATCH OR FINAL STEP")));
+    QVERIFY(!finalPrompt.contains(QStringLiteral("HYPOTHESIS RESET:")));
+}
+
+void TestAgentContext::largeContextWindowUsesExpandedExcerptBudgets() {
+    AgentContextState state = makeState();
+    state.changedFiles = QJsonArray();
+
+    // Simulate a ~7600-char 200-line file read (the exact size that previously got clipped at 5000 chars)
+    QStringList numbered;
+    for (int i = 1; i <= 200; ++i) {
+        numbered.append(QStringLiteral("%1: void handler_%2() { /* padding line */ }").arg(i, 6).arg(i));
+    }
+    AgentEvent readEvent;
+    readEvent.step = 1;
+    readEvent.action = QStringLiteral("read_file");
+    readEvent.arguments = QJsonObject{
+        {QStringLiteral("path"), QStringLiteral("mainwindow.cpp")},
+        {QStringLiteral("start_line"), 1},
+        {QStringLiteral("end_line"), 200}
+    };
+    readEvent.result = QStringLiteral(
+                           "FILE: mainwindow.cpp\nSHA256 (entire current file/buffer): sha-mw\n"
+                           "LINES: 1-200 OF 415\nCONTENT (the 'N: ' prefixes are display labels, not source text):\n") +
+                       numbered.join(QLatin1Char('\n'));
+    readEvent.success = true;
+    state.events.append(readEvent);
+
+    const AgentContextPreparation large = AgentContextBuilder::prepare(
+        QStringLiteral("System"), state, 131072, 4096);
+    QVERIFY(large.context.fits);
+    QCOMPARE(large.compactionLevel, 0);
+    QCOMPARE(large.recentExcerptChars, 24000);
+    QCOMPARE(large.mediumExcerptChars, 8000);
+    QVERIFY(large.clippedReadLastVisibleLine.isEmpty());
+    QVERIFY(large.context.userPrompt.contains(QStringLiteral("void handler_200()")));
+
+    const AgentContextPreparation medium = AgentContextBuilder::prepare(
+        QStringLiteral("System"), state, 32768, 2048);
+    QVERIFY(medium.context.fits);
+    QCOMPARE(medium.compactionLevel, 0);
+    QCOMPARE(medium.recentExcerptChars, 14000);
+    QCOMPARE(medium.mediumExcerptChars, 4500);
+    QVERIFY(medium.clippedReadLastVisibleLine.isEmpty());
+    QVERIFY(medium.context.userPrompt.contains(QStringLiteral("void handler_200()")));
+
+    const AgentContextPreparation compact = AgentContextBuilder::prepare(
+        QStringLiteral("System"), state, 8192, 512);
+    QVERIFY(compact.context.fits);
+    QCOMPARE(compact.recentExcerptChars, 5000);
+    QVERIFY(compact.clippedReadLastVisibleLine.contains(QStringLiteral("mainwindow.cpp")));
+    QVERIFY(!compact.context.userPrompt.contains(QStringLiteral("void handler_200()")));
+}
+
+void TestAgentContext::editBudgetReminderTriggersOnlyInEditModeWithoutPatches() {
+    AgentContextState state = makeState();
+    state.changedFiles = QJsonArray();
+    state.step = 18;
+    state.maxSteps = 24;
+    state.editMode = true;
+    const QString editPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
+    QVERIFY(editPrompt.contains(QStringLiteral("EDIT BUDGET REMINDER: 6 step(s) remain")));
+
+    state.editMode = false;
+    const QString readOnlyPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
+    QVERIFY(!readOnlyPrompt.contains(QStringLiteral("EDIT BUDGET REMINDER")));
+
+    state.editMode = true;
+    state.changedFiles = QJsonArray{QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}};
+    const QString patchedPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
+    QVERIFY(!patchedPrompt.contains(QStringLiteral("EDIT BUDGET REMINDER")));
+
+    state.changedFiles = QJsonArray();
+    state.step = 24;
+    const QString finalPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
+    QVERIFY(finalPrompt.contains(QStringLiteral("FINAL STEP")));
+    QVERIFY(!finalPrompt.contains(QStringLiteral("EDIT BUDGET REMINDER")));
+}
+
+void TestAgentContext::preparationChoosesSmallerBudgetWithoutMutatingJournal() {
+    AgentContextState state = makeState();
+    for (int i = 0; i < 30; ++i) {
+        AgentEvent event;
+        event.step = i + 1;
+        event.action = QStringLiteral("read_file");
+        event.result = QString(12000, QChar('x')) + QString::number(i);
+        event.success = true;
+        state.events.append(event);
+    }
+    const AgentContextPreparation result = AgentContextBuilder::prepare(
+        QStringLiteral("Required system prompt"), state, 4096, 128);
+    QVERIFY(result.context.fits);
+    QVERIFY(result.compactionLevel > 0);
+    QVERIFY(result.maxDetailedEvents > 0);
+    QVERIFY(result.maxDetailedEvents < state.events.size());
+    QVERIFY(result.context.userPrompt.contains(state.goal));
+    QVERIFY(result.context.report.contains(QStringLiteral("Prompt ~")));
+    QCOMPARE(state.events.size(), 30);
+    QCOMPARE(state.events.first().result.size(), 12001);
+    QCOMPARE(state.events.last().result.size(), 12002);
+}
+
+void TestAgentContext::preparationRejectsOversizedPinnedGoal() {
+    AgentContextState state = makeState();
+    state.goal = QString(10000, QChar('z'));
+    const AgentContextPreparation result = AgentContextBuilder::prepare(
+        QStringLiteral("Required system prompt"), state, 1024, 128);
+    QVERIFY(!result.context.fits);
+    QCOMPARE(result.compactionLevel, 6);
+    QVERIFY(result.context.userPrompt.contains(state.goal));
+    QVERIFY(!result.context.error.isEmpty());
+}
+
+void TestAgentContext::emptyJournalFitsAtFirstLevel() {
+    const AgentContextPreparation result = AgentContextBuilder::prepare(
+        QStringLiteral("System"), makeState(), 4096, 256);
+    QVERIFY(result.context.fits);
+    QCOMPARE(result.compactionLevel, 0);
+    QCOMPARE(result.context.maxOutputTokens, 256);
+}
+
+QTEST_GUILESS_MAIN(TestAgentContext)
+#include "tst_agentcontext.moc"

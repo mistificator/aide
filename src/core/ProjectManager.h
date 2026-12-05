@@ -4,8 +4,10 @@
 #include <QString>
 #include <QStringList>
 #include <QMap>
+#include <QHash>
 #include <QSet>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QTimer>
 #include <functional>
 #include "ConfigManager.h"
@@ -33,7 +35,9 @@ public:
 
     explicit ProjectManager(QObject* parent = nullptr);
 
-    bool openProjectFolder(const QString& folderPath, const ProgressCallback& progressCb = nullptr);
+    bool openProjectFolder(const QString& folderPath,
+                           const ProgressCallback& progressCb = nullptr,
+                           QString* outError = nullptr);
     void closeProject();
     bool saveProjectFile();
 
@@ -63,7 +67,13 @@ public:
     void reconcileProjectStructure(const ProgressCallback& progressCb = nullptr, bool fullDiskScan = false);
 
     QString projectSystemPrompt(const QString& subprojectRel = {}) const;
+    QString inheritedProjectSystemPrompt(const QString& subprojectRel = {}) const;
+    QString buildInheritedInstructionContext(const QString& subprojectRel = {},
+                                             const QString& targetPath = {}) const;
     void setProjectSystemPrompt(const QString& prompt, const QString& subprojectRel = {});
+
+    ProjectMode projectMode() const;
+    void setProjectMode(ProjectMode mode);
 
     QString projectSummary(const QString& subprojectRel = {}) const;
     QString projectSummaryLlm(const QString& subprojectRel = {}) const;
@@ -109,6 +119,7 @@ public:
 signals:
     void projectLoaded(const QString& rootPath);
     void projectClosed();
+    void projectModeChanged(ProjectMode newMode);
     void fileContextChanged(const QString& relPath);
     void projectContextChanged();
     void subprojectsChanged();
@@ -122,6 +133,7 @@ private:
         QString projectName;
         QString systemPrompt;
         QString summary;
+        ProjectMode projectMode = ProjectMode::Code;
         QString summaryLlm;
         bool summaryDirty = false;
         QDateTime updatedAt;
@@ -133,6 +145,8 @@ private:
     QString parentSubprojectRel(const QString& subRel) const;
     QString owningStorageNodeForRelPath(const QString& relPath) const;
     void ensureVirtualSubprojectChain(const QString& dirRel);
+    void markSelfWriteDir(const QString& absFilePath) const;
+    bool isSelfWriteSuppressed(const QString& absDirPath) const;
 
     static QString defaultAideFilePathForDir(const QString& absDirPath);
     static QString findExistingAideFileInDir(const QString& absDirPath);
@@ -140,7 +154,8 @@ private:
     bool loadNodeFromDisk(const QString& subRel,
                           const QString& aidePath,
                           QMap<QString, FileContextData>& outLoadedFiles,
-                          QMap<QString, ProjectNodeData>& outLoadedVirtualNodes);
+                          QMap<QString, ProjectNodeData>& outLoadedVirtualNodes,
+                          QString* outError = nullptr);
     bool saveNodeToDisk(const ProjectNodeData& storageNode) const;
     void rebuildWatcherPaths();
     void reassignAllFilesToNearestOwners();
@@ -151,6 +166,8 @@ private:
     QStringList m_allProjectFiles;              // все неигнорируемые файлы проекта (relPath) для быстрого поиска
     QFileSystemWatcher* m_fsWatcher = nullptr;
     QTimer m_watchDebounceTimer;
+    mutable QElapsedTimer m_selfWriteClock;
+    mutable QHash<QString, qint64> m_suppressedWatchDirs;
     bool m_reconciling = false;
     int m_batchDepth = 0;
     bool m_batchProjectDirty = false;

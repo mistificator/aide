@@ -205,6 +205,26 @@ QPixmap AppIcon::renderActionPixmap(ActionIcon type, int size) {
         drawAiSpark(p, QPointF(s * 0.74, s * 0.24), s * 0.14, QColor("#8be9fd"));
         break;
     }
+    case ActionIcon::AgentTaskWizard: {
+        drawFolderBase(p, s, QColor("#bd93f9"));
+        p.setPen(QPen(QColor("#8be9fd"), qMax(1.2, s * 0.05), Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        QPainterPath flow;
+        flow.moveTo(s * 0.31, s * 0.48);
+        flow.lineTo(s * 0.50, s * 0.59);
+        flow.lineTo(s * 0.69, s * 0.48);
+        flow.moveTo(s * 0.50, s * 0.59);
+        flow.lineTo(s * 0.50, s * 0.70);
+        p.drawPath(flow);
+
+        p.setPen(QPen(QColor("#50fa7b"), qMax(1.2, s * 0.045)));
+        p.setBrush(QColor("#232534"));
+        for (const QPointF& center : {QPointF(s * 0.29, s * 0.46), QPointF(s * 0.71, s * 0.46),
+                                      QPointF(s * 0.50, s * 0.72)}) {
+            p.drawEllipse(center, s * 0.065, s * 0.065);
+        }
+        drawAiSpark(p, QPointF(s * 0.74, s * 0.23), s * 0.13, QColor("#ffb86c"));
+        break;
+    }
     case ActionIcon::ProjectSummaryRebuild: {
         drawFolderBase(p, s, QColor("#bd93f9"));
         drawRefreshArrows(p, QPointF(s * 0.50, s * 0.57), s * 0.16, qMax(1.4, s * 0.065), QColor("#50fa7b"));

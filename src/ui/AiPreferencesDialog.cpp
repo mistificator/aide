@@ -1,6 +1,7 @@
 // src/ui/AiPreferencesDialog.cpp
 #include "AiPreferencesDialog.h"
 #include "../ai/AiProvider.h"
+#include "../core/ModelPresets.h"
 #include <QTabWidget>
 #include <QFormLayout>
 #include <QVBoxLayout>
@@ -48,17 +49,36 @@ struct PromptActionMeta {
 };
 
 constexpr PromptActionMeta kPromptActions[] = {
-    {"ExplainCode",         "Explain Code",                             "Triggered by 'AI -> Current File -> Explain Code'. Output is rendered as Markdown in a dialog."},
-    {"RefactorCode",        "Refactor & Clean Up",                      "Triggered by 'AI -> Current File -> Refactor & Clean Up'. Replaces selected or full code in editor."},
-    {"FindBugs",            "Find Bugs & Edge Cases",                   "Triggered by 'AI -> Current File -> Find Bugs & Edge Cases'. Replaces selected or full code in editor."},
-    {"OptimizePerformance", "Optimize Performance",                     "Triggered by 'AI -> Current File -> Optimize Performance'. Replaces selected or full code in editor."},
-    {"AddDocumentation",    "Add Documentation / Comments",             "Triggered by 'AI -> Current File -> Add Documentation / Comments'. Replaces selected or full code in editor."},
-    {"GenerateUnitTests",   "Generate Unit Tests",                      "Triggered by 'AI -> Current File -> Generate Unit Tests'. Replaces or appends unit test code in editor."},
-    {"CompleteCode",        "Complete / Continue Code",                 "Triggered by 'AI -> Current File -> Complete / Continue Code'. Completes implementation in editor."},
-    {"CustomPrompt",        "Custom Prompt... (Document Instruction)",  "Appended after user's custom instruction in 'AI -> Current File -> Custom Prompt...' for a document."},
-    {"ProjectCustomPrompt", "Custom Prompt for Project... (Markdown)",  "Appended after user's custom instruction in 'AI -> Project -> Custom Prompt...'. Requests Markdown output."},
-    {"FileSummary",         "Rebuild File Summary",                     "Used when indexing a source file into Markdown summary (background or manual)."},
-    {"ProjectSummary",      "Rebuild Project Summary",                  "Used when synthesizing the global project architecture summary from file summaries."}
+    {"ExplainCode",         "Code: Explain Code",                       "Triggered by 'AI -> Current File -> Explain Code'. Output is rendered as Markdown in a dialog."},
+    {"RefactorCode",        "Code: Refactor & Clean Up",                "Triggered by 'AI -> Current File -> Refactor & Clean Up'. Replaces selected or full code in editor."},
+    {"FindBugs",            "Code: Find Bugs & Edge Cases",             "Triggered by 'AI -> Current File -> Find Bugs & Edge Cases'. Replaces selected or full code in editor."},
+    {"OptimizePerformance", "Code: Optimize Performance",               "Triggered by 'AI -> Current File -> Optimize Performance'. Replaces selected or full code in editor."},
+    {"AddDocumentation",    "Code: Add Documentation / Comments",       "Triggered by 'AI -> Current File -> Add Documentation / Comments'. Replaces selected or full code in editor."},
+    {"GenerateUnitTests",   "Code: Generate Unit Tests",                "Triggered by 'AI -> Current File -> Generate Unit Tests'. Replaces or appends unit test code in editor."},
+    {"CompleteCode",        "Code: Complete / Continue Code",           "Triggered by 'AI -> Current File -> Complete / Continue Code'. Completes implementation in editor."},
+    {"CustomPrompt",        "Code: Custom Prompt... (Editor Instruction)", "Appended after user's custom instruction in 'AI -> Current File -> Custom Prompt...' for a code project."},
+    {"ProjectCustomPrompt", "Code: Custom Prompt for Project... (Markdown)", "Appended after user's custom instruction in 'AI -> Project -> Custom Prompt...'. Requests Markdown output."},
+    {"FileSummary",         "Code: Rebuild File Summary",               "Used when indexing a source file into Markdown summary (background or manual)."},
+    {"ProjectSummary",      "Code: Rebuild Project Summary",            "Used when synthesizing the global project architecture summary from file summaries."},
+    {"AgentExploreProject", "Agent: Explore Project",                   "Workflow inserted into the agent goal for the Explore Project template."},
+    {"AgentDiagnoseProblem", "Agent: Diagnose Problem",                 "Workflow inserted into the agent goal for the Diagnose Problem template."},
+    {"AgentFixBug",         "Agent: Fix Bug",                           "Workflow inserted into the agent goal for the Fix Bug template."},
+    {"AgentSmallFeature",   "Agent: Small Feature",                     "Workflow inserted into the agent goal for the Small Feature template."},
+    {"AgentRefactorSafely", "Agent: Refactor Safely",                   "Workflow inserted into the agent goal for the Refactor Safely template."},
+    {"AgentDocumentation",  "Agent: Documentation",                     "Workflow inserted into the agent goal for the Documentation template."},
+    {"AgentDraftTests",     "Agent: Draft Tests",                       "Workflow inserted into the agent goal for the Draft Tests template."},
+    {"AgentDocumentEdit",   "Agent: Document Edit",                     "Workflow inserted into the agent goal for the Document Edit template."},
+    {"ExplainText",         "Documents: Explain Text",                  "Used instead of Explain Code for document projects. Output is rendered as Markdown in a dialog."},
+    {"ImproveWriting",      "Documents: Edit & Improve Text",           "Used instead of Refactor & Clean Up. Replaces the selected text or full document."},
+    {"CheckTextConsistency", "Documents: Check Consistency & Gaps",     "Checks and corrects contradictions, continuity, unresolved references, and missing transitions."},
+    {"ImproveTextFlow",     "Documents: Improve Clarity & Flow",        "Improves pacing, paragraph structure, and transitions while preserving substance."},
+    {"AddEditorialNotes",   "Documents: Add Annotations / Notes",       "Adds explanatory or editorial notes without removing the original text."},
+    {"GenerateReviewQuestions", "Documents: Generate Review Questions", "Appends review questions to the complete original document."},
+    {"ContinueDocumentChapter", "Documents: Continue Document / Chapter", "Preserves the original document and appends a continuation matching its style."},
+    {"DocumentCustomPrompt", "Documents: Custom Prompt... (Document)",  "Appended after the user's custom instruction in a document project."},
+    {"DocumentProjectCustomPrompt", "Documents: Collection Custom Prompt...", "Used for collection-level custom prompts and complete Markdown document generation."},
+    {"DocumentSummary",     "Documents: Rebuild Document Summary",      "Used when indexing a document into a structured Markdown summary."},
+    {"DocumentCollectionSummary", "Documents: Rebuild Collection Summary", "Synthesizes an editorial overview of the document collection or book."}
 };
 
 } // namespace
@@ -110,8 +130,9 @@ LocalLlmProcessManager::LocalLlmProcessManager(QObject* parent)
 
     connect(m_process, &QProcess::readyReadStandardOutput, this, [this]() {
         if (!m_process) return;
-        const QString out = QString::fromLocal8Bit(m_process->readAllStandardOutput()).trimmed();
-        if (!out.isEmpty()) {
+        const QByteArray raw = m_process->readAllStandardOutput();
+        if (!raw.isEmpty()) {
+            const QString out = QString::fromLocal8Bit(raw);
             const QString exeName = QFileInfo(m_launchedExecPath).fileName();
             emit debugLog("LLM_STDOUT",
                           QString("%1 [stdout] (PID: %2)").arg(exeName).arg(m_process->processId()),
@@ -121,8 +142,9 @@ LocalLlmProcessManager::LocalLlmProcessManager(QObject* parent)
 
     connect(m_process, &QProcess::readyReadStandardError, this, [this]() {
         if (!m_process) return;
-        const QString err = QString::fromLocal8Bit(m_process->readAllStandardError()).trimmed();
-        if (!err.isEmpty()) {
+        const QByteArray raw = m_process->readAllStandardError();
+        if (!raw.isEmpty()) {
+            const QString err = QString::fromLocal8Bit(raw);
             const QString exeName = QFileInfo(m_launchedExecPath).fileName();
             emit debugLog("LLM_STDERR",
                           QString("%1 [stderr] (PID: %2)").arg(exeName).arg(m_process->processId()),
@@ -151,6 +173,20 @@ LocalLlmProcessManager::LocalLlmProcessManager(QObject* parent)
             this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
                 if (m_killFallbackTimer) m_killFallbackTimer->stop();
                 const QString exeName = QFileInfo(m_launchedExecPath).fileName();
+                if (m_process) {
+                    const QByteArray remOut = m_process->readAllStandardOutput();
+                    if (!remOut.isEmpty()) {
+                        emit debugLog("LLM_STDOUT",
+                                      QString("%1 [stdout] (PID: %2)").arg(exeName).arg(m_process->processId()),
+                                      QString::fromLocal8Bit(remOut));
+                    }
+                    const QByteArray remErr = m_process->readAllStandardError();
+                    if (!remErr.isEmpty()) {
+                        emit debugLog("LLM_STDERR",
+                                      QString("%1 [stderr] (PID: %2)").arg(exeName).arg(m_process->processId()),
+                                      QString::fromLocal8Bit(remErr));
+                    }
+                }
                 emit debugLog("LOCAL_LLM",
                               QString("Process finished: %1 (exit code: %2, status: %3)")
                                   .arg(exeName)
@@ -327,19 +363,32 @@ bool LocalLlmProcessManager::terminateExternalProcessPid(qint64 pid) {
 bool LocalLlmProcessManager::isExecutableRunning(const QString& execPath,
                                                  qint64* outPid,
                                                  bool* outIsExternal) const {
-    if (isManagedRunning()) {
-        if (outPid) *outPid = m_process->processId();
-        if (outIsExternal) *outIsExternal = false;
-        return true;
+    if (outPid) *outPid = 0;
+    if (outIsExternal) *outIsExternal = false;
+
+    const QString normTarget = normalizeExecPath(execPath);
+    if (normTarget.isEmpty()) return false;
+
+    const bool managedRunning = isManagedRunning();
+    if (managedRunning) {
+        const QString normLaunched = normalizeExecPath(m_launchedExecPath);
+#ifdef Q_OS_WIN
+        const bool sameExecutable = normLaunched.compare(normTarget, Qt::CaseInsensitive) == 0;
+#else
+        const bool sameExecutable = normLaunched == normTarget;
+#endif
+        if (sameExecutable) {
+            if (outPid) *outPid = m_process->processId();
+            return true;
+        }
     }
-    const qint64 extPid = findExternalProcessPid(execPath, 0);
+
+    const qint64 extPid = findExternalProcessPid(normTarget, managedRunning ? managedPid() : 0);
     if (extPid > 0) {
         if (outPid) *outPid = extPid;
         if (outIsExternal) *outIsExternal = true;
         return true;
     }
-    if (outPid) *outPid = 0;
-    if (outIsExternal) *outIsExternal = false;
     return false;
 }
 
@@ -657,7 +706,21 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     modelRow->addWidget(m_modelCombo, 1);
     modelRow->addWidget(m_fetchBtn);
 
+    auto* presetRow = new QHBoxLayout();
+    m_modelPresetCombo = new QComboBox(connPage);
+    for (const auto& preset : ModelPresets::all()) {
+        m_modelPresetCombo->addItem(preset.displayName, preset.id);
+    }
+    m_applyModelPresetBtn = new QPushButton("Apply Model Preset", connPage);
+    m_applyModelPresetBtn->setToolTip(
+        "Apply conservative generation, context and output defaults. Fetch models afterwards to replace the context fallback when the provider exposes metadata.");
+    presetRow->addWidget(m_modelPresetCombo, 1);
+    presetRow->addWidget(m_applyModelPresetBtn);
+
     m_statusLabel = new QLabel(connPage);
+    m_statusLabel->setWordWrap(true);
+    m_contextSourceLabel = new QLabel(connPage);
+    m_contextSourceLabel->setWordWrap(true);
 
     m_tempSpin = new QDoubleSpinBox(connPage);
     m_tempSpin->setRange(0.0, 2.0);
@@ -671,6 +734,13 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     m_maxCodeTokensSpin->setRange(64, 262144);
     m_maxCodeTokensSpin->setSingleStep(1024);
     m_maxCodeTokensSpin->setValue(65536);
+
+    m_maxAgentTokensSpin = new QSpinBox(connPage);
+    m_maxAgentTokensSpin->setRange(256, 262144);
+    m_maxAgentTokensSpin->setSingleStep(1024);
+    m_maxAgentTokensSpin->setValue(8192);
+    m_maxAgentTokensSpin->setToolTip(
+        QStringLiteral("Maximum generated tokens per agent step. The actual reserve is reduced when necessary to fit the context window."));
 
     m_maxSummaryTokensSpin = new QSpinBox(connPage);
     m_maxSummaryTokensSpin->setRange(64, 65536);
@@ -694,12 +764,15 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     form->addRow("Endpoint URL:", m_endpointEdit);
     form->addRow("API Key:", m_apiKeyEdit);
     form->addRow("Model Name:", modelRow);
+    form->addRow("Model Preset:", presetRow);
     form->addRow("", m_statusLabel);
     form->addRow("Temperature:", m_tempSpin);
     form->addRow("Top-P:", m_topPSpin);
     form->addRow("Max Output Code Tokens:", m_maxCodeTokensSpin);
+    form->addRow("Max Output Agent Tokens:", m_maxAgentTokensSpin);
     form->addRow("Max Output Summary Tokens:", m_maxSummaryTokensSpin);
     form->addRow("Context Window:", m_ctxWindowSpin);
+    form->addRow("Context Source:", m_contextSourceLabel);
     form->addRow("Request Timeout:", m_timeoutSpin);
     form->addRow("Project Summary Rebuild:", m_summaryIntervalSpin);
     connLay->addLayout(form);
@@ -779,6 +852,17 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     m_localeCombo->setCurrentIndex(selectedLocaleIdx);
     localeLay->addWidget(m_localeCombo, 1);
     behLay->addWidget(localeGroup);
+
+    auto* gitGroup = new QGroupBox("Git Integration (Read Only)", behPage);
+    auto* gitLayout = new QHBoxLayout(gitGroup);
+    gitLayout->addWidget(new QLabel("Git Executable:", gitGroup));
+    m_gitExecutablePathEdit = new QLineEdit(behCfg.gitExecutablePath, gitGroup);
+    m_gitExecutablePathEdit->setPlaceholderText("Auto-detect git from PATH");
+    m_gitExecutablePathEdit->setClearButtonEnabled(true);
+    auto* browseGitButton = new QPushButton("Browse...", gitGroup);
+    gitLayout->addWidget(m_gitExecutablePathEdit, 1);
+    gitLayout->addWidget(browseGitButton);
+    behLay->addWidget(gitGroup);
 
     auto* promptGroup = new QGroupBox("System Prompt Context Composition (When Working with a Document)", behPage);
     auto* promptLay = new QVBoxLayout(promptGroup);
@@ -864,11 +948,11 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     auto* promptsPage = new QWidget(tabs);
     auto* promptsLay = new QVBoxLayout(promptsPage);
 
-    auto* promptsGroup = new QGroupBox("AI Menu && Summary Prompt Templates", promptsPage);
+    auto* promptsGroup = new QGroupBox("AI Menu, Agent && Summary Prompt Templates", promptsPage);
     auto* promptsGroupLay = new QVBoxLayout(promptsGroup);
 
     auto* actionRow = new QHBoxLayout();
-    actionRow->addWidget(new QLabel("AI Menu Action:", promptsGroup));
+    actionRow->addWidget(new QLabel("Prompt / Agent Workflow:", promptsGroup));
     m_promptActionCombo = new QComboBox(promptsGroup);
     for (const auto& meta : kPromptActions) {
         m_promptActionCombo->addItem(QString::fromLatin1(meta.menuLabel), QString::fromLatin1(meta.key));
@@ -881,7 +965,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     m_promptHintLabel->setWordWrap(true);
     promptsGroupLay->addWidget(m_promptHintLabel);
 
-    promptsGroupLay->addWidget(new QLabel("Prompt Instruction Sent to LLM (target code or digest is appended after this prompt):", promptsGroup));
+    promptsGroupLay->addWidget(new QLabel("Prompt instruction or agent workflow sent to the LLM:", promptsGroup));
     m_promptEdit = new QPlainTextEdit(promptsGroup);
     m_promptEdit->setPlaceholderText("Enter prompt template for the selected AI action...");
     promptsGroupLay->addWidget(m_promptEdit, 1);
@@ -936,11 +1020,20 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     connect(m_resetProfilesBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onResetDefaultProfilesClicked);
     connect(m_backendCombo, &QComboBox::currentIndexChanged, this, &AiPreferencesDialog::onBackendChanged);
     connect(m_fetchBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onFetchModelsClicked);
+    connect(m_applyModelPresetBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onApplyModelPresetClicked);
+    connect(m_modelCombo, &QComboBox::currentTextChanged, this, &AiPreferencesDialog::onModelNameChanged);
+    connect(m_ctxWindowSpin, &QSpinBox::valueChanged, this, [this](int) {
+        if (m_updatingProfileUi) return;
+        m_contextWindowSource = QStringLiteral("manual");
+        AiConnectionConfig cfg = resultConfig();
+        m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
+    });
     connect(syncSyntaxExtBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onSyncSyntaxExtensionsClicked);
 
     connect(m_useLocalExecCheck, &QCheckBox::toggled, this, &AiPreferencesDialog::onUseLocalExecToggled);
     connect(m_browseLocalExecBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onBrowseLocalExecClicked);
     connect(m_browseLocalModelBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onBrowseLocalModelClicked);
+    connect(browseGitButton, &QPushButton::clicked, this, &AiPreferencesDialog::onBrowseGitExecutableClicked);
     connect(m_startLocalExecBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onStartLocalExecClicked);
     connect(m_stopLocalExecBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onStopLocalExecClicked);
     connect(m_restartLocalExecBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onRestartLocalExecClicked);
@@ -975,7 +1068,8 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     });
     connect(btns, &QDialogButtonBox::rejected, this, &QDialog::reject);
 
-    connect(m_provider, &AiProvider::modelsFetched, this, [this](const QStringList& models) {
+    connect(m_provider, &AiProvider::modelsFetched, this, [this](quint64 requestId, const QStringList& models) {
+        if (requestId != m_modelsRequestId) return;
         m_fetchBtn->setEnabled(true);
         if (models.isEmpty()) {
             auto& procMgr = LocalLlmProcessManager::instance();
@@ -994,22 +1088,56 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
         m_modelCombo->clear();
         m_modelCombo->addItems(models);
         if (models.contains(current)) m_modelCombo->setCurrentText(current);
+        current = m_modelCombo->currentText().trimmed();
+        if (!current.isEmpty() && m_contextWindowSource != QStringLiteral("manual")) {
+            const ModelPreset preset = ModelPresets::forModel(current);
+            m_updatingProfileUi = true;
+            m_ctxWindowSpin->setValue(preset.contextWindow);
+            m_updatingProfileUi = false;
+            m_contextWindowSource = QStringLiteral("name");
+            m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(resultConfig()));
+        }
         m_statusLabel->setStyleSheet("color: #50fa7b;");
         m_statusLabel->setText(QString("Connected! Found %1 model(s).").arg(models.size()));
     });
+
+    connect(m_provider, &AiProvider::modelContextDetected, this,
+            [this](quint64 requestId, const QString& modelName, int contextWindow) {
+                if (requestId != m_modelsRequestId || m_contextWindowSource == QStringLiteral("manual") ||
+                    modelName != m_modelCombo->currentText().trimmed()) {
+                    return;
+                }
+                m_updatingProfileUi = true;
+                m_ctxWindowSpin->setValue(qBound(1024, contextWindow, 1048576));
+                m_updatingProfileUi = false;
+                m_contextWindowSource = QStringLiteral("api");
+                const AiConnectionConfig cfg = resultConfig();
+                m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
+                m_statusLabel->setStyleSheet("color: #50fa7b;");
+                m_statusLabel->setText(QStringLiteral("Context window detected through provider API: %1 tokens.")
+                                           .arg(m_ctxWindowSpin->value()));
+            });
 
     updateLocalExecProcessUi();
 }
 
 void AiPreferencesDialog::loadProfileIntoUi(const AiConnectionConfig& cfg) {
+    m_modelsRequestId = 0;
+    m_fetchBtn->setEnabled(true);
     m_updatingProfileUi = true;
     m_backendCombo->setCurrentIndex(static_cast<int>(cfg.backend));
     m_endpointEdit->setText(cfg.endpointUrl);
     m_apiKeyEdit->setText(cfg.apiKey);
     m_modelCombo->setCurrentText(cfg.modelName);
+    m_contextWindowSource = cfg.contextWindowSource;
+    const ModelPreset detectedPreset = ModelPresets::forModel(cfg.modelName);
+    const int presetIndex = m_modelPresetCombo->findData(detectedPreset.id);
+    if (presetIndex >= 0) m_modelPresetCombo->setCurrentIndex(presetIndex);
+    m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
     m_tempSpin->setValue(cfg.temperature);
     m_topPSpin->setValue(cfg.topP);
     m_maxCodeTokensSpin->setValue(cfg.maxOutputCodeTokens);
+    m_maxAgentTokensSpin->setValue(cfg.maxOutputAgentTokens);
     m_maxSummaryTokensSpin->setValue(cfg.maxOutputSummaryTokens);
     m_ctxWindowSpin->setValue(cfg.contextWindow);
     m_timeoutSpin->setValue(cfg.timeoutSec);
@@ -1035,8 +1163,10 @@ void AiPreferencesDialog::saveUiIntoCurrentProfile() {
     dst.temperature = m_tempSpin->value();
     dst.topP = m_topPSpin->value();
     dst.maxOutputCodeTokens = m_maxCodeTokensSpin->value();
+    dst.maxOutputAgentTokens = m_maxAgentTokensSpin->value();
     dst.maxOutputSummaryTokens = m_maxSummaryTokensSpin->value();
     dst.contextWindow = m_ctxWindowSpin->value();
+    dst.contextWindowSource = m_contextWindowSource;
     dst.timeoutSec = m_timeoutSpin->value();
     dst.projectSummaryIntervalMin = m_summaryIntervalSpin->value();
 
@@ -1114,6 +1244,18 @@ void AiPreferencesDialog::onBrowseLocalModelClicked() {
     m_localExecArgsEdit->setText(updatedArgs);
 }
 
+void AiPreferencesDialog::onBrowseGitExecutableClicked() {
+    const QString current = m_gitExecutablePathEdit->text().trimmed();
+    const QString startDir = ConfigManager::instance().resolveInitialDialogDir(current);
+#ifdef Q_OS_WIN
+    const QString filter = QStringLiteral("Git Executable (git.exe);;Executables (*.exe);;All Files (*)");
+#else
+    const QString filter = QStringLiteral("All Files (*)");
+#endif
+    const QString path = QFileDialog::getOpenFileName(this, QStringLiteral("Select Git Executable"), startDir, filter);
+    if (!path.isEmpty()) m_gitExecutablePathEdit->setText(QDir::toNativeSeparators(path));
+}
+
 void AiPreferencesDialog::onStartLocalExecClicked() {
     const QString execPath = m_localExecPathEdit->text().trimmed();
     const QString cliArgs = m_localExecArgsEdit->text().trimmed();
@@ -1189,13 +1331,23 @@ void AiPreferencesDialog::updateLocalExecProcessUi() {
     qint64 pid = 0;
     bool isExternal = false;
     const bool running = procMgr.isExecutableRunning(execPath, &pid, &isExternal);
+    const bool managedRunning = procMgr.isManagedRunning();
+    const bool otherManagedRunning = managedRunning && (!running || isExternal);
     const bool configChanged = procMgr.isRunningConfigModified(execPath, cliArgs);
 
-    m_startLocalExecBtn->setEnabled(!running && execExists);
-    m_stopLocalExecBtn->setEnabled(running);
-    m_restartLocalExecBtn->setEnabled(running && execExists);
+    m_startLocalExecBtn->setEnabled(!running && !managedRunning && execExists);
+    m_stopLocalExecBtn->setEnabled(running || managedRunning);
+    m_restartLocalExecBtn->setEnabled((running || managedRunning) && execExists);
 
-    if (running) {
+    if (otherManagedRunning) {
+        m_restartLocalExecBtn->setText("Restart (Switch Executable)");
+        m_localExecStatusLabel->setStyleSheet("color: #ffb86c; font-weight: bold;");
+        m_localExecStatusLabel->setText(
+            QString("Another local LLM process is running (PID: %1): %2\n"
+                    "Click 'Stop' to stop it or 'Restart' to switch to the selected executable.")
+                .arg(procMgr.managedPid())
+                .arg(QDir::toNativeSeparators(procMgr.launchedExecutablePath())));
+    } else if (running) {
         if (configChanged) {
             m_restartLocalExecBtn->setText("Restart (Apply Changes)");
             m_localExecStatusLabel->setStyleSheet("color: #ffb86c; font-weight: bold;");
@@ -1275,11 +1427,6 @@ void AiPreferencesDialog::onProfileSelectionChanged(int index) {
     saveUiIntoCurrentProfile();
     m_currentProfileIndex = index;
     loadProfileIntoUi(m_profiles[index]);
-
-    // Если включён автозапуск — закрываем прошлый процесс и запускаем процесс выбранного профиля
-    if (m_autoStartLocalExecCheck && m_autoStartLocalExecCheck->isChecked()) {
-        LocalLlmProcessManager::instance().syncWithProfile(m_profiles[index], true);
-    }
 }
 
 void AiPreferencesDialog::onNewProfileClicked() {
@@ -1348,7 +1495,34 @@ void AiPreferencesDialog::onFetchModelsClicked() {
     m_fetchBtn->setEnabled(false);
     m_statusLabel->setStyleSheet("color: #f1fa8c;");
     m_statusLabel->setText("Connecting to endpoint...");
-    m_provider->fetchAvailableModels(resultConfig());
+    m_modelsRequestId = m_provider->fetchAvailableModels(resultConfig());
+}
+
+void AiPreferencesDialog::onApplyModelPresetClicked() {
+    const ModelPreset preset = ModelPresets::byId(m_modelPresetCombo->currentData().toString());
+    AiConnectionConfig cfg = resultConfig();
+    ModelPresets::apply(cfg, preset);
+    m_updatingProfileUi = true;
+    m_tempSpin->setValue(cfg.temperature);
+    m_topPSpin->setValue(cfg.topP);
+    m_maxCodeTokensSpin->setValue(cfg.maxOutputCodeTokens);
+    m_maxAgentTokensSpin->setValue(cfg.maxOutputAgentTokens);
+    m_maxSummaryTokensSpin->setValue(cfg.maxOutputSummaryTokens);
+    m_ctxWindowSpin->setValue(cfg.contextWindow);
+    m_updatingProfileUi = false;
+    m_contextWindowSource = cfg.contextWindowSource;
+    m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
+    m_statusLabel->setStyleSheet("color: #8be9fd;");
+    m_statusLabel->setText(QStringLiteral("Applied %1. Use Test / Fetch Models to query context metadata.")
+                               .arg(preset.displayName));
+}
+
+void AiPreferencesDialog::onModelNameChanged(const QString& modelName) {
+    if (m_updatingProfileUi || modelName.trimmed().isEmpty()) return;
+    const ModelPreset preset = ModelPresets::forModel(modelName);
+    const int index = m_modelPresetCombo->findData(preset.id);
+    if (index >= 0) m_modelPresetCombo->setCurrentIndex(index);
+    onApplyModelPresetClicked();
 }
 
 void AiPreferencesDialog::onSyncSyntaxExtensionsClicked() {
@@ -1395,7 +1569,9 @@ AiConnectionConfig AiPreferencesDialog::resultConfig() const {
         m_topPSpin->value(),
         m_maxCodeTokensSpin->value(),
         m_maxSummaryTokensSpin->value(),
+        m_maxAgentTokensSpin->value(),
         m_ctxWindowSpin->value(),
+        m_contextWindowSource,
         m_timeoutSpin->value(),
         m_summaryIntervalSpin->value(),
         m_useLocalExecCheck->isChecked(),
@@ -1421,11 +1597,12 @@ AiBehaviorConfig AiPreferencesDialog::resultBehavior() const {
             b.summaryAllowedExtensions.append(ext);
     }
     b.summaryIgnoredDirs = splitCommaSeparated(m_ignoredDirsEdit->toPlainText());
+    b.gitExecutablePath = m_gitExecutablePathEdit->text().trimmed();
     b.promptHistoryLimit = m_promptHistoryLimitSpin ? m_promptHistoryLimitSpin->value() : 50;
     b.projectCustomPromptContextMode = static_cast<ProjectCustomPromptContextMode>(
         m_projCustomPromptCtxCombo
             ? m_projCustomPromptCtxCombo->currentData().toInt()
-            : static_cast<int>(ProjectCustomPromptContextMode::BothSummaryAndSourcesMarkdown));
+            : static_cast<int>(ProjectCustomPromptContextMode::ProjectSummaryOnly));
     b.autoStartLocalExecutable = m_autoStartLocalExecCheck && m_autoStartLocalExecCheck->isChecked();
     return b;
 }

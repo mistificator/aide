@@ -174,7 +174,7 @@ int ProjectFileSelectorWidget::countDirectoriesQuick(const QString& dirPath,
     int count = 1;
     const QFileInfoList subDirs = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden, QDir::NoSort);
     for (const QFileInfo& subFi : subDirs) {
-        if (rules.isDirIgnored(subFi.fileName())) continue;
+        if (subFi.isSymLink() || rules.isDirIgnored(subFi.fileName())) continue;
         if ((++abortCounter % 40) == 0) {
             QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
         }
@@ -287,7 +287,7 @@ bool ProjectFileSelectorWidget::populateDirectoryItem(const QString& dirPath,
                                                     QDir::Name | QDir::IgnoreCase);
     for (const QFileInfo& subFi : subDirs) {
         const QString subName = subFi.fileName();
-        if (rules.isDirIgnored(subName)) continue;
+        if (subFi.isSymLink() || rules.isDirIgnored(subName)) continue;
 
         const QString absSubPath = subFi.absoluteFilePath();
         const QString childRelPrefix = relDirPrefix.isEmpty() ? subName : (relDirPrefix + "/" + subName);

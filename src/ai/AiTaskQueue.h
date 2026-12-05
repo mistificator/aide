@@ -12,6 +12,7 @@ class AiProvider;
 
 enum class TaskPriority {
     High_UserAction,
+    Medium_AgentStep,
     Low_BackgroundSummary
 };
 
@@ -19,6 +20,7 @@ enum class TaskTargetType {
     ModifyEditorCode,
     ExplainToDialog,
     ProjectCustomPrompt,
+    AgentStep,
     FileSummary,
     ProjectSummary
 };
@@ -32,6 +34,7 @@ struct AiTask {
     QString fileSha256;
     QString llmModel;
     int maxOutputTokens = 0;
+    int minOutputTokens = 64;
     int contextWindow = 0;
     QString systemPrompt;
     QVector<AiChatMessage> conversationHistory;
@@ -39,7 +42,12 @@ struct AiTask {
     bool isContinuation = false;
     bool appendToPreviousOutput = false;
     QString previousOutput;
+    QString contextReport;
     bool stream = true;
+    bool expectJsonObject = false;
+    double temperatureOverride = -1.0;
+    bool responseTruncated = false;
+    QString finishReason;
 
     // Метрики выполнения в реальном времени
     bool isThinking = false;
@@ -57,6 +65,7 @@ public:
 
     void setLlmConnected(bool connected);
     bool isLlmConnected() const { return m_isLlmConnected; }
+    void setBackgroundTasksPaused(bool paused);
 
     QString enqueueTask(const AiTask& inputTask);
     void enqueueTasksBatch(const QVector<AiTask>& inputTasks);
@@ -65,6 +74,7 @@ public:
     void cancelTaskById(const QString& taskId);
     void cancelFileSummaryTask(const QString& relFilePath);
     void cancelAllBackgroundTasks();
+    void cancelAllProjectTasks();
     void cancelAllTasks();
 
     bool isIdle() const { return !m_isProcessing && m_highQueue.isEmpty() && m_lowQueue.isEmpty(); }
@@ -95,12 +105,14 @@ private slots:
     void onProviderProgress(const QString& taskId, int outputChunks, int thinkingChunks, qint64 elapsedMs, double tokPerSec);
     void onProviderThinkingState(const QString& taskId, bool isThinking);
     void onProviderTimedOut(const QString& taskId);
-    void onProviderFinished(const QString& taskId, const QString& fullText);
+    void onProviderFinished(const QString& taskId, const QString& fullText,
+                            bool responseTruncated, const QString& finishReason);
     void onProviderError(const QString& taskId, const QString& error);
 
 private:
     static int estimateExpectedTokens(const AiTask& task);
     void prepareTaskDefaults(AiTask& task) const;
+    void insertForegroundTask(const AiTask& task);
     void startBatchTimerIfNeeded();
     void finalizeBatchTimerIfIdle();
     void emitStatus();
@@ -110,6 +122,7 @@ private:
     QQueue<AiTask> m_lowQueue;
     bool m_isProcessing = false;
     bool m_isLlmConnected = false;
+    bool m_backgroundTasksPaused = false;
     AiTask m_currentTask;
 
     QElapsedTimer m_batchTimer;

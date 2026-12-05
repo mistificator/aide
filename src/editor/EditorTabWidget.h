@@ -21,7 +21,10 @@ public:
     CodeEditor* findEditorByPath(const QString& filePath) const;
 
     void setProjectRootPath(const QString& rootPath);
+    void setProjectMode(ProjectMode mode);
+    void setAvailableSkills(const QVector<SkillDefinition>& skills);
     void refreshEditorModeBar(CodeEditor* ed);
+    void handleFileRenamed(CodeEditor* ed, const QString& newFilePath);
     void toggleCurrentMarkdownViewMode();
     bool isCurrentTabInRawEditMode() const;
 
@@ -39,7 +42,7 @@ signals:
     void activeEditorChanged(CodeEditor* editor);
     void documentOpened(const QString& filePath, const QByteArray& content);
     void documentSaved(const QString& filePath, const QByteArray& content);
-    void aiActionTriggered(CodeEditor* editor, AiEditAction action, const QString& selectedText, const QString& customInstruction);
+    void aiActionTriggered(CodeEditor* editor, AiEditAction action, const QString& selectedText, const QString& customInstruction, const QStringList& selectedSkillNames);
     void aiContinueTriggered(CodeEditor* editor, const QString& followUpInstruction, bool seamlessAppend);
     void cancelAiTriggered(CodeEditor* editor);
     void diffRequested(CodeEditor* editor);
@@ -56,4 +59,6 @@ private:
     bool maybeSave(CodeEditor* ed);
 
     QString m_projectRootPath;
+    ProjectMode m_projectMode = ProjectMode::Code;
+    QVector<SkillDefinition> m_availableSkills;
 };

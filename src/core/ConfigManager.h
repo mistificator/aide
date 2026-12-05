@@ -22,6 +22,11 @@ enum class ProjectCustomPromptContextMode {
     BothSummaryAndSourcesMarkdown = 2
 };
 
+enum class ProjectMode {
+    Code = 0,
+    Documents = 1
+};
+
 struct AiChatMessage {
     QString role;    // "system", "user", "assistant"
     QString content;
@@ -35,9 +40,11 @@ struct AiConnectionConfig {
     QString modelName = "qwen2.5-coder:7b";
     double temperature = 0.2;
     double topP = 0.9;
-    int maxOutputCodeTokens = 65536;
+    int maxOutputCodeTokens = 8192;
     int maxOutputSummaryTokens = 1024;
-    int contextWindow = 131072;
+    int maxOutputAgentTokens = 8192;
+    int contextWindow = 32768;
+    QString contextWindowSource = QStringLiteral("preset");
     int timeoutSec = 120;
     int projectSummaryIntervalMin = 5;
 
@@ -63,10 +70,11 @@ struct AiBehaviorConfig {
     bool summaryUseSyntaxExtensions = true;
     int promptHistoryLimit = 50;
     ProjectCustomPromptContextMode projectCustomPromptContextMode =
-        ProjectCustomPromptContextMode::BothSummaryAndSourcesMarkdown;
+        ProjectCustomPromptContextMode::ProjectSummaryOnly;
     QStringList summaryAllowedFilenames;
     QStringList summaryAllowedExtensions;
     QStringList summaryIgnoredDirs;
+    QString gitExecutablePath;
 
     // Общая опция автозапуска для оффлайн-профилей с указанным исполняемым файлом
     bool autoStartLocalExecutable = false;
@@ -116,6 +124,8 @@ public:
     QJsonObject promptTemplates() const { return m_promptTemplates; }
     void setPromptTemplates(const QJsonObject& templates);
     QString promptTemplate(const QString& actionKey) const;
+    QString promptTemplate(const QString& actionKey, ProjectMode projectMode) const;
+    static QString promptKeyForProjectMode(const QString& actionKey, ProjectMode projectMode);
     static QJsonObject defaultPromptTemplates();
     static QString defaultPromptTemplate(const QString& actionKey);
 
@@ -154,6 +164,9 @@ public:
 
     QString lastCustomPrompt() const { return m_lastCustomPrompt; }
     void setLastCustomPrompt(const QString& prompt);
+
+    QString lastAgentTaskType() const { return m_lastAgentTaskType; }
+    void setLastAgentTaskType(const QString& taskType);
 
     QByteArray windowGeometry() const { return m_windowGeometry; }
     QByteArray windowState() const { return m_windowState; }
@@ -205,6 +218,7 @@ private:
     QString m_lastDialogDir;
     QStringList m_recentProjects;
     QString m_lastCustomPrompt;
+    QString m_lastAgentTaskType;
     QByteArray m_windowGeometry;
     QByteArray m_windowState;
     bool m_projectExplorerFilterSupported = false;

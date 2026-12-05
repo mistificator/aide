@@ -1,0 +1,506 @@
+// src/agent/AgentContextBuilder.cpp
+#include "AgentContextBuilder.h"
+#include <QDir>
+#include <QJsonDocument>
+#include <QRegularExpression>
+#include <QStringList>
+#include <algorithm>
+
+namespace {
+QString normalizePathKey(const QString& rawPath) {
+    QString clean = QDir::cleanPath(rawPath.trimmed()).replace('\\', '/');
+    while (clean.startsWith(QStringLiteral("./"))) clean.remove(0, 2);
+    if (clean == QStringLiteral(".")) clean.clear();
+    return clean.toLower();
+}
+
+void addAndMergeRange(QVector<AgentLineRange>& ranges, int start, int end) {
+    if (start <= 0 || end <= 0) return;
+    if (end < start) std::swap(start, end);
+    ranges.append({start, end});
+    std::sort(ranges.begin(), ranges.end(), [](const AgentLineRange& a, const AgentLineRange& b) {
+        if (a.start != b.start) return a.start < b.start;
+        return a.end < b.end;
+    });
+
+    QVector<AgentLineRange> merged;
+    merged.reserve(ranges.size());
+    for (const AgentLineRange& r : ranges) {
+        if (merged.isEmpty() || r.start > merged.last().end + 1) {
+            merged.append(r);
+        } else {
+            merged.last().end = qMax(merged.last().end, r.end);
+        }
+    }
+    ranges = std::move(merged);
+}
+
+QString formatRanges(const QVector<AgentLineRange>& ranges, int maxRanges = 8) {
+    QStringList formatted;
+    const int startIdx = qMax(0, ranges.size() - maxRanges);
+    for (int i = startIdx; i < ranges.size(); ++i) {
+        formatted.append(QStringLiteral("%1-%2").arg(ranges[i].start).arg(ranges[i].end));
+    }
+    return formatted.join(QStringLiteral(", "));
+}
+
+bool parseReadHeader(const QString& text, QString* outPath, int* outStart, int* outEnd, int* outTotal) {
+    static const QRegularExpression linesRx(
+        QStringLiteral(R"(^LINES:\s*(\d+)-(\d+)\s+OF\s+(\d+))"));
+    const QStringList rows = text.split('\n');
+    if (rows.size() < 3 || !rows[0].startsWith(QStringLiteral("FILE: "))) return false;
+    const QString path = rows[0].mid(6).trimmed();
+    if (path.isEmpty()) return false;
+    for (int r = 1; r < qMin(5, rows.size()); ++r) {
+        if (rows[r].startsWith(QStringLiteral("LINES:"))) {
+            const QRegularExpressionMatch match = linesRx.match(rows[r]);
+            if (match.hasMatch()) {
+                if (outPath) *outPath = path;
+                if (outStart) *outStart = match.captured(1).toInt();
+                if (outEnd) *outEnd = match.captured(2).toInt();
+                if (outTotal) *outTotal = match.captured(3).toInt();
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void computeDeliveredReadRange(const QString& fullResult,
+                               int resultLimit,
+                               QString* outPathKey,
+                               int* outVisibleStart,
+                               int* outVisibleEnd,
+                               bool* outClipped) {
+    QString path;
+    int start = 0;
+    int end = 0;
+    int total = 0;
+    if (!parseReadHeader(fullResult, &path, &start, &end, &total)) return;
+
+    const QString key = normalizePathKey(path);
+    if (key.isEmpty()) return;
+    if (outPathKey) *outPathKey = key;
+
+    if (resultLimit <= 0) {
+        if (outVisibleStart) *outVisibleStart = 0;
+        if (outVisibleEnd) *outVisibleEnd = 0;
+        if (outClipped) *outClipped = true;
+        return;
+    }
+
+    if (fullResult.size() <= resultLimit) {
+        if (outVisibleStart) *outVisibleStart = start;
+        if (outVisibleEnd) *outVisibleEnd = end;
+        if (outClipped) *outClipped = false;
+        return;
+    }
+
+    if (outClipped) *outClipped = true;
+    const QString truncatedPrefix = fullResult.left(resultLimit);
+    const QStringList rows = truncatedPrefix.split('\n');
+    const bool endedAtLineBoundary = (resultLimit < fullResult.size() && fullResult.at(resultLimit) == QLatin1Char('\n'));
+    const int completeRowCount = endedAtLineBoundary ? rows.size() : qMax(0, rows.size() - 1);
+
+    static const QRegularExpression numberedLineRx(QStringLiteral(R"(^\s*(\d+): )"));
+    int firstVisible = 0;
+    int lastVisible = 0;
+    for (int i = 0; i < completeRowCount; ++i) {
+        const QRegularExpressionMatch m = numberedLineRx.match(rows[i]);
+        if (!m.hasMatch()) continue;
+        const int lineNum = m.captured(1).toInt();
+        if (lineNum < start || lineNum > end) continue;
+        if (firstVisible == 0) firstVisible = lineNum;
+        lastVisible = lineNum;
+    }
+    if (outVisibleStart) *outVisibleStart = firstVisible;
+    if (outVisibleEnd) *outVisibleEnd = lastVisible;
+}
+
+struct KnownFileEntry {
+    QString path;
+    QString sha256;
+    int totalLines = 0;
+    int lastStep = 0;
+    bool modified = false;
+    QVector<AgentLineRange> readRanges;
+};
+
+QStringList buildKnownFilesLines(const AgentContextState& state,
+                                 const QMap<QString, QVector<AgentLineRange>>& visibleReadRanges,
+                                 int maxEntries) {
+    if (maxEntries <= 0) return {};
+
+    static const QRegularExpression linesRx(
+        QStringLiteral(R"(^LINES:\s*(\d+)-(\d+)\s+OF\s+(\d+))"));
+
+    QMap<QString, KnownFileEntry> byKey;
+    for (const AgentEvent& event : state.events) {
+        if (!event.success) continue;
+
+        if (event.action == QStringLiteral("read_file")) {
+            const QStringList rows = event.result.split('\n');
+            if (rows.size() < 2 || !rows[0].startsWith(QStringLiteral("FILE: "))) continue;
+            const QString path = rows[0].mid(6).trimmed();
+            const QString key = normalizePathKey(path);
+            if (key.isEmpty()) continue;
+
+            KnownFileEntry& entry = byKey[key];
+            entry.path = path;
+            entry.lastStep = event.step;
+
+            for (int r = 1; r < qMin(5, rows.size()); ++r) {
+                const QString& row = rows[r];
+                if (row.startsWith(QStringLiteral("SHA256"))) {
+                    const int sep = row.indexOf(':');
+                    if (sep >= 0) {
+                        const QString sha = row.mid(sep + 1).trimmed();
+                        if (!sha.isEmpty()) {
+                            if (!entry.sha256.isEmpty() && entry.sha256.compare(sha, Qt::CaseInsensitive) != 0) {
+                                entry.readRanges.clear();
+                            }
+                            entry.sha256 = sha;
+                        }
+                    }
+                } else if (row.startsWith(QStringLiteral("LINES:"))) {
+                    const QRegularExpressionMatch match = linesRx.match(row);
+                    if (match.hasMatch()) {
+                        const int startLine = match.captured(1).toInt();
+                        const int endLine = match.captured(2).toInt();
+                        entry.totalLines = match.captured(3).toInt();
+                        addAndMergeRange(entry.readRanges, startLine, endLine);
+                    }
+                }
+            }
+        } else if (event.action == QStringLiteral("apply_patch")) {
+            const QStringList rows = event.result.split('\n');
+            QString path = event.arguments.value(QStringLiteral("path")).toString().trimmed();
+            QString shaAfter;
+            for (int r = 0; r < qMin(5, rows.size()); ++r) {
+                const QString& row = rows[r];
+                if (row.startsWith(QStringLiteral("PATCH APPLIED TO UNSAVED EDITOR BUFFER: "))) {
+                    path = row.mid(40).trimmed();
+                } else if (row.startsWith(QStringLiteral("SHA256 AFTER: "))) {
+                    shaAfter = row.mid(14).trimmed();
+                }
+            }
+            const QString key = normalizePathKey(path);
+            if (key.isEmpty()) continue;
+
+            KnownFileEntry& entry = byKey[key];
+            entry.path = path;
+            entry.lastStep = event.step;
+            entry.modified = true;
+            if (!shaAfter.isEmpty()) entry.sha256 = shaAfter;
+            entry.readRanges.clear();
+        }
+    }
+
+    for (const QJsonValue& value : state.changedFiles) {
+        const QJsonObject obj = value.toObject();
+        const QString path = obj.value(QStringLiteral("path")).toString().trimmed();
+        const QString key = normalizePathKey(path);
+        if (key.isEmpty()) continue;
+        KnownFileEntry& entry = byKey[key];
+        if (entry.path.isEmpty()) entry.path = path;
+        entry.modified = true;
+        const QString shaAfter = obj.value(QStringLiteral("sha256_after")).toString().trimmed();
+        if (!shaAfter.isEmpty()) entry.sha256 = shaAfter;
+    }
+
+    if (byKey.isEmpty()) return {};
+
+    QVector<KnownFileEntry> entries;
+    entries.reserve(byKey.size());
+    for (auto it = byKey.constBegin(); it != byKey.constEnd(); ++it) {
+        entries.append(it.value());
+    }
+    std::sort(entries.begin(), entries.end(), [](const KnownFileEntry& a, const KnownFileEntry& b) {
+        if (a.lastStep != b.lastStep) return a.lastStep > b.lastStep;
+        return a.path < b.path;
+    });
+    if (entries.size() > maxEntries) entries.resize(maxEntries);
+
+    QStringList lines;
+    lines.append(QStringLiteral("=== KNOWN FILES (LATEST VERIFIED STATE; DO NOT RE-READ ALREADY VISIBLE LINES) ==="));
+    for (const KnownFileEntry& entry : entries) {
+        QStringList meta;
+        if (!entry.sha256.isEmpty()) meta.append(QStringLiteral("sha256=") + entry.sha256);
+        if (!entry.readRanges.isEmpty()) {
+            QString rangeInfo = QStringLiteral("read_lines=") + formatRanges(entry.readRanges);
+            if (entry.totalLines > 0) rangeInfo += QStringLiteral(" of %1").arg(entry.totalLines);
+            const QVector<AgentLineRange> visible = visibleReadRanges.value(normalizePathKey(entry.path));
+            if (visible.isEmpty()) {
+                rangeInfo += QStringLiteral(" (compacted from prompt; re-read if needed)");
+            } else if (visible != entry.readRanges) {
+                rangeInfo += QStringLiteral(" (visible now: %1; other lines clipped, re-read if needed)")
+                .arg(formatRanges(visible));
+            }
+            meta.append(rangeInfo);
+        } else if (entry.modified) {
+            meta.append(QStringLiteral("patched_unsaved (re-read if editing again)"));
+        }
+        if (entry.lastStep > 0) meta.append(QStringLiteral("step %1").arg(entry.lastStep));
+        lines.append(QStringLiteral("- %1 | %2").arg(entry.path, meta.join(QStringLiteral(" | "))));
+    }
+    return lines;
+}
+} // namespace
+
+QString AgentContextBuilder::clip(const QString& text, int maxChars) {
+    if (maxChars <= 0) return {};
+    if (text.size() <= maxChars) return text;
+    return text.left(maxChars) + QString("\n... [%1 characters omitted from prompt; full result remains in the session log]")
+                                     .arg(text.size() - maxChars);
+}
+
+QString AgentContextBuilder::compactActionArguments(const QJsonObject& arguments) {
+    QJsonObject compact;
+    for (const QString& key : {QStringLiteral("path"), QStringLiteral("query"),
+                               QStringLiteral("start_line"), QStringLiteral("end_line"),
+                               QStringLiteral("case_sensitive"), QStringLiteral("regex"),
+                               QStringLiteral("limit"), QStringLiteral("expected_sha256")}) {
+        if (arguments.contains(key)) compact[key] = arguments[key];
+    }
+    return QString::fromUtf8(QJsonDocument(compact).toJson(QJsonDocument::Compact));
+}
+
+QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
+                                              int maxDetailedEvents,
+                                              int recentExcerptChars,
+                                              int mediumExcerptChars,
+                                              QMap<QString, QVector<AgentLineRange>>* outVisibleReadRanges,
+                                              QMap<QString, int>* outClippedReadLastVisibleLine) {
+    const int detailedCount = qBound(0, maxDetailedEvents, state.events.size());
+    const int oldCount = state.events.size() - detailedCount;
+    const int firstDetailed = oldCount;
+    const int oldEventLimit = qBound(160, mediumExcerptChars / 3, 1200);
+
+    // Pre-compute visible read ranges for detailed events so KNOWN FILES and AgentSession stay in exact sync
+    QMap<QString, QVector<AgentLineRange>> visibleReadRanges;
+    QMap<QString, int> clippedLastLine;
+    QVector<int> detailedLimits;
+    detailedLimits.reserve(detailedCount);
+
+    for (int i = firstDetailed; i < state.events.size(); ++i) {
+        const AgentEvent& event = state.events[i];
+        const int remaining = state.events.size() - i - 1;
+        const bool isProtocolError = !event.success &&
+                                     (event.action == QStringLiteral("invalid_response") ||
+                                      event.action == QStringLiteral("truncated_response") ||
+                                      event.action == QStringLiteral("loop_warning"));
+        int resultLimit = remaining < 2 ? recentExcerptChars
+                                        : (remaining < 6 ? mediumExcerptChars : oldEventLimit);
+        if (isProtocolError && remaining >= 2) {
+            resultLimit = qMin(resultLimit, 240);
+        }
+        detailedLimits.append(resultLimit);
+
+        if (!event.success) continue;
+        if (event.action == QStringLiteral("read_file")) {
+            QString key;
+            int visStart = 0;
+            int visEnd = 0;
+            bool wasClipped = false;
+            computeDeliveredReadRange(event.result, resultLimit, &key, &visStart, &visEnd, &wasClipped);
+            if (!key.isEmpty()) {
+                if (visStart > 0 && visEnd >= visStart) {
+                    addAndMergeRange(visibleReadRanges[key], visStart, visEnd);
+                }
+                if (wasClipped) {
+                    clippedLastLine[key] = qMax(clippedLastLine.value(key, 0), visEnd);
+                } else if (clippedLastLine.contains(key) && visEnd > clippedLastLine.value(key)) {
+                    clippedLastLine.remove(key);
+                }
+            }
+        } else if (event.action == QStringLiteral("apply_patch")) {
+            const QString key = normalizePathKey(event.arguments.value(QStringLiteral("path")).toString());
+            if (!key.isEmpty()) {
+                visibleReadRanges.remove(key);
+                clippedLastLine.remove(key);
+            }
+        }
+    }
+
+    if (outVisibleReadRanges) *outVisibleReadRanges = visibleReadRanges;
+    if (outClippedReadLastVisibleLine) *outClippedReadLastVisibleLine = clippedLastLine;
+
+    QStringList lines;
+    lines.append(QStringLiteral("=== PERSISTENT TASK STATE ==="));
+    lines.append(QString("Session: %1").arg(state.sessionId));
+    lines.append(QString("Goal and constraints (pinned, never compacted): %1").arg(state.goal));
+    if (!state.activeFileRel.isEmpty()) lines.append(QString("Initially active file: %1").arg(state.activeFileRel));
+    lines.append(QString("Current step: %1 of %2").arg(state.step).arg(state.maxSteps));
+    lines.append(QString("Changed unsaved files: %1")
+                     .arg(state.changedFiles.isEmpty()
+                              ? QStringLiteral("none")
+                              : QString::fromUtf8(QJsonDocument(state.changedFiles).toJson(QJsonDocument::Compact))));
+
+    const int maxKnownFiles = maxDetailedEvents >= 6 ? 16
+                                                     : (maxDetailedEvents >= 2 ? 10 : (maxDetailedEvents == 1 ? 6 : 4));
+    lines.append(buildKnownFilesLines(state, visibleReadRanges, maxKnownFiles));
+
+    lines.append(QStringLiteral("=== COMPACT EVENT STATE (FULL RESULTS REMAIN IN THE DISK JOURNAL) ==="));
+    if (state.events.isEmpty()) {
+        lines.append(QStringLiteral("No actions yet. Start with a targeted search_text/outline_file for relevant symbols or inspect the active file."));
+    }
+    if (oldCount > 0) {
+        QMap<QString, int> actionCounts;
+        for (int i = 0; i < oldCount; ++i) {
+            const AgentEvent& event = state.events[i];
+            const QString key = event.action + (event.success ? QStringLiteral(" | ok") : QStringLiteral(" | error"));
+            actionCounts[key] += 1;
+        }
+
+        const int maxOldFailures = maxDetailedEvents >= 6 ? 8 : (maxDetailedEvents >= 1 ? 4 : 2);
+        const int oldFailureClip = maxDetailedEvents >= 6 ? 180 : 120;
+        QStringList oldFailures;
+        for (int i = oldCount - 1; i >= 0 && oldFailures.size() < maxOldFailures; --i) {
+            const AgentEvent& event = state.events[i];
+            if (!event.success) {
+                oldFailures.append(QString("Step %1 %2 %3: %4")
+                                       .arg(event.step)
+                                       .arg(event.action, compactActionArguments(event.arguments),
+                                            clip(event.result, oldFailureClip)));
+            }
+        }
+        std::reverse(oldFailures.begin(), oldFailures.end());
+
+        lines.append(QStringLiteral("Older events compacted: %1").arg(oldCount));
+        for (auto it = actionCounts.constBegin(); it != actionCounts.constEnd(); ++it) {
+            lines.append(QString("- %1: %2").arg(it.key()).arg(it.value()));
+        }
+        if (!oldFailures.isEmpty()) {
+            lines.append(QStringLiteral("Earlier failures to avoid repeating:"));
+            lines.append(oldFailures);
+        }
+    }
+
+    for (int i = firstDetailed; i < state.events.size(); ++i) {
+        const AgentEvent& event = state.events[i];
+        const int resultLimit = detailedLimits[i - firstDetailed];
+        lines.append(QString("Step %1 | %2 | %3 | %4\n%5")
+                         .arg(event.step)
+                         .arg(event.action, event.success ? QStringLiteral("ok") : QStringLiteral("error"),
+                              compactActionArguments(event.arguments), clip(event.result, resultLimit)));
+    }
+
+    const int stepsRemaining = state.maxSteps - state.step;
+    if (state.forceFinalStep) {
+        lines.append(QStringLiteral(
+                         "=== NEXT ACTION ===\n"
+                         "FINAL STEP (TOOLS DISABLED): %1 Return ONLY {\"action\":\"final\",\"answer\":\"...\"} now (you may omit \"thought\"). "
+                         "Summarize verified findings with file:line references, approved unsaved edits (if any), and any remaining gaps. Do not call another tool.")
+                         .arg(state.forceFinalReason.isEmpty()
+                                  ? QStringLiteral("Graceful finalization triggered.")
+                                  : state.forceFinalReason));
+    } else if (state.forcePatchOrFinalStep) {
+        lines.append(QStringLiteral(
+                         "=== NEXT ACTION ===\n"
+                         "PATCH OR FINAL STEP (SEARCH/READ DISABLED): %1 You already inspected source files listed in KNOWN FILES. "
+                         "Call apply_patch now with the minimal fix (using the exact sha256 from KNOWN FILES), "
+                         "or return {\"action\":\"final\",\"answer\":\"...\"} explaining the concrete blocker or recommended changes. "
+                         "Do not call search_files, search_text, outline_file, or read_file.")
+                         .arg(state.forcePatchOrFinalReason.isEmpty()
+                                  ? QStringLiteral("Repeated search/read loop detected.")
+                                  : state.forcePatchOrFinalReason));
+    } else {
+        lines.append(QStringLiteral(
+            "=== NEXT ACTION ===\nReturn exactly one valid JSON action now. Keep \"thought\" to one short sentence and always include \"action\". "
+            "Preserve the pinned goal, do not re-read lines already visible in recent steps, follow callers/signals/state mutations across files, and do not add Markdown or commentary."));
+
+        if (!state.hypothesisResetHint.trimmed().isEmpty()) {
+            lines.append(QStringLiteral("HYPOTHESIS RESET: ") + state.hypothesisResetHint.trimmed());
+        }
+
+        if (state.step >= state.maxSteps) {
+            lines.append(QStringLiteral(
+                "FINAL STEP: return {\"action\":\"final\",\"answer\":\"...\"} now with a useful result. Summarize verified findings, approved unsaved edits and any remaining work. Do not call another tool."));
+        } else if (state.editMode && state.changedFiles.isEmpty() && state.step >= 3 &&
+                   (stepsRemaining <= 6 || state.step * 2 >= state.maxSteps)) {
+            lines.append(QStringLiteral(
+                             "EDIT BUDGET REMINDER: %1 step(s) remain before FINAL STEP (when tools are disabled) and no patches have been applied yet. "
+                             "If you have verified the root cause in exact source lines, call apply_patch now with the minimal fix. "
+                             "If the root cause cannot be proven from the code alone, finish early with final and state the exact missing evidence (e.g., exception type or stack trace) instead of re-reading files.")
+                             .arg(stepsRemaining));
+        }
+    }
+    return lines.join('\n');
+}
+
+AgentContextPreparation AgentContextBuilder::prepare(const QString& systemPrompt,
+                                                     const AgentContextState& state,
+                                                     int contextWindow,
+                                                     int requestedOutputTokens) {
+    struct CompactionLevel {
+        int events;
+        int recentChars;
+        int mediumChars;
+    };
+
+    static constexpr CompactionLevel kLargeLevels[7] = {
+        {24, 24000, 8000},
+        {14, 14000, 4500},
+        {8,   8000, 2400},
+        {4,   4000, 1200},
+        {2,   1800,  600},
+        {1,    800,  300},
+        {0,      0,    0}
+    };
+    static constexpr CompactionLevel kMediumLevels[7] = {
+        {24, 14000, 4500},
+        {12,  8000, 2600},
+        {6,   4500, 1400},
+        {3,   2200,  700},
+        {2,   1200,  400},
+        {1,    600,  220},
+        {0,      0,    0}
+    };
+    static constexpr CompactionLevel kCompactLevels[7] = {
+        {24,  5000, 1800},
+        {12,  3600, 1200},
+        {6,   2400,  800},
+        {3,   1500,  500},
+        {2,    900,  350},
+        {1,    500,  200},
+        {0,      0,    0}
+    };
+
+    const CompactionLevel* levels = (contextWindow >= 65536)
+                                        ? kLargeLevels
+                                        : ((contextWindow >= 16384) ? kMediumLevels : kCompactLevels);
+
+    const int safeRequested = qMax(64, requestedOutputTokens);
+    const int preferredMinOutput = qBound(256, qMin(safeRequested, contextWindow / 6), 1024);
+    const int emergencyMinOutput = qBound(64, safeRequested, 256);
+
+    auto tryLevel = [&](int index, int minOutput) -> AgentContextPreparation {
+        const CompactionLevel& level = levels[index];
+        AgentContextPreparation prep;
+        prep.compactionLevel = index;
+        prep.maxDetailedEvents = level.events;
+        prep.recentExcerptChars = level.recentChars;
+        prep.mediumExcerptChars = level.mediumChars;
+        const QString prompt = buildStatePrompt(state, level.events, level.recentChars, level.mediumChars,
+                                                &prep.visibleReadRanges, &prep.clippedReadLastVisibleLine);
+        prep.context = ContextBroker::prepare(
+            systemPrompt, {}, prompt, contextWindow, safeRequested, minOutput, false);
+        return prep;
+    };
+
+    AgentContextPreparation result;
+    // Проход 1: сжимаем историю, сохраняя минимум 1 детальный шаг и здоровый запас вывода
+    for (int i = 0; i < 6; ++i) {
+        result = tryLevel(i, preferredMinOutput);
+        if (result.context.fits) return result;
+    }
+
+    // Проход 2: при тесном окне контекста ослабляем минимальный порог вывода
+    for (int i = 4; i < 7; ++i) {
+        result = tryLevel(i, emergencyMinOutput);
+        if (result.context.fits) return result;
+    }
+
+    // Крайний аварийный уровень (index = 6, events = 0, minOutput = 64)
+    return tryLevel(6, 64);
+}

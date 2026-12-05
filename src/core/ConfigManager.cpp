@@ -11,8 +11,43 @@
 #include <QJsonArray>
 #include <QCryptographicHash>
 #include <QSet>
+#include <QMap>
 #include <QLocale>
 #include <algorithm>
+
+namespace {
+QString resolvedResponseLanguageDescription(const QString& responseLocale) {
+    const QString locName = responseLocale.trimmed();
+    if (locName.isEmpty() || locName.compare(QLatin1String("default"), Qt::CaseInsensitive) == 0) {
+        return {};
+    }
+
+    QLocale loc(locName);
+    QLocale::Language lang = loc.language();
+    if (lang == QLocale::C || lang == QLocale::AnyLanguage) {
+        lang = QLocale::codeToLanguage(locName);
+    }
+    if (lang == QLocale::C || lang == QLocale::AnyLanguage) {
+        return {};
+    }
+
+    const QString engLang = QLocale::languageToString(lang).trimmed();
+    if (engLang.isEmpty()) {
+        return {};
+    }
+
+    QString nativeLang = QLocale(lang).nativeLanguageName().trimmed();
+    if (nativeLang.isEmpty()) {
+        nativeLang = loc.nativeLanguageName().trimmed();
+    }
+
+    QString langDesc = engLang;
+    if (!nativeLang.isEmpty() && nativeLang.compare(engLang, Qt::CaseInsensitive) != 0) {
+        langDesc += QString(" (%1)").arg(nativeLang);
+    }
+    return langDesc;
+}
+} // namespace
 
 ConfigManager::ConfigManager(QObject* parent) : QObject(parent) {
     initDefaultPrompts();
@@ -28,6 +63,8 @@ ConfigManager& ConfigManager::instance() {
 }
 
 QString ConfigManager::configDirPath() const {
+    const QString overridePath = qEnvironmentVariable("AIDE_CONFIG_HOME").trimmed();
+    if (!overridePath.isEmpty()) return QDir::cleanPath(overridePath);
     return QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/.aide";
 }
 
@@ -42,27 +79,30 @@ QVector<AiConnectionConfig> ConfigManager::defaultAiProfiles() {
     ollamaLocal.backend = AiBackendType::Ollama;
     ollamaLocal.endpointUrl = "http://127.0.0.1:11434";
     ollamaLocal.modelName = "qwen2.5-coder:7b";
-    ollamaLocal.maxOutputCodeTokens = 65536;
+    ollamaLocal.maxOutputCodeTokens = 8192;
     ollamaLocal.maxOutputSummaryTokens = 1024;
-    ollamaLocal.contextWindow = 131072;
+    ollamaLocal.maxOutputAgentTokens = 4096;
+    ollamaLocal.contextWindow = 32768;
 
     AiConnectionConfig koboldLocal;
     koboldLocal.profileName = "KoboldCpp (Offline)";
     koboldLocal.backend = AiBackendType::OpenAiCompatible;
     koboldLocal.endpointUrl = "http://localhost:5001/v1/";
     koboldLocal.modelName = "";
-    koboldLocal.maxOutputCodeTokens = 65536;
+    koboldLocal.maxOutputCodeTokens = 8192;
     koboldLocal.maxOutputSummaryTokens = 1024;
-    koboldLocal.contextWindow = 131072;
+    koboldLocal.maxOutputAgentTokens = 4096;
+    koboldLocal.contextWindow = 32768;
 
     AiConnectionConfig ollamaOnline;
     ollamaOnline.profileName = "Ollama.com (Online)";
     ollamaOnline.backend = AiBackendType::Ollama;
     ollamaOnline.endpointUrl = "https://ollama.com";
     ollamaOnline.modelName = "qwen2.5-coder:7b";
-    ollamaOnline.maxOutputCodeTokens = 65536;
+    ollamaOnline.maxOutputCodeTokens = 8192;
     ollamaOnline.maxOutputSummaryTokens = 1024;
-    ollamaOnline.contextWindow = 131072;
+    ollamaOnline.maxOutputAgentTokens = 4096;
+    ollamaOnline.contextWindow = 32768;
 
     return {ollamaLocal, koboldLocal, ollamaOnline};
 }
@@ -116,6 +156,11 @@ QJsonObject ConfigManager::defaultPromptTemplates() {
         "Every single function, switch case, and block MUST be written in full. "
         "Output ONLY raw code without markdown fences:";
 
+    const QString completeTextRule =
+        " STRICT RULE: Return the COMPLETE resulting text. NEVER omit passages, use ellipses (`...`), or insert placeholders. "
+        "Preserve the original meaning, facts, terminology, formatting, and authorial voice unless explicitly asked to change them. "
+        "Output ONLY the resulting text without markdown fences or commentary:";
+
     return {
         {"ExplainCode",
          "Explain the logic, architecture, and potential pitfalls of the following code clearly and concisely:"},
@@ -146,7 +191,58 @@ QJsonObject ConfigManager::defaultPromptTemplates() {
         {"FileSummary",
          "Analyze this source file and output a compact structured technical summary in Markdown format (use ### headings, bullet points, and `inline code`): 1) Purpose, 2) Exported classes/structs/functions with signatures, 3) Key dependencies."},
         {"ProjectSummary",
-         "Synthesize a concise architectural summary of the entire project in Markdown format (use ### headings, bullet points, and `inline code`) based on the following individual file summaries:"}
+         "Synthesize a concise architectural summary of the entire project in Markdown format (use ### headings, bullet points, and `inline code`) based on the following individual file summaries:"},
+        {"AgentExploreProject",
+         "Investigate the smallest relevant set of files. Return a concise answer with project-relative file and line references, distinguish verified facts from assumptions, and do not edit anything."},
+        {"AgentDiagnoseProblem",
+         "Diagnose the reported problem. Search for concrete evidence, identify the most likely root cause and relevant code paths, and propose a focused fix plan. Do not edit anything."},
+        {"AgentFixBug",
+         "Implement the smallest justified fix. Preserve unrelated behavior, inspect exact source before every patch, and report each changed buffer. The user will build and test; do not claim validation you did not perform."},
+        {"AgentSmallFeature",
+         "Implement the requested small feature within the stated scope. Prefer existing project patterns and minimal cohesive changes. Stop and explain if the task requires a larger redesign or exceeds the file limit."},
+        {"AgentRefactorSafely",
+         "Perform a behavior-preserving refactor within the stated scope. Avoid unrelated cleanup and public API changes unless explicitly required. Explain compatibility risks and leave build/test validation to the user."},
+        {"AgentDocumentation",
+         "Create or improve documentation based on verified source. Use clear Markdown, correct file references, and avoid inventing behavior. In edit mode modify only existing files through approved patches."},
+        {"AgentDraftTests",
+         "Draft useful focused tests for the stated behavior, following frameworks already present in the project. Return complete test code and setup notes in the final answer; do not claim to create files or run tests."},
+        {"AgentDocumentEdit",
+         "Work on the document as prose, not source code. Preserve facts, established terminology and authorial voice. In edit mode propose only focused changes to the existing document through diff approval."},
+        {"ExplainText",
+         "Explain the meaning, structure, central ideas or events, and notable details of the following text clearly and concisely. "
+         "Do not rewrite the source text; provide the explanation in Markdown:"},
+        {"ImproveWriting",
+         "Edit and improve the following text for grammar, clarity, coherence, and style while preserving its intent and voice." + completeTextRule},
+        {"CheckTextConsistency",
+         "Review the following text for contradictions, continuity errors, factual inconsistencies, ambiguous wording, missing transitions, "
+         "and unresolved references. Correct the issues while preserving the author's intent." + completeTextRule},
+        {"ImproveTextFlow",
+         "Improve the narrative flow, pacing, paragraph structure, and transitions of the following text without changing its substance." + completeTextRule},
+        {"AddEditorialNotes",
+         "Add useful explanatory or editorial notes to the following text without removing or altering its original content. "
+         "Use the document's existing annotation convention, or [Note: ...] when none exists." + completeTextRule},
+        {"GenerateReviewQuestions",
+         "Keep the complete original text unchanged and append a Markdown section titled 'Review Questions' with thoughtful questions "
+         "about its key ideas, details, implications, and connections. Do not add answers unless the text requests them." + completeTextRule},
+        {"ContinueDocumentChapter",
+         "Continue the following document or chapter from its exact ending, matching its tone, style, terminology, narrative perspective, "
+         "and structure. Preserve the original text verbatim and append a substantive continuation without repeating existing passages." + completeTextRule},
+        {"DocumentCustomPrompt",
+         "If modifying or generating text, return ONLY the complete resulting text without markdown fences unless the user requests them. "
+         "Preserve meaning, facts, terminology, and voice unless instructed otherwise. NEVER omit passages, use ellipses (`...`), or insert placeholders:"},
+        {"DocumentProjectCustomPrompt",
+         "Provide a comprehensive, well-structured response in Markdown format. When outputting complete documents or chapters, use fenced "
+         "Markdown or text blocks and precede each file block with a heading containing its relative path (for example, `### File: chapters/intro.md`). "
+         "NEVER omit paragraphs, use ellipses (`...`), or insert placeholders. Preserve established terminology, style, and continuity; "
+         "prefer complete documents, or complete explicitly scoped sections when a full document cannot fit:"},
+        {"DocumentSummary",
+         "Analyze this document and output a compact structured summary in Markdown format with ### headings and bullet points: "
+         "1) Purpose and intended audience, 2) Main topics, arguments, or events in document order, "
+         "3) Key people, concepts, and terminology, 4) Open questions, unresolved threads, or editorial gaps:"},
+        {"DocumentCollectionSummary",
+         "Synthesize a concise editorial overview of the document collection or book in Markdown format based on the individual document "
+         "summaries. Cover its purpose and audience, structure and reading order, recurring themes or narrative arcs, shared terminology, "
+         "cross-document dependencies, and inconsistencies or content gaps:"}
     };
 }
 
@@ -298,7 +394,9 @@ QJsonObject ConfigManager::serializeAiConfig(const AiConnectionConfig& cfg) {
         {"topP", cfg.topP},
         {"maxOutputCodeTokens", cfg.maxOutputCodeTokens},
         {"maxOutputSummaryTokens", cfg.maxOutputSummaryTokens},
+        {"maxOutputAgentTokens", cfg.maxOutputAgentTokens},
         {"contextWindow", cfg.contextWindow},
+        {"contextWindowSource", cfg.contextWindowSource},
         {"timeoutSec", cfg.timeoutSec},
         {"projectSummaryIntervalMin", cfg.projectSummaryIntervalMin},
         {"useLocalExecutable", cfg.useLocalExecutable},
@@ -316,10 +414,14 @@ AiConnectionConfig ConfigManager::deserializeAiConfig(const QJsonObject& ai, con
     cfg.modelName = ai["modelName"].toString("qwen2.5-coder:7b");
     cfg.temperature = ai["temperature"].toDouble(0.2);
     cfg.topP = ai["topP"].toDouble(0.9);
-    int legacyMaxTokens = ai["maxOutputTokens"].toInt(65536);
+    cfg.contextWindow = ai["contextWindow"].toInt(32768);
+    cfg.contextWindowSource = ai["contextWindowSource"].toString(
+        cfg.contextWindow == 32768 ? QStringLiteral("preset") : QStringLiteral("manual"));
+    const int legacyMaxTokens = ai["maxOutputTokens"].toInt(8192);
+    const int defaultAgentTokens = qBound(1024, cfg.contextWindow / 4, 8192);
     cfg.maxOutputCodeTokens = ai["maxOutputCodeTokens"].toInt(legacyMaxTokens);
     cfg.maxOutputSummaryTokens = ai["maxOutputSummaryTokens"].toInt(1024);
-    cfg.contextWindow = ai["contextWindow"].toInt(131072);
+    cfg.maxOutputAgentTokens = ai["maxOutputAgentTokens"].toInt(defaultAgentTokens);
     cfg.timeoutSec = ai["timeoutSec"].toInt(120);
     cfg.projectSummaryIntervalMin = ai["projectSummaryIntervalMin"].toInt(5);
 
@@ -345,6 +447,7 @@ void ConfigManager::loadConfig() {
         m_lastProjectPath = obj["lastProjectPath"].toString();
         m_lastDialogDir = obj["lastDialogDir"].toString();
         m_lastCustomPrompt = obj["lastCustomPrompt"].toString();
+        m_lastAgentTaskType = obj["lastAgentTaskType"].toString().trimmed();
         m_windowGeometry = QByteArray::fromBase64(obj["windowGeometry"].toString().toLatin1());
         m_windowState = QByteArray::fromBase64(obj["windowState"].toString().toLatin1());
         m_syntaxBaseUrl = obj["syntaxBaseUrl"].toString("https://raw.githubusercontent.com/KDE/syntax-highlighting/master/data/syntax/");
@@ -397,7 +500,7 @@ void ConfigManager::loadConfig() {
             m_aiBehavior.includeDocumentSummaryInPrompt = beh["includeDocumentSummaryInPrompt"].toBool(true);
             m_aiBehavior.includeProjectSummaryInPrompt = beh["includeProjectSummaryInPrompt"].toBool(true);
             int projCtxVal = beh["projectCustomPromptContextMode"].toInt(
-                static_cast<int>(ProjectCustomPromptContextMode::BothSummaryAndSourcesMarkdown));
+                static_cast<int>(ProjectCustomPromptContextMode::ProjectSummaryOnly));
             m_aiBehavior.projectCustomPromptContextMode =
                 static_cast<ProjectCustomPromptContextMode>(qBound(0, projCtxVal, 2));
             m_aiBehavior.responseLocale = beh["responseLocale"].toString("default").trimmed();
@@ -407,6 +510,7 @@ void ConfigManager::loadConfig() {
             m_aiBehavior.summaryUseSyntaxExtensions = beh["summaryUseSyntaxExtensions"].toBool(true);
             m_aiBehavior.promptHistoryLimit = qBound(5, beh["promptHistoryLimit"].toInt(50), 1000);
             m_aiBehavior.autoStartLocalExecutable = beh["autoStartLocalExecutable"].toBool(false);
+            m_aiBehavior.gitExecutablePath = beh["gitExecutablePath"].toString().trimmed();
 
             if (beh.contains("summaryAllowedFilenames")) {
                 m_aiBehavior.summaryAllowedFilenames.clear();
@@ -514,7 +618,7 @@ QStringList ConfigManager::knownExtensionsForLanguage(const QString& langIdOrFil
         {"awk", {"awk"}},
         {"bash", {"sh", "bash", "zsh", "ebuild"}},
         {"bat", {"bat", "cmd"}},
-        {"Bibtex", {"bib"}},
+        {"bibtex", {"bib"}},
         {"bison", {"y", "yy"}},
         {"c", {"c", "h"}},
         {"cg", {"cg", "cgfx"}},
@@ -584,14 +688,14 @@ QStringList ConfigManager::knownExtensionsForLanguage(const QString& langIdOrFil
         {"python", {"py", "pyw", "pyi"}},
         {"qml", {"qml", "qbs"}},
         {"r", {"r", "R", "rmd"}},
-        {" rst", {"rst"}},
+        {"rst", {"rst"}},
         {"rest", {"rst"}},
         {"ruby", {"rb", "rake", "gemspec"}},
         {"rust", {"rs"}},
         {"scala", {"scala", "sc"}},
         {"scheme", {"scm", "ss", "rkt"}},
         {"scss", {"scss"}},
-        {" solidity", {"sol"}},
+        {"solidity", {"sol"}},
         {"sql", {"sql", "ddl", "dml"}},
         {"sql-mysql", {"sql"}},
         {"sql-oracle", {"sql", "pls", "plb"}},
@@ -644,7 +748,6 @@ void ConfigManager::repairFileTypeExtensions() {
     QString synDir = syntaxDirPath();
 
     for (auto& r : m_fileTypes) {
-        // Проверяем, не состоит ли список расширений только из самого langId (следствие прежнего бага с заглушкой)
         bool hasOnlyDummySelfExt = (r.extensions.isEmpty() ||
                                     (r.extensions.size() == 1 &&
                                      r.extensions.first().compare(r.langId, Qt::CaseInsensitive) == 0));
@@ -675,6 +778,7 @@ void ConfigManager::repairFileTypeExtensions() {
     }
 
     if (modified) {
+        invalidateSyntaxExtensionsCache();
         saveConfig();
     }
 }
@@ -705,6 +809,7 @@ void ConfigManager::saveConfig() {
         {"summaryAllowedFilenames", allowedFilesArr},
         {"summaryAllowedExtensions", allowedExtsArr},
         {"summaryIgnoredDirs", ignoredDirsArr},
+        {"gitExecutablePath", m_aiBehavior.gitExecutablePath},
         {"autoStartLocalExecutable", m_aiBehavior.autoStartLocalExecutable}
     };
 
@@ -740,6 +845,7 @@ void ConfigManager::saveConfig() {
         {"lastDialogDir", m_lastDialogDir},
         {"recentProjects", recentArr},
         {"lastCustomPrompt", m_lastCustomPrompt},
+        {"lastAgentTaskType", m_lastAgentTaskType},
         {"promptHistory", historyArr},
         {"windowGeometry", QString::fromLatin1(m_windowGeometry.toBase64())},
         {"windowState", QString::fromLatin1(m_windowState.toBase64())},
@@ -1017,6 +1123,13 @@ void ConfigManager::setLastCustomPrompt(const QString& prompt) {
     addPromptToHistory(prompt);
 }
 
+void ConfigManager::setLastAgentTaskType(const QString& taskType) {
+    const QString clean = taskType.trimmed();
+    if (m_lastAgentTaskType == clean) return;
+    m_lastAgentTaskType = clean;
+    saveConfig();
+}
+
 void ConfigManager::setWindowGeometryAndState(const QByteArray& geometry, const QByteArray& state) {
     m_windowGeometry = geometry;
     m_windowState = state;
@@ -1041,6 +1154,7 @@ void ConfigManager::upsertFileTypeRule(const FileTypeRule& rule) {
     for (auto& existing : m_fileTypes) {
         if (existing.langId.compare(rule.langId, Qt::CaseInsensitive) == 0) {
             existing = rule;
+            invalidateSyntaxExtensionsCache();
             saveConfig();
             emit fileTypesChanged();
             return;
@@ -1069,37 +1183,33 @@ FileTypeRule ConfigManager::ruleForLanguage(const QString& langId) const {
 }
 
 QString ConfigManager::promptLanguageInstruction() const {
-    const QString locName = m_aiBehavior.responseLocale.trimmed();
-    if (locName.isEmpty() || locName.compare(QLatin1String("default"), Qt::CaseInsensitive) == 0) {
-        return {};
-    }
-
-    QLocale loc(locName);
-    QLocale::Language lang = loc.language();
-    if (lang == QLocale::C || lang == QLocale::AnyLanguage) {
-        lang = QLocale::codeToLanguage(locName);
-    }
-    if (lang == QLocale::C || lang == QLocale::AnyLanguage) {
-        return {};
-    }
-
-    const QString engLang = QLocale::languageToString(lang).trimmed();
-    if (engLang.isEmpty()) {
-        return {};
-    }
-
-    QString nativeLang = QLocale(lang).nativeLanguageName().trimmed();
-    if (nativeLang.isEmpty()) {
-        nativeLang = loc.nativeLanguageName().trimmed();
-    }
-
-    QString langDesc = engLang;
-    if (!nativeLang.isEmpty() && nativeLang.compare(engLang, Qt::CaseInsensitive) != 0) {
-        langDesc += QString(" (%1)").arg(nativeLang);
-    }
-
+    const QString langDesc = resolvedResponseLanguageDescription(m_aiBehavior.responseLocale);
+    if (langDesc.isEmpty()) return {};
     return QString("LANGUAGE REQUIREMENT: Write all Markdown text, explanations, summaries, documentation, and code comments in %1.")
         .arg(langDesc);
+}
+
+QString ConfigManager::promptKeyForProjectMode(const QString& actionKey, ProjectMode projectMode) {
+    if (projectMode == ProjectMode::Code) return actionKey;
+
+    static const QMap<QString, QString> documentKeys = {
+        {"ExplainCode", "ExplainText"},
+        {"RefactorCode", "ImproveWriting"},
+        {"FindBugs", "CheckTextConsistency"},
+        {"OptimizePerformance", "ImproveTextFlow"},
+        {"AddDocumentation", "AddEditorialNotes"},
+        {"GenerateUnitTests", "GenerateReviewQuestions"},
+        {"CompleteCode", "ContinueDocumentChapter"},
+        {"CustomPrompt", "DocumentCustomPrompt"},
+        {"ProjectCustomPrompt", "DocumentProjectCustomPrompt"},
+        {"FileSummary", "DocumentSummary"},
+        {"ProjectSummary", "DocumentCollectionSummary"}
+    };
+    return documentKeys.value(actionKey, actionKey);
+}
+
+QString ConfigManager::promptTemplate(const QString& actionKey, ProjectMode projectMode) const {
+    return promptTemplate(promptKeyForProjectMode(actionKey, projectMode));
 }
 
 QString ConfigManager::promptTemplate(const QString& actionKey) const {
@@ -1108,7 +1218,20 @@ QString ConfigManager::promptTemplate(const QString& actionKey) const {
         val = defaultPromptTemplate(actionKey).trimmed();
     }
 
-    const QString langInst = promptLanguageInstruction();
+    QString langInst;
+    if (actionKey.startsWith(QStringLiteral("Agent"))) {
+        const QString langDesc = resolvedResponseLanguageDescription(m_aiBehavior.responseLocale);
+        if (!langDesc.isEmpty()) {
+            langInst = QString(
+                           "LANGUAGE REQUIREMENT: Keep all JSON keys, action names, file paths, and identifiers in English. "
+                           "Write the \"answer\" string of the \"final\" action (and any new documentation or code comments inside patches) in %1, "
+                           "without adding Markdown or commentary outside the single JSON object.")
+                           .arg(langDesc);
+        }
+    } else {
+        langInst = promptLanguageInstruction();
+    }
+
     if (langInst.isEmpty()) {
         return val;
     }

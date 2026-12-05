@@ -2,6 +2,7 @@
 #include "CodeEditor.h"
 #include "../syntax/LexicalHighlighter.h"
 #include "../core/ConfigManager.h"
+#include "../ui/SkillSelectionComboBox.h"
 #include <QPainter>
 #include <QTextBlock>
 #include <QFile>
@@ -27,7 +28,9 @@ bool showWrappedPromptDialog(QWidget* parent,
                              const QString& windowTitle,
                              const QString& labelText,
                              const QString& initialText,
-                             QString* outText) {
+                             QString* outText,
+                             const QVector<SkillDefinition>& availableSkills = {},
+                             QStringList* outSelectedSkillNames = nullptr) {
     QDialog dlg(parent);
     dlg.setWindowTitle(windowTitle);
     dlg.resize(620, 320);
@@ -39,6 +42,16 @@ bool showWrappedPromptDialog(QWidget* parent,
     auto* lbl = new QLabel(labelText, &dlg);
     lbl->setWordWrap(true);
     lay->addWidget(lbl);
+
+    SkillSelectionComboBox* skillsCombo = nullptr;
+    if (!availableSkills.isEmpty()) {
+        auto* skillsRow = new QHBoxLayout();
+        skillsRow->addWidget(new QLabel("Skills (optional):", &dlg));
+        skillsCombo = new SkillSelectionComboBox(&dlg);
+        skillsCombo->setSkills(availableSkills);
+        skillsRow->addWidget(skillsCombo, 1);
+        lay->addLayout(skillsRow);
+    }
 
     auto* edit = new QPlainTextEdit(&dlg);
     edit->setPlainText(initialText);
@@ -68,10 +81,54 @@ bool showWrappedPromptDialog(QWidget* parent,
     if (outText) {
         *outText = edit->toPlainText().trimmed();
     }
+    if (outSelectedSkillNames) {
+        *outSelectedSkillNames = skillsCombo ? skillsCombo->selectedSkillNames() : QStringList();
+    }
     return true;
 }
 
 } // namespace
+
+QString aiEditActionKey(AiEditAction action) {
+    switch (action) {
+    case AiEditAction::ExplainCode:         return "ExplainCode";
+    case AiEditAction::RefactorCode:        return "RefactorCode";
+    case AiEditAction::FindBugs:            return "FindBugs";
+    case AiEditAction::OptimizePerformance: return "OptimizePerformance";
+    case AiEditAction::AddDocumentation:    return "AddDocumentation";
+    case AiEditAction::GenerateUnitTests:   return "GenerateUnitTests";
+    case AiEditAction::CompleteCode:        return "CompleteCode";
+    case AiEditAction::CustomPrompt:        return "CustomPrompt";
+    }
+    return "CustomPrompt";
+}
+
+QString aiEditActionLabel(AiEditAction action, ProjectMode projectMode) {
+    if (projectMode == ProjectMode::Documents) {
+        switch (action) {
+        case AiEditAction::ExplainCode:         return QStringLiteral("Explain Text");
+        case AiEditAction::RefactorCode:        return QStringLiteral("Edit && Improve Text");
+        case AiEditAction::FindBugs:            return QStringLiteral("Check Consistency && Gaps");
+        case AiEditAction::OptimizePerformance: return QStringLiteral("Improve Clarity && Flow");
+        case AiEditAction::AddDocumentation:    return QStringLiteral("Add Annotations / Notes");
+        case AiEditAction::GenerateUnitTests:   return QStringLiteral("Generate Review Questions");
+        case AiEditAction::CompleteCode:        return QStringLiteral("Continue Document / Chapter");
+        case AiEditAction::CustomPrompt:        return QStringLiteral("Custom Prompt...");
+        }
+    }
+
+    switch (action) {
+    case AiEditAction::ExplainCode:         return QStringLiteral("Explain Code");
+    case AiEditAction::RefactorCode:        return QStringLiteral("Refactor && Clean Up");
+    case AiEditAction::FindBugs:            return QStringLiteral("Find Bugs && Edge Cases");
+    case AiEditAction::OptimizePerformance: return QStringLiteral("Optimize Performance");
+    case AiEditAction::AddDocumentation:    return QStringLiteral("Add Documentation / Comments");
+    case AiEditAction::GenerateUnitTests:   return QStringLiteral("Generate Unit Tests");
+    case AiEditAction::CompleteCode:        return QStringLiteral("Complete / Continue Code");
+    case AiEditAction::CustomPrompt:        return QStringLiteral("Custom Prompt...");
+    }
+    return QStringLiteral("Custom Prompt...");
+}
 
 CodeEditor::CodeEditor(QWidget* parent)
     : QPlainTextEdit(parent),
@@ -169,6 +226,12 @@ bool CodeEditor::saveFileAs(const QString& newFilePath) {
     return true;
 }
 
+void CodeEditor::setFilePathAfterRename(const QString& newFilePath) {
+    if (newFilePath.isEmpty()) return;
+    m_filePath = newFilePath;
+    m_highlighter->setLanguageByFilePath(newFilePath);
+}
+
 void CodeEditor::replaceContentUnsaved(const QString& newContent) {
     if (toPlainText() == newContent) return;
     QTextCursor c(document());
@@ -217,8 +280,7 @@ void CodeEditor::beginAiStreamContinueEdit() {
     } else {
         m_streamCursor.clearSelection();
     }
-    // Продолжаем присоединять к предыдущему блоку Undo
-    m_isFirstChunk = false;
+    m_isFirstChunk = true;
     m_headerResolved = false;
     m_userScrolledUpDuringStream = false;
     m_updatingStreamText = false;
@@ -281,43 +343,29 @@ void CodeEditor::appendAiStreamChunk(const QString& chunk) {
     }
 }
 
-void CodeEditor::finishAiStreamEdit() {
-    if (!m_headerResolved && !m_headerBuf.isEmpty()) m_tailBuf += m_headerBuf;
-    QString trimmed = m_tailBuf.trimmed();
-    if (trimmed.endsWith("```")) {
-        int fenceIdx = m_tailBuf.lastIndexOf("```");
-        m_tailBuf = m_tailBuf.left(fenceIdx);
-        if (m_tailBuf.endsWith('\n')) m_tailBuf.chop(1);
-    }
-    if (!m_tailBuf.isEmpty()) {
-        m_updatingStreamText = true;
-        QScrollBar* vbar = verticalScrollBar();
-        QScrollBar* hbar = horizontalScrollBar();
-        int savedV = vbar->value();
-        int savedH = hbar->value();
-
-        if (m_isFirstChunk) {
-            m_streamCursor.beginEditBlock();
-            m_streamCursor.removeSelectedText();
-            m_streamCursor.insertText(m_tailBuf);
-            m_streamCursor.endEditBlock();
-            m_isFirstChunk = false;
-        } else {
-            m_streamCursor.joinPreviousEditBlock();
-            m_streamCursor.insertText(m_tailBuf);
-            m_streamCursor.endEditBlock();
-        }
-
-        if (!m_userScrolledUpDuringStream) {
-            setTextCursor(m_streamCursor);
-            ensureCursorVisible();
-        } else {
-            vbar->setValue(savedV);
-            hbar->setValue(savedH);
-        }
-        m_updatingStreamText = false;
-    }
+void CodeEditor::finishAiStreamEdit(const QString& resultText) {
     m_tailBuf.clear();
+    m_headerBuf.clear();
+    m_headerResolved = false;
+
+    QString content = resultText;
+    if (content.startsWith("```")) {
+        const int firstNewline = content.indexOf('\n');
+        if (firstNewline >= 0) content.remove(0, firstNewline + 1);
+    }
+    const QString trimmed = content.trimmed();
+    if (trimmed.endsWith("```")) {
+        const int fence = content.lastIndexOf("```");
+        if (fence >= 0) content = content.left(fence);
+    }
+    if (!content.isEmpty() && !m_streamCursor.isNull()) {
+        m_streamCursor.beginEditBlock();
+        m_streamCursor.insertText(content);
+        m_streamCursor.endEditBlock();
+        m_isFirstChunk = false;
+        setTextCursor(m_streamCursor);
+        ensureCursorVisible();
+    }
     m_userScrolledUpDuringStream = false;
     setAiBusy(false);
 }
@@ -342,7 +390,7 @@ void CodeEditor::triggerAiAction(AiEditAction action) {
     if (targetText.trimmed().isEmpty() && action != AiEditAction::CompleteCode)
         return;
 
-    emit aiActionRequested(this, action, targetText, {});
+    emit aiActionRequested(this, action, targetText, {}, {});
 }
 
 void CodeEditor::triggerCustomPromptWithText(const QString& initialPromptText) {
@@ -350,16 +398,22 @@ void CodeEditor::triggerCustomPromptWithText(const QString& initialPromptText) {
 
     QTextCursor c = textCursor();
     const bool hasSel = c.hasSelection();
+    const bool documentMode = (m_projectMode == ProjectMode::Documents);
     const QString labelText = hasSel
-                                  ? QStringLiteral("Enter instructions for the LLM (will be applied to selected code):")
+                                  ? (documentMode
+                                         ? QStringLiteral("Enter instructions for the LLM (will be applied to selected text):")
+                                         : QStringLiteral("Enter instructions for the LLM (will be applied to selected code):"))
                                   : QStringLiteral("Enter instructions for the LLM (will be applied to current document):");
 
     QString customInst;
+    QStringList selectedSkillNames;
     if (!showWrappedPromptDialog(this,
                                  "AI Custom Prompt (Document)",
                                  labelText,
                                  initialPromptText,
-                                 &customInst) ||
+                                 &customInst,
+                                 m_availableSkills,
+                                 &selectedSkillNames) ||
         customInst.isEmpty()) {
         return;
     }
@@ -368,7 +422,7 @@ void CodeEditor::triggerCustomPromptWithText(const QString& initialPromptText) {
     ConfigManager::instance().setLastCustomPrompt(customInst);
 
     QString targetText = hasSel ? c.selectedText().replace(QChar(0x2029), '\n') : toPlainText();
-    emit aiActionRequested(this, AiEditAction::CustomPrompt, targetText, customInst);
+    emit aiActionRequested(this, AiEditAction::CustomPrompt, targetText, customInst, selectedSkillNames);
 }
 
 void CodeEditor::triggerContinueAiGeneration() {
@@ -414,19 +468,19 @@ void CodeEditor::contextMenuEvent(QContextMenuEvent* event) {
     QMenu* aiMenu = menu->addMenu("AI");
     aiMenu->setEnabled(!m_isAiBusy);
 
-    const QList<QPair<QString, AiEditAction>> actions = {
-        {"Explain Code", AiEditAction::ExplainCode},
-        {"Refactor && Clean Up", AiEditAction::RefactorCode},
-        {"Find Bugs && Edge Cases", AiEditAction::FindBugs},
-        {"Optimize Performance", AiEditAction::OptimizePerformance},
-        {"Add Documentation / Comments", AiEditAction::AddDocumentation},
-        {"Generate Unit Tests", AiEditAction::GenerateUnitTests},
-        {"Complete / Continue Code", AiEditAction::CompleteCode},
-        {"Custom Prompt...", AiEditAction::CustomPrompt}
+    const QList<AiEditAction> actions = {
+        AiEditAction::ExplainCode,
+        AiEditAction::RefactorCode,
+        AiEditAction::FindBugs,
+        AiEditAction::OptimizePerformance,
+        AiEditAction::AddDocumentation,
+        AiEditAction::GenerateUnitTests,
+        AiEditAction::CompleteCode,
+        AiEditAction::CustomPrompt
     };
-    for (const auto& [title, act] : actions) {
+    for (const AiEditAction act : actions) {
         if (act == AiEditAction::CustomPrompt) aiMenu->addSeparator();
-        aiMenu->addAction(title, this, [this, act]() { triggerAiAction(act); });
+        aiMenu->addAction(aiEditActionLabel(act, m_projectMode), this, [this, act]() { triggerAiAction(act); });
     }
     if (hasLastAiContext()) {
         aiMenu->addSeparator();

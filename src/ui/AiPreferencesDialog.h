@@ -93,11 +93,14 @@ private slots:
     void onResetDefaultProfilesClicked();
     void onBackendChanged(int index);
     void onFetchModelsClicked();
+    void onApplyModelPresetClicked();
+    void onModelNameChanged(const QString& modelName);
     void onSyncSyntaxExtensionsClicked();
 
     void onUseLocalExecToggled(bool checked);
     void onBrowseLocalExecClicked();
     void onBrowseLocalModelClicked();
+    void onBrowseGitExecutableClicked();
     void onStartLocalExecClicked();
     void onStopLocalExecClicked();
     void onRestartLocalExecClicked();
@@ -132,8 +135,13 @@ private:
     QLineEdit* m_endpointEdit = nullptr;
     QLineEdit* m_apiKeyEdit = nullptr;
     QComboBox* m_modelCombo = nullptr;
+    QComboBox* m_modelPresetCombo = nullptr;
+    QPushButton* m_applyModelPresetBtn = nullptr;
     QPushButton* m_fetchBtn = nullptr;
     QLabel* m_statusLabel = nullptr;
+    QLabel* m_contextSourceLabel = nullptr;
+    QString m_contextWindowSource = QStringLiteral("preset");
+    quint64 m_modelsRequestId = 0;
 
     // Секция локального исполняемого файла нейросети
     QCheckBox* m_useLocalExecCheck = nullptr;
@@ -153,6 +161,7 @@ private:
     QDoubleSpinBox* m_tempSpin = nullptr;
     QDoubleSpinBox* m_topPSpin = nullptr;
     QSpinBox* m_maxCodeTokensSpin = nullptr;
+    QSpinBox* m_maxAgentTokensSpin = nullptr;
     QSpinBox* m_maxSummaryTokensSpin = nullptr;
     QSpinBox* m_ctxWindowSpin = nullptr;
     QSpinBox* m_timeoutSpin = nullptr;
@@ -160,6 +169,7 @@ private:
 
     // Вкладка 2: Behavior & Summary Rules
     QComboBox* m_localeCombo = nullptr;
+    QLineEdit* m_gitExecutablePathEdit = nullptr;
     QComboBox* m_autoSummaryModeCombo = nullptr;
     QCheckBox* m_useDocSummaryCheck = nullptr;
     QCheckBox* m_useProjSummaryCheck = nullptr;

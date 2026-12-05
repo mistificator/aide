@@ -26,7 +26,7 @@ struct ExtractedCodeSnippet {
 };
 
 enum class MarkdownViewerMode {
-    ProjectPromptResult,     // Отдельное окно результата AI Custom Prompt / Explain Code
+    ProjectPromptResult,     // Отдельное окно результата AI Custom Prompt / Explain Code / Agent
     MarkdownDocumentViewer   // Встроенный расширенный просмотр внутри вкладки редактора
 };
 
@@ -39,13 +39,14 @@ enum class MarkdownDisplaySubMode {
 class ProjectPromptResultDialog : public QWidget {
     Q_OBJECT
 public:
-    // Конструктор для отдельного окна результата промпта проекта / Explain Code
+    // Конструктор для отдельного окна результата промпта проекта / Explain Code / Agent
     explicit ProjectPromptResultDialog(const QString& promptTitle,
                                        const QString& projectRootPath,
                                        const QString& taskId,
                                        const QString& systemPrompt,
                                        const QString& initialUserPrompt,
-                                       QWidget* parent = nullptr);
+                                       QWidget* parent = nullptr,
+                                       bool allowFollowUp = true);
 
     // Конструктор для встроенного просмотра .md-документа прямо во вкладке редактора (без отдельного окна)
     explicit ProjectPromptResultDialog(const QString& projectRootPath,
@@ -117,6 +118,7 @@ private:
     QVector<AiChatMessage> m_conversationHistory;
 
     QString m_markdownText;
+    bool m_allowFollowUp = true;
     bool m_isStreaming = true;
     bool m_updatingRenderedView = false;
     bool m_followStreamScroll = true;

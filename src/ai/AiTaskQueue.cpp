@@ -1,6 +1,7 @@
 // src/ai/AiTaskQueue.cpp
 #include "AiTaskQueue.h"
 #include "AiProvider.h"
+#include "ContextBroker.h"
 #include <QUuid>
 #include <QTimer>
 #include <QHash>
@@ -26,8 +27,17 @@ void AiTaskQueue::setLlmConnected(bool connected) {
     }
 }
 
+void AiTaskQueue::setBackgroundTasksPaused(bool paused) {
+    if (m_backgroundTasksPaused == paused) return;
+    m_backgroundTasksPaused = paused;
+    emitStatus();
+    if (!paused && !m_isProcessing && m_isLlmConnected) {
+        QTimer::singleShot(0, this, &AiTaskQueue::processNext);
+    }
+}
+
 int AiTaskQueue::estimateExpectedTokens(const AiTask& task) {
-    const int promptTok = (task.userPrompt.length() + 3) / 4;
+    const int promptTok = ContextBroker::estimateTextTokens(task.userPrompt);
     int est = 512;
     switch (task.targetType) {
     case TaskTargetType::FileSummary:
@@ -39,6 +49,9 @@ int AiTaskQueue::estimateExpectedTokens(const AiTask& task) {
     case TaskTargetType::ExplainToDialog:
     case TaskTargetType::ProjectCustomPrompt:
         est = 1024;
+        break;
+    case TaskTargetType::AgentStep:
+        est = 2048;
         break;
     case TaskTargetType::ModifyEditorCode:
         est = qBound(256, promptTok, 8192);
@@ -59,14 +72,31 @@ void AiTaskQueue::prepareTaskDefaults(AiTask& task) const {
         task.llmModel = cfg.llmIdentifier();
     }
     if (task.maxOutputTokens <= 0) {
-        const bool isSum = (task.targetType == TaskTargetType::FileSummary ||
-                            task.targetType == TaskTargetType::ProjectSummary);
-        task.maxOutputTokens = isSum ? cfg.maxOutputSummaryTokens : cfg.maxOutputCodeTokens;
+        const bool isSummary = (task.targetType == TaskTargetType::FileSummary ||
+                                task.targetType == TaskTargetType::ProjectSummary);
+        task.maxOutputTokens = isSummary ? cfg.maxOutputSummaryTokens
+                                         : (task.targetType == TaskTargetType::AgentStep
+                                                ? cfg.maxOutputAgentTokens
+                                                : cfg.maxOutputCodeTokens);
+    }
+    if (task.minOutputTokens < 64) {
+        task.minOutputTokens = 64;
     }
     if (task.contextWindow <= 0) {
         task.contextWindow = cfg.contextWindow;
     }
     task.expectedTokens = estimateExpectedTokens(task);
+}
+
+void AiTaskQueue::insertForegroundTask(const AiTask& task) {
+    int index = m_highQueue.size();
+    if (task.priority == TaskPriority::High_UserAction) {
+        index = 0;
+        while (index < m_highQueue.size() && m_highQueue[index].priority == TaskPriority::High_UserAction) {
+            ++index;
+        }
+    }
+    m_highQueue.insert(index, task);
 }
 
 void AiTaskQueue::startBatchTimerIfNeeded() {
@@ -128,14 +158,14 @@ QString AiTaskQueue::enqueueTask(const AiTask& inputTask) {
         startBatchTimerIfNeeded();
     }
 
-    if (task.priority == TaskPriority::High_UserAction) {
+    if (task.priority != TaskPriority::Low_BackgroundSummary) {
         if (task.targetEditor) {
             QString waitMsg = !m_isLlmConnected
                                   ? "Waiting for LLM connection..."
                                   : ((m_isProcessing || !m_highQueue.isEmpty()) ? "Queued..." : "Generating...");
             task.targetEditor->setAiBusy(true, waitMsg);
         }
-        m_highQueue.enqueue(task);
+        insertForegroundTask(task);
     } else {
         for (auto& existing : m_lowQueue) {
             if (existing.targetType == task.targetType &&
@@ -143,6 +173,7 @@ QString AiTaskQueue::enqueueTask(const AiTask& inputTask) {
                 existing.fileSha256 = task.fileSha256;
                 existing.llmModel = task.llmModel;
                 existing.maxOutputTokens = task.maxOutputTokens;
+                existing.minOutputTokens = task.minOutputTokens;
                 existing.contextWindow = task.contextWindow;
                 existing.systemPrompt = task.systemPrompt;
                 existing.userPrompt = task.userPrompt;
@@ -179,12 +210,12 @@ void AiTaskQueue::enqueueTasksBatch(const QVector<AiTask>& inputTasks) {
         AiTask task = rawTask;
         prepareTaskDefaults(task);
 
-        if (task.priority == TaskPriority::High_UserAction) {
+        if (task.priority != TaskPriority::Low_BackgroundSummary) {
             if (task.targetEditor) {
                 task.targetEditor->setAiBusy(
                     true, m_isLlmConnected ? "Queued..." : "Waiting for LLM connection...");
             }
-            m_highQueue.enqueue(std::move(task));
+            insertForegroundTask(task);
         } else {
             const QString key = QString::number(static_cast<int>(task.targetType))
             + QLatin1Char(':') + task.filePath.toLower();
@@ -194,6 +225,7 @@ void AiTaskQueue::enqueueTasksBatch(const QVector<AiTask>& inputTasks) {
                 existing.fileSha256 = task.fileSha256;
                 existing.llmModel = task.llmModel;
                 existing.maxOutputTokens = task.maxOutputTokens;
+                existing.minOutputTokens = task.minOutputTokens;
                 existing.contextWindow = task.contextWindow;
                 existing.systemPrompt = task.systemPrompt;
                 existing.userPrompt = task.userPrompt;
@@ -333,6 +365,45 @@ void AiTaskQueue::cancelAllBackgroundTasks() {
     emitStatus();
 }
 
+void AiTaskQueue::cancelAllProjectTasks() {
+    auto isProjectTask = [](const AiTask& task) {
+        return task.targetType == TaskTargetType::FileSummary ||
+               task.targetType == TaskTargetType::ProjectSummary ||
+               task.targetType == TaskTargetType::ProjectCustomPrompt;
+    };
+
+    QVector<AiTask> cancelled;
+    for (int i = m_highQueue.size() - 1; i >= 0; --i) {
+        if (isProjectTask(m_highQueue[i])) {
+            cancelled.append(m_highQueue.takeAt(i));
+        }
+    }
+    for (int i = m_lowQueue.size() - 1; i >= 0; --i) {
+        if (isProjectTask(m_lowQueue[i])) {
+            cancelled.append(m_lowQueue.takeAt(i));
+        }
+    }
+    for (const AiTask& task : cancelled) {
+        if (task.targetEditor) task.targetEditor->setAiBusy(false);
+        emit taskCancelled(task);
+    }
+
+    if (m_isProcessing && isProjectTask(m_currentTask)) {
+        AiTask cancelledTask = m_currentTask;
+        m_provider->abortActiveRequest();
+        m_isProcessing = false;
+        if (cancelledTask.targetEditor) cancelledTask.targetEditor->setAiBusy(false);
+        emit taskCancelled(cancelledTask);
+        finalizeBatchTimerIfIdle();
+        emitStatus();
+        QTimer::singleShot(0, this, &AiTaskQueue::processNext);
+        return;
+    }
+
+    finalizeBatchTimerIfIdle();
+    emitStatus();
+}
+
 void AiTaskQueue::cancelAllTasks() {
     QQueue<AiTask> takenHigh;
     QQueue<AiTask> takenLow;
@@ -382,7 +453,7 @@ void AiTaskQueue::processNext() {
 
     if (!m_highQueue.isEmpty()) {
         m_currentTask = m_highQueue.dequeue();
-    } else if (!m_lowQueue.isEmpty()) {
+    } else if (!m_lowQueue.isEmpty() && !m_backgroundTasksPaused) {
         m_currentTask = m_lowQueue.dequeue();
     } else {
         finalizeBatchTimerIfIdle();
@@ -399,10 +470,41 @@ void AiTaskQueue::processNext() {
     m_currentTask.tokensPerSec = 0.0;
     emitStatus();
 
+    const int minOutput = qMax(64, m_currentTask.minOutputTokens);
+    const bool allowHistoryDrop = !m_currentTask.isContinuation;
+    auto prepared = ContextBroker::prepare(m_currentTask.systemPrompt,
+                                           m_currentTask.conversationHistory,
+                                           m_currentTask.userPrompt,
+                                           m_currentTask.contextWindow,
+                                           m_currentTask.maxOutputTokens,
+                                           minOutput,
+                                           allowHistoryDrop);
+    if (!prepared.fits) {
+        AiTask failed = m_currentTask;
+        m_isProcessing = false;
+        if (failed.targetEditor) {
+            failed.targetEditor->setAiBusy(false);
+        }
+        emit taskFailed(failed, prepared.error);
+        finalizeBatchTimerIfIdle();
+        emitStatus();
+        QTimer::singleShot(0, this, &AiTaskQueue::processNext);
+        return;
+    }
+    m_currentTask.systemPrompt = prepared.systemPrompt;
+    m_currentTask.conversationHistory = prepared.history;
+    m_currentTask.userPrompt = prepared.userPrompt;
+    m_currentTask.maxOutputTokens = prepared.maxOutputTokens;
+    m_currentTask.contextReport = prepared.report;
+
     if (m_currentTask.targetEditor) {
         m_currentTask.targetEditor->setAiBusy(true, "Generating...");
         if (m_currentTask.targetType == TaskTargetType::ModifyEditorCode) {
-            m_currentTask.targetEditor->beginAiStreamEdit();
+            if (m_currentTask.appendToPreviousOutput) {
+                m_currentTask.targetEditor->beginAiStreamContinueEdit();
+            } else {
+                m_currentTask.targetEditor->beginAiStreamEdit();
+            }
         }
     }
 
@@ -413,20 +515,27 @@ void AiTaskQueue::processNext() {
         cfg.contextWindow = m_currentTask.contextWindow;
     }
 
+    AiRequestOptions options;
+    options.allowTruncatedResponse =
+        (m_currentTask.targetType == TaskTargetType::AgentStep ||
+         m_currentTask.targetType == TaskTargetType::FileSummary ||
+         m_currentTask.targetType == TaskTargetType::ProjectSummary);
+    options.expectJsonObject = m_currentTask.expectJsonObject && !m_currentTask.isContinuation;
+    options.isContinuation = m_currentTask.isContinuation;
+    options.temperatureOverride = m_currentTask.temperatureOverride;
+
     m_provider->sendRequest(m_currentTask.taskId,
                             m_currentTask.systemPrompt,
                             m_currentTask.userPrompt,
                             m_currentTask.stream,
                             cfg,
                             m_currentTask.maxOutputTokens,
-                            m_currentTask.conversationHistory);
+                            m_currentTask.conversationHistory,
+                            options);
 }
 
 void AiTaskQueue::onProviderChunk(const QString& taskId, const QString& chunk) {
     if (!m_isProcessing || m_currentTask.taskId != taskId) return;
-    if (m_currentTask.targetType == TaskTargetType::ModifyEditorCode && m_currentTask.targetEditor) {
-        m_currentTask.targetEditor->appendAiStreamChunk(chunk);
-    }
     emit taskStreamChunk(m_currentTask, chunk);
 }
 
@@ -453,21 +562,27 @@ void AiTaskQueue::onProviderTimedOut(const QString& taskId) {
     onProviderError(taskId, QStringLiteral("Request timed out."));
 }
 
-void AiTaskQueue::onProviderFinished(const QString& taskId, const QString& fullText) {
+void AiTaskQueue::onProviderFinished(const QString& taskId, const QString& fullText,
+                                     bool responseTruncated, const QString& finishReason) {
     if (!m_isProcessing || m_currentTask.taskId != taskId) return;
     AiTask finished = m_currentTask;
+    finished.responseTruncated = responseTruncated;
+    finished.finishReason = finishReason;
     m_isProcessing = false;
     ++m_batchCompletedCount;
 
     if (finished.targetEditor) {
         if (finished.targetType == TaskTargetType::ModifyEditorCode) {
-            finished.targetEditor->finishAiStreamEdit();
+            finished.targetEditor->finishAiStreamEdit(fullText);
         } else {
             finished.targetEditor->setAiBusy(false);
         }
     }
 
-    emit taskCompleted(finished, fullText.trimmed());
+    const QString completedText = (finished.targetType == TaskTargetType::AgentStep || finished.isContinuation)
+                                      ? fullText
+                                      : fullText.trimmed();
+    emit taskCompleted(finished, completedText);
     finalizeBatchTimerIfIdle();
     emitStatus();
     processNext();

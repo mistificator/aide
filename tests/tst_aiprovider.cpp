@@ -1,0 +1,278 @@
+#include <QtTest>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QTemporaryDir>
+#include "ai/AiProvider.h"
+#include "fakellmserver.h"
+#include "testutils.h"
+
+class TestAiProvider : public QObject {
+    Q_OBJECT
+private slots:
+    void initTestCase();
+    void ollamaModelDiscoveryAndContextFallback();
+    void openAiModelDiscoveryAndAuthorization();
+    void ollamaGeneratePayloadAndThinkingRemoval();
+    void ollamaChatHistoryPayload();
+    void openAiStreamingAndReasoning();
+    void koboldNativeRequests();
+    void reportsHttpAndTruncationErrors();
+    void abortAndTimeout();
+
+private:
+    static AiConnectionConfig configFor(FakeLlmServer& server, AiBackendType backend = AiBackendType::Ollama);
+    static QJsonObject requestJson(const FakeHttpRequest& request);
+    QTemporaryDir m_home;
+};
+
+AiConnectionConfig TestAiProvider::configFor(FakeLlmServer& server, AiBackendType backend) {
+    AiConnectionConfig config;
+    config.backend = backend;
+    config.endpointUrl = server.baseUrl();
+    config.modelName = QStringLiteral("test-model");
+    config.maxOutputCodeTokens = 321;
+    config.maxOutputSummaryTokens = 123;
+    config.contextWindow = 4096;
+    config.temperature = 0.25;
+    config.topP = 0.8;
+    config.timeoutSec = 5;
+    config.apiKey = QStringLiteral("secret-test-key");
+    return config;
+}
+
+QJsonObject TestAiProvider::requestJson(const FakeHttpRequest& request) {
+    return QJsonDocument::fromJson(request.body).object();
+}
+
+void TestAiProvider::initTestCase() {
+    QVERIFY(m_home.isValid());
+    TestUtils::setIsolatedHome(m_home.path());
+    qputenv("NO_PROXY", "127.0.0.1,localhost,::1");
+    qputenv("no_proxy", "127.0.0.1,localhost,::1");
+}
+
+void TestAiProvider::ollamaModelDiscoveryAndContextFallback() {
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    server.enqueueJson({{QStringLiteral("models"), QJsonArray{
+        QJsonObject{{QStringLiteral("name"), QStringLiteral("direct")}, {QStringLiteral("context_length"), 8192}},
+        QJsonObject{{QStringLiteral("name"), QStringLiteral("fallback")}}}}});
+    server.enqueueJson({{QStringLiteral("model_info"), QJsonObject{{QStringLiteral("qwen.context_length"), 16384}}}});
+    AiProvider provider;
+    QSignalSpy models(&provider, &AiProvider::modelsFetched);
+    QSignalSpy contexts(&provider, &AiProvider::modelContextDetected);
+    AiConnectionConfig config = configFor(server);
+    config.modelName = QStringLiteral("fallback");
+    const quint64 id = provider.fetchAvailableModels(config);
+    QVERIFY(models.wait(5000));
+    QCOMPARE(models.first().at(0).toULongLong(), id);
+    QCOMPARE(models.first().at(1).toStringList(), (QStringList{QStringLiteral("direct"), QStringLiteral("fallback")}));
+    QVERIFY(contexts.wait(5000));
+    QCOMPARE(contexts.first().at(0).toULongLong(), id);
+    QCOMPARE(contexts.first().at(1).toString(), QStringLiteral("fallback"));
+    QCOMPARE(contexts.first().at(2).toInt(), 16384);
+    QCOMPARE(server.requestCount(QStringLiteral("/api/tags")), 1);
+    QCOMPARE(server.requestCount(QStringLiteral("/api/show")), 1);
+    QCOMPARE(requestJson(server.lastRequest()).value(QStringLiteral("model")).toString(), QStringLiteral("fallback"));
+    QCOMPARE(server.lastRequest().headers.value(QStringLiteral("authorization")), QByteArray("Bearer secret-test-key"));
+}
+
+void TestAiProvider::openAiModelDiscoveryAndAuthorization() {
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    server.enqueueJson({{QStringLiteral("data"), QJsonArray{
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("qwen")}, {QStringLiteral("max_model_len"), 32768}},
+        QJsonObject{{QStringLiteral("id"), QStringLiteral("gemma")}}}}});
+    AiProvider provider;
+    QSignalSpy models(&provider, &AiProvider::modelsFetched);
+    QSignalSpy contexts(&provider, &AiProvider::modelContextDetected);
+    AiConnectionConfig config = configFor(server, AiBackendType::OpenAiCompatible);
+    config.endpointUrl += "/v1/";
+    config.modelName = QStringLiteral("qwen");
+    provider.fetchAvailableModels(config);
+    QVERIFY(models.wait(5000));
+    QCOMPARE(models.first().at(1).toStringList(), (QStringList{QStringLiteral("qwen"), QStringLiteral("gemma")}));
+    QCOMPARE(server.lastRequest().path, QStringLiteral("/v1/models"));
+    QCOMPARE(server.lastRequest().headers.value(QStringLiteral("authorization")), QByteArray("Bearer secret-test-key"));
+    QCOMPARE(contexts.size(), 1);
+    QCOMPARE(contexts.first().at(2).toInt(), 32768);
+}
+
+void TestAiProvider::ollamaGeneratePayloadAndThinkingRemoval() {
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    server.enqueueJson({{QStringLiteral("response"), QStringLiteral("<think>private</think>\n Final answer")},
+                        {QStringLiteral("done_reason"), QStringLiteral("stop")},
+                        {QStringLiteral("prompt_eval_count"), 10},
+                        {QStringLiteral("eval_count"), 4}});
+    AiProvider provider;
+    QSignalSpy finished(&provider, &AiProvider::requestFinished);
+    const AiConnectionConfig config = configFor(server);
+    provider.sendRequest(QStringLiteral("generate"), QStringLiteral("System rules"), QStringLiteral("User prompt"),
+                         false, config);
+    QVERIFY(finished.wait(5000));
+    QCOMPARE(finished.first().at(0).toString(), QStringLiteral("generate"));
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("Final answer"));
+    const FakeHttpRequest request = server.lastRequest();
+    QCOMPARE(request.path, QStringLiteral("/api/generate"));
+    const QJsonObject json = requestJson(request);
+    QCOMPARE(json.value(QStringLiteral("model")).toString(), config.modelName);
+    QCOMPARE(json.value(QStringLiteral("system")).toString(), QStringLiteral("System rules"));
+    QCOMPARE(json.value(QStringLiteral("prompt")).toString(), QStringLiteral("User prompt"));
+    QVERIFY(!json.value(QStringLiteral("stream")).toBool());
+    const QJsonObject options = json.value(QStringLiteral("options")).toObject();
+    QCOMPARE(options.value(QStringLiteral("num_predict")).toInt(), 321);
+    QCOMPARE(options.value(QStringLiteral("num_ctx")).toInt(), 4096);
+    QCOMPARE(options.value(QStringLiteral("temperature")).toDouble(), 0.25);
+}
+
+void TestAiProvider::ollamaChatHistoryPayload() {
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    server.enqueueJson({{QStringLiteral("message"), QJsonObject{{QStringLiteral("content"), QStringLiteral("reply")}}}});
+    AiProvider provider;
+    QSignalSpy finished(&provider, &AiProvider::requestFinished);
+    const QVector<AiChatMessage> history{{QStringLiteral("user"), QStringLiteral("Earlier")},
+                                         {QStringLiteral("assistant"), QStringLiteral("Response")},
+                                         {QStringLiteral("user"), QString()}};
+    provider.sendRequest(QStringLiteral("chat"), QStringLiteral("System"), QStringLiteral("Next"),
+                         false, configFor(server), 77, history);
+    QVERIFY(finished.wait(5000));
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("reply"));
+    QCOMPARE(server.lastRequest().path, QStringLiteral("/api/chat"));
+    const QJsonObject json = requestJson(server.lastRequest());
+    QCOMPARE(json.value(QStringLiteral("options")).toObject().value(QStringLiteral("num_predict")).toInt(), 77);
+    const QJsonArray messages = json.value(QStringLiteral("messages")).toArray();
+    QCOMPARE(messages.size(), 4);
+    QCOMPARE(messages[0].toObject().value(QStringLiteral("role")).toString(), QStringLiteral("system"));
+    QCOMPARE(messages[1].toObject().value(QStringLiteral("content")).toString(), QStringLiteral("Earlier"));
+    QCOMPARE(messages[3].toObject().value(QStringLiteral("content")).toString(), QStringLiteral("Next"));
+}
+
+void TestAiProvider::openAiStreamingAndReasoning() {
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    FakeHttpResponse response;
+    response.contentType = "text/event-stream";
+    response.chunkIntervalMs = 5;
+    response.chunks = {
+        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hidden\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"nk>tagged</think> Final\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\" answer\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"completion_tokens\":6}}\n\n",
+        "data: [DONE]\n\n"
+    };
+    server.enqueueResponse(response);
+    AiProvider provider;
+    QSignalSpy chunks(&provider, &AiProvider::streamChunkReceived);
+    QSignalSpy thinking(&provider, &AiProvider::thinkingStateChanged);
+    QSignalSpy finished(&provider, &AiProvider::requestFinished);
+    provider.sendRequest(QStringLiteral("stream"), QStringLiteral("System"), QStringLiteral("Prompt"),
+                         true, configFor(server, AiBackendType::OpenAiCompatible));
+    QVERIFY(finished.wait(5000));
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("Final answer"));
+    QVERIFY(chunks.size() >= 2);
+    QVERIFY(thinking.size() >= 2);
+    QCOMPARE(server.lastRequest().path, QStringLiteral("/v1/chat/completions"));
+    const QJsonObject json = requestJson(server.lastRequest());
+    QVERIFY(json.value(QStringLiteral("stream")).toBool());
+    QCOMPARE(json.value(QStringLiteral("max_tokens")).toInt(), 321);
+}
+
+void TestAiProvider::koboldNativeRequests() {
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    server.enqueueJson({{QStringLiteral("result"), QStringLiteral("kobold-model")},
+                        {QStringLiteral("max_context_length"), 12288}});
+    server.enqueueJson({{QStringLiteral("results"), QJsonArray{
+        QJsonObject{{QStringLiteral("text"), QStringLiteral("Kobold answer")}}}}});
+    AiProvider provider;
+    QSignalSpy models(&provider, &AiProvider::modelsFetched);
+    QSignalSpy contexts(&provider, &AiProvider::modelContextDetected);
+    QSignalSpy finished(&provider, &AiProvider::requestFinished);
+    AiConnectionConfig config = configFor(server, AiBackendType::KoboldCpp);
+    config.modelName.clear();
+    provider.fetchAvailableModels(config);
+    QVERIFY(models.wait(5000));
+    QCOMPARE(models.first().at(1).toStringList(), QStringList{QStringLiteral("kobold-model")});
+    QCOMPARE(contexts.size(), 1);
+    QCOMPARE(contexts.first().at(2).toInt(), 12288);
+    provider.sendRequest(QStringLiteral("kobold"), QStringLiteral("Rules"), QStringLiteral("Generate"),
+                         false, config, 64, {{QStringLiteral("user"), QStringLiteral("Earlier")}});
+    QVERIFY(finished.wait(5000));
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("Kobold answer"));
+    QCOMPARE(server.lastRequest().path, QStringLiteral("/api/v1/generate"));
+    const QJsonObject json = requestJson(server.lastRequest());
+    QVERIFY(json.value(QStringLiteral("prompt")).toString().contains(QStringLiteral("### User:")));
+    QCOMPARE(json.value(QStringLiteral("max_length")).toInt(), 64);
+    QCOMPARE(json.value(QStringLiteral("max_context_length")).toInt(), 4096);
+}
+
+void TestAiProvider::reportsHttpAndTruncationErrors() {
+    {
+        FakeLlmServer server;
+        QVERIFY(server.start());
+        FakeHttpResponse response;
+        response.status = 500;
+        response.body = R"({"error":{"message":"Synthetic server failure"}})";
+        server.enqueueResponse(response);
+        AiProvider provider;
+        QSignalSpy errors(&provider, &AiProvider::requestError);
+        QSignalSpy finished(&provider, &AiProvider::requestFinished);
+        provider.sendRequest(QStringLiteral("http-error"), {}, QStringLiteral("Prompt"), false, configFor(server));
+        QVERIFY(errors.wait(5000));
+        QCOMPARE(errors.first().at(0).toString(), QStringLiteral("http-error"));
+        QVERIFY(errors.first().at(1).toString().contains(QStringLiteral("Synthetic server failure")));
+        QCOMPARE(finished.size(), 0);
+    }
+    {
+        FakeLlmServer server;
+        QVERIFY(server.start());
+        server.enqueueJson({{QStringLiteral("response"), QStringLiteral("partial")},
+                            {QStringLiteral("done_reason"), QStringLiteral("length")}});
+        AiProvider provider;
+        QSignalSpy errors(&provider, &AiProvider::requestError);
+        QSignalSpy finished(&provider, &AiProvider::requestFinished);
+        provider.sendRequest(QStringLiteral("truncated"), {}, QStringLiteral("Prompt"), false, configFor(server));
+        QVERIFY(errors.wait(5000));
+        QVERIFY(errors.first().at(1).toString().contains(QStringLiteral("length")));
+        QVERIFY(errors.first().at(1).toString().contains(QStringLiteral("discarded")));
+        QCOMPARE(finished.size(), 0);
+    }
+}
+
+void TestAiProvider::abortAndTimeout() {
+    {
+        FakeLlmServer server;
+        QVERIFY(server.start());
+        FakeHttpResponse delayed;
+        delayed.delayMs = 1000;
+        delayed.body = R"({"response":"too late"})";
+        server.enqueueResponse(delayed);
+        AiProvider provider;
+        QSignalSpy finished(&provider, &AiProvider::requestFinished);
+        QSignalSpy errors(&provider, &AiProvider::requestError);
+        provider.sendRequest(QStringLiteral("abort"), {}, QStringLiteral("Prompt"), false, configFor(server));
+        QVERIFY(TestUtils::waitUntil([&server] { return server.requestCount() == 1; }));
+        provider.abortActiveRequest();
+        QVERIFY(!finished.wait(100));
+        QCOMPARE(errors.size(), 0);
+    }
+    {
+        FakeLlmServer server;
+        QVERIFY(server.start());
+        FakeHttpResponse delayed;
+        delayed.delayMs = 7000;
+        delayed.body = R"({"response":"too late"})";
+        server.enqueueResponse(delayed);
+        AiProvider provider;
+        QSignalSpy timedOut(&provider, &AiProvider::requestTimedOut);
+        provider.sendRequest(QStringLiteral("timeout"), {}, QStringLiteral("Prompt"), false, configFor(server));
+        QVERIFY(timedOut.wait(7000));
+        QCOMPARE(timedOut.first().at(0).toString(), QStringLiteral("timeout"));
+    }
+}
+
+QTEST_GUILESS_MAIN(TestAiProvider)
+#include "tst_aiprovider.moc"

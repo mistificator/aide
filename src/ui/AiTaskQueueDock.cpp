@@ -8,6 +8,7 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QProgressBar>
+#include <algorithm>
 
 namespace {
 constexpr int kMaxDisplayedQueuedRows = 250;
@@ -135,8 +136,11 @@ QString AiTaskQueueDock::targetTypeToString(const AiTask& task) {
     case TaskTargetType::ModifyEditorCode:    return "Code Edit (User)";
     case TaskTargetType::ExplainToDialog:     return "Explain Code (User)";
     case TaskTargetType::ProjectCustomPrompt: return "Project Prompt (User)";
-    case TaskTargetType::FileSummary:         return "File Summary (Bg)";
-    case TaskTargetType::ProjectSummary:      return "Project Summary (Bg)";
+    case TaskTargetType::AgentStep:           return "Agent Step (Agent)";
+    case TaskTargetType::FileSummary:         return task.priority == TaskPriority::Low_BackgroundSummary
+                                                       ? "File Summary (Bg)" : "File Summary (User)";
+    case TaskTargetType::ProjectSummary:      return task.priority == TaskPriority::Low_BackgroundSummary
+                                                       ? "Project Summary (Bg)" : "Project Summary (User)";
     }
     return "Task";
 }
@@ -229,7 +233,10 @@ void AiTaskQueueDock::appendTaskRow(const AiTask& task, const QString& statusTex
         f.setBold(true);
         statusItem->setFont(f);
     } else {
-        statusItem->setForeground(task.priority == TaskPriority::High_UserAction ? QColor("#bd93f9") : QColor("#ffb86c"));
+        statusItem->setForeground(task.priority == TaskPriority::Low_BackgroundSummary
+                                      ? QColor("#ffb86c")
+                                      : (task.priority == TaskPriority::Medium_AgentStep ? QColor("#8be9fd")
+                                                                                         : QColor("#bd93f9")));
     }
 
     auto* elapsedItem = new QTableWidgetItem(isRunning ? formatDurationMs(task.elapsedMs) : "-");
@@ -307,7 +314,7 @@ void AiTaskQueueDock::refreshQueueView() {
 
     for (const auto& t : highList) {
         if (displayedQueued < kMaxDisplayedQueuedRows) {
-            appendTaskRow(t, "Queued (High)", false);
+            appendTaskRow(t, t.priority == TaskPriority::Medium_AgentStep ? "Queued (Agent)" : "Queued (User)", false);
             ++displayedQueued;
         } else {
             ++hiddenQueued;
@@ -330,6 +337,10 @@ void AiTaskQueueDock::refreshQueueView() {
     m_table->setUpdatesEnabled(true);
 
     const int total = (running ? 1 : 0) + highList.size() + lowList.size();
+    const int agentTotal = static_cast<int>(std::count_if(highList.begin(), highList.end(), [](const AiTask& task) {
+        return task.priority == TaskPriority::Medium_AgentStep;
+    }));
+    const int userTotal = highList.size() - agentTotal;
     const int bgTotal = lowList.size() +
                         (running && m_taskQueue->currentTask().priority == TaskPriority::Low_BackgroundSummary ? 1 : 0);
 
@@ -338,14 +349,16 @@ void AiTaskQueueDock::refreshQueueView() {
         m_summaryLabel->setText("Idle (0 tasks in queue)");
     } else if (!m_taskQueue->isLlmConnected() && !running) {
         m_summaryLabel->setStyleSheet("font-weight: bold; color: #ffb86c;");
-        m_summaryLabel->setText(QString("Paused — Waiting for LLM Connection (User: %1 | Bg: %2)")
-                                    .arg(highList.size())
+        m_summaryLabel->setText(QString("Paused — Waiting for LLM Connection (User: %1 | Agent: %2 | Bg: %3)")
+                                    .arg(userTotal)
+                                    .arg(agentTotal)
                                     .arg(lowList.size()));
     } else {
         m_summaryLabel->setStyleSheet("font-weight: bold;");
-        m_summaryLabel->setText(QString("Active: %1 | User: %2 | Bg: %3")
+        m_summaryLabel->setText(QString("Active: %1 | User: %2 | Agent: %3 | Bg: %4")
                                     .arg(running ? 1 : 0)
-                                    .arg(highList.size())
+                                    .arg(userTotal)
+                                    .arg(agentTotal)
                                     .arg(lowList.size()));
     }
 

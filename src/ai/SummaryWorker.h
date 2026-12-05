@@ -16,13 +16,17 @@ class SummaryWorker : public QObject {
     Q_OBJECT
 public:
     SummaryWorker(ProjectManager* projMgr, AiTaskQueue* queue, QObject* parent = nullptr);
+    void cancelProjectWork();
+    void resumeProjectWork();
+    void setAgentSessionRunning(bool running);
 
 public slots:
     void checkAndScheduleFileSummary(const QString& filePath, const QByteArray& content);
     void forceRebuildFileSummary(const QString& filePath,
                                  const QByteArray& content,
                                  int maxOutputTokensOverride = 0,
-                                 int contextWindowOverride = 0);
+                                 int contextWindowOverride = 0,
+                                 TaskPriority priority = TaskPriority::High_UserAction);
     int scheduleFileSummariesBatch(const QVector<BatchFileSummaryItem>& items,
                                    int maxOutputTokensOverride = 0,
                                    int contextWindowOverride = 0);
@@ -56,15 +60,46 @@ private:
     struct DeferredScopeLimits {
         int maxOutputTokens = 0;
         int contextWindow = 0;
+        TaskPriority priority = TaskPriority::High_UserAction;
     };
 
+    struct SummaryJob {
+        QString key;
+        QString ownerSubRel;
+        QString sha256;
+        QString llmModel;
+        QString currentTaskId;
+        QString rollingSummary;
+        QVector<QString> chunks;
+        int nextChunk = 0;
+        int continuationCount = 0;
+        int maxOutputTokens = 0;
+        int contextWindow = 0;
+        bool projectSummary = false;
+        TaskPriority priority = TaskPriority::Low_BackgroundSummary;
+    };
+
+    void startChunkedSummary(const QString& key,
+                             const QString& ownerSubRel,
+                             const QString& sha256,
+                             const QString& content,
+                             bool projectSummary,
+                             TaskPriority priority,
+                             int maxOutputTokens,
+                             int contextWindow);
+    void enqueueNextSummaryChunk(const QString& key);
+    void enqueueSummaryContinuation(const QString& key, const AiTask& previousTask, const QString& partialSummary);
+    void finishSummaryJob(const QString& key, const QString& finalSummary);
+    void cancelSummaryJob(const QString& key);
     void updateTimerInterval();
     void scheduleNextDirtyProjectSummaryIfIdle();
     void scheduleReadyDeferredProjectSummaries();
     bool areDependenciesReadyForScope(const QString& subRel) const;
-    void enqueueProjectSummaryNow(const QString& subRel, int maxOutputTokensOverride, int contextWindowOverride);
+    void enqueueProjectSummaryNow(const QString& subRel, int maxOutputTokensOverride, int contextWindowOverride,
+                                  TaskPriority priority);
     bool hasPendingFileSummariesForScope(const QString& subRel) const;
     QString buildSystemPromptForNode(const QString& subprojectRel) const;
+    QString promptTemplate(const QString& actionKey) const;
 
     static QString makeProjectSummaryTaskKey(const QString& subprojectRel);
     static QString extractSubprojectRelFromTaskKey(const QString& taskFilePath);
@@ -73,4 +108,9 @@ private:
     AiTaskQueue* m_taskQueue = nullptr;
     QTimer m_projectRebuildTimer;
     QMap<QString, DeferredScopeLimits> m_deferredProjectScopes;
+    QMap<QString, BatchFileSummaryItem> m_deferredAgentFileSummaries;
+    QMap<QString, SummaryJob> m_summaryJobs;
+    QMap<QString, QString> m_summaryTaskJobs;
+    bool m_projectWorkSuspended = false;
+    bool m_agentSessionRunning = false;
 };

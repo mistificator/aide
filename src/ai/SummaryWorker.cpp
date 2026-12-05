@@ -2,6 +2,8 @@
 #include "SummaryWorker.h"
 #include "../core/ProjectManager.h"
 #include "../core/ConfigManager.h"
+#include "ContextBroker.h"
+#include "SummaryChunker.h"
 #include <QDir>
 #include <QFileInfo>
 #include <algorithm>
@@ -41,10 +43,40 @@ SummaryWorker::SummaryWorker(ProjectManager* projMgr, AiTaskQueue* queue, QObjec
                 });
         connect(m_projectMgr, &ProjectManager::projectClosed, this, [this]() {
             m_deferredProjectScopes.clear();
+            m_deferredAgentFileSummaries.clear();
+            m_summaryJobs.clear();
+            m_summaryTaskJobs.clear();
         });
     }
 
     updateTimerInterval();
+}
+
+void SummaryWorker::cancelProjectWork() {
+    m_projectWorkSuspended = true;
+    m_deferredProjectScopes.clear();
+    m_deferredAgentFileSummaries.clear();
+    if (m_taskQueue) m_taskQueue->cancelAllProjectTasks();
+    m_summaryJobs.clear();
+    m_summaryTaskJobs.clear();
+}
+
+void SummaryWorker::resumeProjectWork() {
+    m_projectWorkSuspended = false;
+}
+
+void SummaryWorker::setAgentSessionRunning(bool running) {
+    if (m_agentSessionRunning == running) return;
+    m_agentSessionRunning = running;
+    if (running) return;
+
+    const QMap<QString, BatchFileSummaryItem> deferred = m_deferredAgentFileSummaries;
+    m_deferredAgentFileSummaries.clear();
+    for (const BatchFileSummaryItem& item : deferred) {
+        checkAndScheduleFileSummary(item.filePath, item.content);
+    }
+    scheduleReadyDeferredProjectSummaries();
+    QTimer::singleShot(0, this, &SummaryWorker::scheduleNextDirtyProjectSummaryIfIdle);
 }
 
 QString SummaryWorker::makeProjectSummaryTaskKey(const QString& subprojectRel) {
@@ -64,19 +96,12 @@ QString SummaryWorker::extractSubprojectRelFromTaskKey(const QString& taskFilePa
 }
 
 QString SummaryWorker::buildSystemPromptForNode(const QString& subprojectRel) const {
-    if (!m_projectMgr) return {};
-    QStringList parts;
-    const QString rootSys = m_projectMgr->projectSystemPrompt().trimmed();
-    if (!rootSys.isEmpty()) {
-        parts << rootSys;
-    }
-    if (!subprojectRel.isEmpty()) {
-        const QString subSys = m_projectMgr->projectSystemPrompt(subprojectRel).trimmed();
-        if (!subSys.isEmpty() && subSys != rootSys) {
-            parts << QString("Subproject (%1) instructions:\n%2").arg(subprojectRel, subSys);
-        }
-    }
-    return parts.join("\n\n");
+    return m_projectMgr ? m_projectMgr->buildInheritedInstructionContext(subprojectRel) : QString();
+}
+
+QString SummaryWorker::promptTemplate(const QString& actionKey) const {
+    const ProjectMode mode = m_projectMgr ? m_projectMgr->projectMode() : ProjectMode::Code;
+    return ConfigManager::instance().promptTemplate(actionKey, mode);
 }
 
 void SummaryWorker::updateTimerInterval() {
@@ -131,7 +156,7 @@ bool SummaryWorker::areDependenciesReadyForScope(const QString& subRel) const {
 
 void SummaryWorker::checkAndScheduleFileSummary(const QString& filePath, const QByteArray& content) {
     if (filePath.isEmpty() || content.trimmed().isEmpty()) return;
-    if (!m_projectMgr || !m_projectMgr->hasOpenProject()) return;
+    if (m_projectWorkSuspended || !m_projectMgr || !m_projectMgr->hasOpenProject()) return;
 
     if (ConfigManager::instance().aiBehavior().autoSummaryMode == AutoSummaryMode::None) {
         return;
@@ -149,6 +174,10 @@ void SummaryWorker::checkAndScheduleFileSummary(const QString& filePath, const Q
     }
 
     QString relPath = m_projectMgr->toRelativePath(filePath);
+    if (m_agentSessionRunning) {
+        m_deferredAgentFileSummaries.insert(relPath, {filePath, content});
+        return;
+    }
     if (m_taskQueue->hasPendingOrActiveTask(TaskTargetType::FileSummary, relPath)) {
         return;
     }
@@ -163,85 +192,179 @@ void SummaryWorker::checkAndScheduleFileSummary(const QString& filePath, const Q
         return;
     }
 
-    forceRebuildFileSummary(filePath, content);
+    forceRebuildFileSummary(filePath, content, 0, 0, TaskPriority::Low_BackgroundSummary);
+}
+
+void SummaryWorker::startChunkedSummary(const QString& key,
+                                        const QString& ownerSubRel,
+                                        const QString& sha256,
+                                        const QString& content,
+                                        bool projectSummary,
+                                        TaskPriority priority,
+                                        int maxOutputTokens,
+                                        int contextWindow) {
+    cancelSummaryJob(key);
+    const QString systemPrompt = buildSystemPromptForNode(ownerSubRel);
+    const QString summaryTemplate = promptTemplate(projectSummary ? QStringLiteral("ProjectSummary")
+                                                                  : QStringLiteral("FileSummary"));
+    const int promptOverhead = ContextBroker::estimateMessagesTokens(systemPrompt, {}, summaryTemplate) + 160;
+
+    SummaryJob job;
+    job.key = key;
+    job.ownerSubRel = ownerSubRel;
+    job.sha256 = sha256;
+    job.llmModel = ConfigManager::instance().aiConfig().llmIdentifier();
+    job.chunks = SummaryChunker::plan(content, contextWindow, maxOutputTokens, promptOverhead,
+                                      projectSummary ? 0 : 12);
+    if (job.chunks.isEmpty()) return;
+    job.maxOutputTokens = maxOutputTokens;
+    job.contextWindow = contextWindow;
+    job.projectSummary = projectSummary;
+    job.priority = priority;
+    m_summaryJobs.insert(key, job);
+    if (!projectSummary) {
+        m_projectMgr->setFileSummaryPending(key, true, sha256, job.llmModel);
+    }
+    enqueueNextSummaryChunk(key);
+}
+
+void SummaryWorker::enqueueNextSummaryChunk(const QString& key) {
+    auto it = m_summaryJobs.find(key);
+    if (it == m_summaryJobs.end() || it->nextChunk >= it->chunks.size()) return;
+    SummaryJob& job = it.value();
+    const int part = job.nextChunk + 1;
+    const bool multiple = job.chunks.size() > 1;
+    const bool documentMode = m_projectMgr->projectMode() == ProjectMode::Documents;
+    QString prompt = promptTemplate(job.projectSummary ? QStringLiteral("ProjectSummary")
+                                                       : QStringLiteral("FileSummary"));
+    if (!multiple) {
+        prompt += job.projectSummary
+                      ? QStringLiteral("\n\n") + job.chunks.first()
+                      : QStringLiteral("\n\nFile: %1\n\n%2").arg(key, job.chunks.first());
+    } else {
+        const QString subject = job.projectSummary
+                                    ? (documentMode ? QStringLiteral("document collection digest")
+                                                    : QStringLiteral("project digest"))
+                                    : (documentMode ? QString("document %1").arg(key)
+                                                    : QString("source file %1").arg(key));
+        prompt += QStringLiteral(
+            "\n\nThis is part %1 of %2 of a large %3. Produce only the compact final summary, without part headers or commentary.")
+                      .arg(part)
+                      .arg(job.chunks.size())
+                      .arg(subject);
+        if (!job.rollingSummary.trimmed().isEmpty()) {
+            prompt += QStringLiteral(
+                "\n\nMerge the existing compact summary with the new material. Preserve important purpose, ordered topics, API/signatures, dependencies and unresolved issues; remove duplicates and low-value detail. Do not mention the merging process.\n\nEXISTING COMPACT SUMMARY:\n%1")
+                          .arg(job.rollingSummary);
+        }
+        prompt += QStringLiteral("\n\nNEW MATERIAL:\n") + job.chunks[job.nextChunk];
+    }
+
+    AiTask task;
+    task.priority = job.priority;
+    task.targetType = job.projectSummary ? TaskTargetType::ProjectSummary : TaskTargetType::FileSummary;
+    task.filePath = key;
+    task.fileSha256 = job.sha256;
+    task.llmModel = job.llmModel;
+    task.maxOutputTokens = job.maxOutputTokens;
+    task.contextWindow = job.contextWindow;
+    task.systemPrompt = buildSystemPromptForNode(job.ownerSubRel);
+    task.userPrompt = prompt;
+    task.stream = true;
+    job.currentTaskId = m_taskQueue->enqueueTask(task);
+    m_summaryTaskJobs.insert(job.currentTaskId, key);
+}
+
+void SummaryWorker::enqueueSummaryContinuation(const QString& key,
+                                               const AiTask& previousTask,
+                                               const QString& partialSummary) {
+    auto it = m_summaryJobs.find(key);
+    if (it == m_summaryJobs.end() || partialSummary.trimmed().isEmpty()) return;
+    SummaryJob& job = it.value();
+
+    AiTask task;
+    task.priority = job.priority;
+    task.targetType = previousTask.targetType;
+    task.filePath = key;
+    task.fileSha256 = job.sha256;
+    task.llmModel = job.llmModel;
+    task.maxOutputTokens = job.maxOutputTokens;
+    task.contextWindow = job.contextWindow;
+    task.systemPrompt = previousTask.systemPrompt;
+    task.conversationHistory = previousTask.conversationHistory;
+    task.conversationHistory.append({QStringLiteral("user"), previousTask.userPrompt});
+    task.conversationHistory.append({QStringLiteral("assistant"), partialSummary});
+    task.userPrompt = m_projectMgr->projectMode() == ProjectMode::Documents
+                          ? QStringLiteral("The summary above stopped at the output limit. Continue from the exact stopping point and complete it. Output only the missing remainder; do not repeat or rewrite earlier text.")
+                          : QStringLiteral("The technical summary above stopped at the output limit. Continue from the exact stopping point and complete it. Preserve important APIs, dependencies and unresolved issues. Output only the missing remainder; do not repeat or rewrite earlier text.");
+    task.isContinuation = true;
+    task.appendToPreviousOutput = true;
+    task.previousOutput = partialSummary;
+    task.stream = true;
+    job.currentTaskId = m_taskQueue->enqueueTask(task);
+    m_summaryTaskJobs.insert(job.currentTaskId, key);
+}
+
+void SummaryWorker::finishSummaryJob(const QString& key, const QString& finalSummary) {
+    if (!m_summaryJobs.contains(key)) return;
+    const SummaryJob job = m_summaryJobs.take(key);
+    if (job.projectSummary) {
+        m_projectMgr->setProjectSummary(finalSummary, job.llmModel, job.ownerSubRel);
+    } else {
+        m_projectMgr->updateFileSummary(key, job.sha256, job.llmModel, finalSummary);
+    }
+    emit summaryStreamingReset(job.projectSummary ? job.ownerSubRel : key, job.projectSummary);
+}
+
+void SummaryWorker::cancelSummaryJob(const QString& key) {
+    auto it = m_summaryJobs.find(key);
+    if (it == m_summaryJobs.end()) return;
+    const QString taskId = it->currentTaskId;
+    m_summaryJobs.erase(it);
+    m_summaryTaskJobs.remove(taskId);
+    if (!taskId.isEmpty()) m_taskQueue->cancelTaskById(taskId);
 }
 
 void SummaryWorker::forceRebuildFileSummary(const QString& filePath,
                                             const QByteArray& content,
                                             int maxOutputTokensOverride,
-                                            int contextWindowOverride) {
-    if (filePath.isEmpty() || content.trimmed().isEmpty() || !m_projectMgr) return;
+                                            int contextWindowOverride,
+                                            TaskPriority priority) {
+    if (m_projectWorkSuspended || filePath.isEmpty() || content.trimmed().isEmpty() || !m_projectMgr) return;
 
     const auto& cfg = ConfigManager::instance().aiConfig();
     const QString relPath = m_projectMgr->toRelativePath(filePath);
     const QString ownerSubRel = m_projectMgr->owningProjectRelPathForFile(relPath);
     const QString sha256 = ProjectManager::computeSha256(content);
-    const QString llmModel = cfg.llmIdentifier();
-
-    m_projectMgr->setFileSummaryPending(relPath, true, sha256, llmModel);
-
-    AiTask task;
-    task.priority = TaskPriority::Low_BackgroundSummary;
-    task.targetType = TaskTargetType::FileSummary;
-    task.filePath = relPath;
-    task.fileSha256 = sha256;
-    task.llmModel = llmModel;
-    task.maxOutputTokens = maxOutputTokensOverride > 0 ? maxOutputTokensOverride : cfg.maxOutputSummaryTokens;
-    task.contextWindow = contextWindowOverride > 0 ? contextWindowOverride : cfg.contextWindow;
-    task.systemPrompt = buildSystemPromptForNode(ownerSubRel);
-    task.userPrompt = ConfigManager::instance().promptTemplate("FileSummary")
-                      + QString("\n\nFile: %1\n\n%2").arg(relPath, QString::fromUtf8(content));
-    task.stream = true;
-
-    m_taskQueue->enqueueTask(task);
+    const int maxTokens = maxOutputTokensOverride > 0 ? maxOutputTokensOverride : cfg.maxOutputSummaryTokens;
+    const int contextWindow = contextWindowOverride > 0 ? contextWindowOverride : cfg.contextWindow;
+    startChunkedSummary(relPath, ownerSubRel, sha256, QString::fromUtf8(content), false,
+                        priority, maxTokens, contextWindow);
 }
 
 int SummaryWorker::scheduleFileSummariesBatch(const QVector<BatchFileSummaryItem>& items,
                                               int maxOutputTokensOverride,
                                               int contextWindowOverride) {
-    if (items.isEmpty() || !m_projectMgr || !m_taskQueue) return 0;
+    if (m_projectWorkSuspended || items.isEmpty() || !m_projectMgr || !m_taskQueue) return 0;
 
     const auto& cfg = ConfigManager::instance().aiConfig();
-    const QString llmModel = cfg.llmIdentifier();
-    const QString tmpl = ConfigManager::instance().promptTemplate("FileSummary");
     const int maxTokens = maxOutputTokensOverride > 0 ? maxOutputTokensOverride : cfg.maxOutputSummaryTokens;
     const int ctxWindow = contextWindowOverride > 0 ? contextWindowOverride : cfg.contextWindow;
-
-    QVector<AiTask> tasksToEnqueue;
-    tasksToEnqueue.reserve(items.size());
+    int scheduled = 0;
 
     m_projectMgr->beginBatchUpdate();
     for (const BatchFileSummaryItem& item : items) {
         if (item.filePath.isEmpty() || item.content.trimmed().isEmpty()) continue;
-
         const QString relPath = m_projectMgr->toRelativePath(item.filePath);
         if (relPath.isEmpty()) continue;
-
         const QString ownerSubRel = m_projectMgr->owningProjectRelPathForFile(relPath);
         const QString sha256 = ProjectManager::computeSha256(item.content);
-
-        m_projectMgr->setFileSummaryPending(relPath, true, sha256, llmModel);
-
-        AiTask task;
-        task.priority = TaskPriority::Low_BackgroundSummary;
-        task.targetType = TaskTargetType::FileSummary;
-        task.filePath = relPath;
-        task.fileSha256 = sha256;
-        task.llmModel = llmModel;
-        task.maxOutputTokens = maxTokens;
-        task.contextWindow = ctxWindow;
-        task.systemPrompt = buildSystemPromptForNode(ownerSubRel);
-        task.userPrompt = tmpl + QString("\n\nFile: %1\n\n%2").arg(relPath, QString::fromUtf8(item.content));
-        task.stream = true;
-
-        tasksToEnqueue.append(std::move(task));
+        startChunkedSummary(relPath, ownerSubRel, sha256, QString::fromUtf8(item.content), false,
+                            TaskPriority::High_UserAction, maxTokens, ctxWindow);
+        ++scheduled;
     }
     m_projectMgr->endBatchUpdate();
-
-    if (!tasksToEnqueue.isEmpty()) {
-        m_taskQueue->enqueueTasksBatch(tasksToEnqueue);
-    }
-    return tasksToEnqueue.size();
+    return scheduled;
 }
 
 void SummaryWorker::continueFileSummary(const QString& filePath,
@@ -249,7 +372,7 @@ void SummaryWorker::continueFileSummary(const QString& filePath,
                                         const QString& followUpInstruction,
                                         int maxOutputTokensOverride,
                                         int contextWindowOverride) {
-    if (filePath.isEmpty() || content.trimmed().isEmpty() || !m_projectMgr) return;
+    if (m_projectWorkSuspended || filePath.isEmpty() || content.trimmed().isEmpty() || !m_projectMgr) return;
 
     const auto& cfg = ConfigManager::instance().aiConfig();
     const QString relPath = m_projectMgr->toRelativePath(filePath);
@@ -264,7 +387,7 @@ void SummaryWorker::continueFileSummary(const QString& filePath,
     const QString llmModel = cfg.llmIdentifier();
     m_projectMgr->setFileSummaryPending(relPath, true, sha256, llmModel);
 
-    const QString initialUserPrompt = ConfigManager::instance().promptTemplate("FileSummary")
+    const QString initialUserPrompt = promptTemplate("FileSummary")
                                       + QString("\n\nFile: %1\n\n%2").arg(relPath, QString::fromUtf8(content));
 
     AiTask task;
@@ -280,8 +403,11 @@ void SummaryWorker::continueFileSummary(const QString& filePath,
         {"user", initialUserPrompt},
         {"assistant", fc.aiSummary}
     };
+    const QString continueSummaryPrompt = m_projectMgr->projectMode() == ProjectMode::Documents
+                                              ? QStringLiteral("Continue and complete the document summary from the exact point where it stopped without repeating already written sections.")
+                                              : QStringLiteral("Continue and complete the technical summary from the exact point where it stopped without repeating already written sections.");
     task.userPrompt = followUpInstruction.trimmed().isEmpty()
-                          ? QStringLiteral("Continue and complete the technical summary from the exact point where it stopped without repeating already written sections.")
+                          ? continueSummaryPrompt
                           : followUpInstruction.trimmed();
     task.isContinuation = true;
     task.appendToPreviousOutput = true;
@@ -293,30 +419,24 @@ void SummaryWorker::continueFileSummary(const QString& filePath,
 
 void SummaryWorker::enqueueProjectSummaryNow(const QString& subRel,
                                              int maxOutputTokensOverride,
-                                             int contextWindowOverride) {
-    if (!m_projectMgr || !m_projectMgr->hasOpenProject()) return;
+                                             int contextWindowOverride,
+                                             TaskPriority priority) {
+    if (m_projectWorkSuspended || (m_agentSessionRunning && priority == TaskPriority::Low_BackgroundSummary) ||
+        !m_projectMgr || !m_projectMgr->hasOpenProject()) return;
     const QString digest = m_projectMgr->buildAggregatedFilesDigest(subRel);
     if (digest.trimmed().isEmpty()) return;
 
     const auto& cfg = ConfigManager::instance().aiConfig();
     const QString taskKey = makeProjectSummaryTaskKey(subRel);
 
-    AiTask task;
-    task.priority = TaskPriority::Low_BackgroundSummary;
-    task.targetType = TaskTargetType::ProjectSummary;
-    task.filePath = taskKey;
-    task.llmModel = cfg.llmIdentifier();
-    task.maxOutputTokens = maxOutputTokensOverride > 0 ? maxOutputTokensOverride : cfg.maxOutputSummaryTokens;
-    task.contextWindow = contextWindowOverride > 0 ? contextWindowOverride : cfg.contextWindow;
-    task.systemPrompt = buildSystemPromptForNode(subRel);
-    task.userPrompt = ConfigManager::instance().promptTemplate("ProjectSummary") + "\n\n" + digest;
-    task.stream = true;
-
-    m_taskQueue->enqueueTask(task);
+    const int maxTokens = maxOutputTokensOverride > 0 ? maxOutputTokensOverride : cfg.maxOutputSummaryTokens;
+    const int contextWindow = contextWindowOverride > 0 ? contextWindowOverride : cfg.contextWindow;
+    startChunkedSummary(taskKey, subRel, {}, digest, true,
+                        priority, maxTokens, contextWindow);
 }
 
 void SummaryWorker::scheduleReadyDeferredProjectSummaries() {
-    if (m_deferredProjectScopes.isEmpty() || !m_projectMgr || !m_taskQueue) return;
+    if (m_projectWorkSuspended || m_deferredProjectScopes.isEmpty() || !m_projectMgr || !m_taskQueue) return;
 
     QStringList keys = m_deferredProjectScopes.keys();
     std::sort(keys.begin(), keys.end(), [](const QString& a, const QString& b) {
@@ -327,9 +447,11 @@ void SummaryWorker::scheduleReadyDeferredProjectSummaries() {
     });
 
     for (const QString& scopeRel : keys) {
+        const DeferredScopeLimits lim = m_deferredProjectScopes.value(scopeRel);
+        if (m_agentSessionRunning && lim.priority == TaskPriority::Low_BackgroundSummary) continue;
         if (areDependenciesReadyForScope(scopeRel)) {
-            const DeferredScopeLimits lim = m_deferredProjectScopes.take(scopeRel);
-            enqueueProjectSummaryNow(scopeRel, lim.maxOutputTokens, lim.contextWindow);
+            m_deferredProjectScopes.remove(scopeRel);
+            enqueueProjectSummaryNow(scopeRel, lim.maxOutputTokens, lim.contextWindow, lim.priority);
         }
     }
 }
@@ -337,7 +459,7 @@ void SummaryWorker::scheduleReadyDeferredProjectSummaries() {
 void SummaryWorker::forceRebuildProjectSummary(int maxOutputTokensOverride,
                                                int contextWindowOverride,
                                                const QString& projectDirOrRel) {
-    if (!m_projectMgr || !m_projectMgr->hasOpenProject()) return;
+    if (m_projectWorkSuspended || !m_projectMgr || !m_projectMgr->hasOpenProject()) return;
 
     QString subRel;
     if (!projectDirOrRel.trimmed().isEmpty()) {
@@ -375,7 +497,8 @@ void SummaryWorker::forceRebuildProjectSummary(int maxOutputTokensOverride,
 
         if (needsBuild) {
             m_projectMgr->markProjectSummaryDirty(currentScope, false);
-            m_deferredProjectScopes.insert(currentScope, {maxOutputTokensOverride, contextWindowOverride});
+            m_deferredProjectScopes.insert(currentScope, {maxOutputTokensOverride, contextWindowOverride,
+                                                          TaskPriority::High_UserAction});
             return true;
         }
         return false;
@@ -389,7 +512,7 @@ void SummaryWorker::continueProjectSummary(const QString& followUpInstruction,
                                            int maxOutputTokensOverride,
                                            int contextWindowOverride,
                                            const QString& projectDirOrRel) {
-    if (!m_projectMgr || !m_projectMgr->hasOpenProject()) return;
+    if (m_projectWorkSuspended || !m_projectMgr || !m_projectMgr->hasOpenProject()) return;
 
     QString subRel;
     if (!projectDirOrRel.trimmed().isEmpty()) {
@@ -406,7 +529,7 @@ void SummaryWorker::continueProjectSummary(const QString& followUpInstruction,
 
     const QString digest = m_projectMgr->buildAggregatedFilesDigest(subRel);
     const auto& cfg = ConfigManager::instance().aiConfig();
-    const QString initialUserPrompt = ConfigManager::instance().promptTemplate("ProjectSummary") + "\n\n" + digest;
+    const QString initialUserPrompt = promptTemplate("ProjectSummary") + "\n\n" + digest;
 
     AiTask task;
     task.priority = TaskPriority::High_UserAction;
@@ -420,8 +543,11 @@ void SummaryWorker::continueProjectSummary(const QString& followUpInstruction,
         {"user", initialUserPrompt},
         {"assistant", existingSummary}
     };
+    const QString continueSummaryPrompt = m_projectMgr->projectMode() == ProjectMode::Documents
+                                              ? QStringLiteral("Continue and complete the document collection overview from the exact point where it stopped without repeating previous text.")
+                                              : QStringLiteral("Continue and complete the project architectural summary from the exact point where it stopped without repeating previous text.");
     task.userPrompt = followUpInstruction.trimmed().isEmpty()
-                          ? QStringLiteral("Continue and complete the project architectural summary from the exact point where it stopped without repeating previous text.")
+                          ? continueSummaryPrompt
                           : followUpInstruction.trimmed();
     task.isContinuation = true;
     task.appendToPreviousOutput = true;
@@ -432,7 +558,8 @@ void SummaryWorker::continueProjectSummary(const QString& followUpInstruction,
 }
 
 void SummaryWorker::scheduleNextDirtyProjectSummaryIfIdle() {
-    if (!m_projectMgr || !m_projectMgr->hasOpenProject() || !m_taskQueue) return;
+    if (m_projectWorkSuspended || m_agentSessionRunning || !m_projectMgr ||
+        !m_projectMgr->hasOpenProject() || !m_taskQueue) return;
 
     if (!m_deferredProjectScopes.isEmpty()) {
         scheduleReadyDeferredProjectSummaries();
@@ -457,7 +584,7 @@ void SummaryWorker::scheduleNextDirtyProjectSummaryIfIdle() {
         }
         const QString digest = m_projectMgr->buildAggregatedFilesDigest(subRel);
         if (!digest.trimmed().isEmpty()) {
-            enqueueProjectSummaryNow(subRel, 0, 0);
+            enqueueProjectSummaryNow(subRel, 0, 0, TaskPriority::Low_BackgroundSummary);
             return;
         }
     }
@@ -468,68 +595,93 @@ void SummaryWorker::onPeriodicTimerTimeout() {
 }
 
 void SummaryWorker::onTaskStarted(const AiTask& task) {
-    if (task.targetType == TaskTargetType::FileSummary) {
-        emit summaryStreamingReset(task.filePath, false);
-        if (task.appendToPreviousOutput && !task.previousOutput.isEmpty()) {
-            emit summaryStreamingChunk(task.filePath, false, task.previousOutput + "\n");
+    if (task.targetType != TaskTargetType::FileSummary && task.targetType != TaskTargetType::ProjectSummary) return;
+    const bool isProject = task.targetType == TaskTargetType::ProjectSummary;
+    const QString displayPath = isProject ? extractSubprojectRelFromTaskKey(task.filePath) : task.filePath;
+    emit summaryStreamingReset(displayPath, isProject);
+    const QString jobKey = m_summaryTaskJobs.value(task.taskId);
+    if (!jobKey.isEmpty() && m_summaryJobs.contains(jobKey)) {
+        const SummaryJob& job = m_summaryJobs[jobKey];
+        if (job.chunks.size() > 1) {
+            emit summaryStreamingChunk(displayPath, isProject,
+                                       QStringLiteral("Summarizing section %1 of %2...\n\n")
+                                           .arg(job.nextChunk + 1)
+                                           .arg(job.chunks.size()));
         }
-    } else if (task.targetType == TaskTargetType::ProjectSummary) {
-        const QString subRel = extractSubprojectRelFromTaskKey(task.filePath);
-        emit summaryStreamingReset(subRel, true);
-        if (task.appendToPreviousOutput && !task.previousOutput.isEmpty()) {
-            emit summaryStreamingChunk(subRel, true, task.previousOutput + "\n");
-        }
+    }
+    if (task.appendToPreviousOutput && !task.previousOutput.isEmpty()) {
+        emit summaryStreamingChunk(displayPath, isProject, task.previousOutput + "\n");
     }
 }
 
 void SummaryWorker::onTaskStreamChunk(const AiTask& task, const QString& chunk) {
-    if (task.targetType == TaskTargetType::FileSummary) {
-        emit summaryStreamingChunk(task.filePath, false, chunk);
-    } else if (task.targetType == TaskTargetType::ProjectSummary) {
-        const QString subRel = extractSubprojectRelFromTaskKey(task.filePath);
-        emit summaryStreamingChunk(subRel, true, chunk);
-    }
+    if (task.targetType != TaskTargetType::FileSummary && task.targetType != TaskTargetType::ProjectSummary) return;
+    const bool isProject = task.targetType == TaskTargetType::ProjectSummary;
+    emit summaryStreamingChunk(isProject ? extractSubprojectRelFromTaskKey(task.filePath) : task.filePath,
+                               isProject, chunk);
 }
 
 void SummaryWorker::onTaskCompleted(const AiTask& task, const QString& resultText) {
-    if (task.targetType == TaskTargetType::FileSummary) {
-        const QString finalSummary = (task.appendToPreviousOutput && !task.previousOutput.isEmpty())
-                                   ? (task.previousOutput + "\n" + resultText)
-                                   : resultText;
-        emit summaryStreamingReset(task.filePath, false);
-        m_projectMgr->updateFileSummary(task.filePath, task.fileSha256, task.llmModel, finalSummary);
-
-        scheduleReadyDeferredProjectSummaries();
-        if (m_taskQueue->lowQueueTasks().isEmpty()) {
-            QTimer::singleShot(0, this, &SummaryWorker::scheduleNextDirtyProjectSummaryIfIdle);
+    if (task.targetType != TaskTargetType::FileSummary && task.targetType != TaskTargetType::ProjectSummary) return;
+    const QString jobKey = m_summaryTaskJobs.take(task.taskId);
+    if (!jobKey.isEmpty()) {
+        auto it = m_summaryJobs.find(jobKey);
+        if (it == m_summaryJobs.end() || it->currentTaskId != task.taskId) return;
+        if (task.responseTruncated && it->continuationCount == 0 && !resultText.trimmed().isEmpty()) {
+            ++it->continuationCount;
+            enqueueSummaryContinuation(jobKey, task, resultText);
+            return;
         }
-    } else if (task.targetType == TaskTargetType::ProjectSummary) {
-        const QString subRel = extractSubprojectRelFromTaskKey(task.filePath);
-        const QString finalSummary = (task.appendToPreviousOutput && !task.previousOutput.isEmpty())
-                                   ? (task.previousOutput + "\n" + resultText)
-                                   : resultText;
-        emit summaryStreamingReset(subRel, true);
-        m_projectMgr->setProjectSummary(finalSummary, task.llmModel, subRel);
-
-        scheduleReadyDeferredProjectSummaries();
-        if (m_taskQueue->lowQueueTasks().isEmpty()) {
-            QTimer::singleShot(0, this, &SummaryWorker::scheduleNextDirtyProjectSummaryIfIdle);
+        const QString completedSummary = (task.appendToPreviousOutput && !task.previousOutput.isEmpty())
+                                             ? (task.previousOutput + "\n" + resultText)
+                                             : resultText;
+        it->rollingSummary = completedSummary.trimmed();
+        ++it->nextChunk;
+        it->continuationCount = 0;
+        if (it->nextChunk < it->chunks.size()) {
+            enqueueNextSummaryChunk(jobKey);
+            return;
         }
+        const QString finalSummary = it->rollingSummary;
+        finishSummaryJob(jobKey, finalSummary);
+    } else {
+        const QString finalSummary = (task.appendToPreviousOutput && !task.previousOutput.isEmpty())
+                                         ? (task.previousOutput + "\n" + resultText)
+                                         : resultText;
+        if (task.targetType == TaskTargetType::FileSummary) {
+            m_projectMgr->updateFileSummary(task.filePath, task.fileSha256, task.llmModel, finalSummary);
+            emit summaryStreamingReset(task.filePath, false);
+        } else {
+            const QString subRel = extractSubprojectRelFromTaskKey(task.filePath);
+            m_projectMgr->setProjectSummary(finalSummary, task.llmModel, subRel);
+            emit summaryStreamingReset(subRel, true);
+        }
+    }
+
+    scheduleReadyDeferredProjectSummaries();
+    if (m_taskQueue->lowQueueTasks().isEmpty()) {
+        QTimer::singleShot(0, this, &SummaryWorker::scheduleNextDirtyProjectSummaryIfIdle);
     }
 }
 
 void SummaryWorker::onTaskFailed(const AiTask& task, const QString&) {
+    const QString jobKey = m_summaryTaskJobs.take(task.taskId);
+    if (!jobKey.isEmpty()) m_summaryJobs.remove(jobKey);
     if (task.targetType == TaskTargetType::FileSummary) {
         m_projectMgr->setFileSummaryPending(task.filePath, false);
         emit summaryStreamingReset(task.filePath, false);
     } else if (task.targetType == TaskTargetType::ProjectSummary) {
         const QString subRel = extractSubprojectRelFromTaskKey(task.filePath);
+        m_projectMgr->markProjectSummaryDirty(subRel, true);
         emit summaryStreamingReset(subRel, true);
     }
     scheduleReadyDeferredProjectSummaries();
 }
 
 void SummaryWorker::onTaskCancelled(const AiTask& task) {
+    const QString jobKey = m_summaryTaskJobs.take(task.taskId);
+    if (!jobKey.isEmpty()) m_summaryJobs.remove(jobKey);
+    else if (m_summaryJobs.contains(task.filePath)) return;
     if (task.targetType == TaskTargetType::FileSummary) {
         m_projectMgr->setFileSummaryPending(task.filePath, false);
         emit summaryStreamingReset(task.filePath, false);
@@ -538,6 +690,7 @@ void SummaryWorker::onTaskCancelled(const AiTask& task) {
         }
     } else if (task.targetType == TaskTargetType::ProjectSummary) {
         const QString subRel = extractSubprojectRelFromTaskKey(task.filePath);
+        m_projectMgr->markProjectSummaryDirty(subRel, true);
         m_deferredProjectScopes.remove(subRel);
         emit summaryStreamingReset(subRel, true);
     }
