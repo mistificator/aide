@@ -90,7 +90,7 @@ void TestWorkspaceTools::readFileRangesHashesAndBinaryRejection() {
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
     QStringList lines;
-    for (int i = 1; i <= 500; ++i) lines.append(QStringLiteral("line %1").arg(i));
+    for (int i = 1; i <= 2000; ++i) lines.append(QStringLiteral("line %1").arg(i));
     QVERIFY(TestUtils::writeFile(temp.filePath("src/large.txt"), lines.join('\n').toUtf8()));
     QVERIFY(TestUtils::writeFile(temp.filePath("src/binary.dat"), QByteArray("abc\0def", 7)));
     ProjectManager project;
@@ -100,11 +100,11 @@ void TestWorkspaceTools::readFileRangesHashesAndBinaryRejection() {
     WorkspaceToolResult result = execute(tools, QStringLiteral("read_file"),
                                          {{QStringLiteral("path"), QStringLiteral("src/large.txt")},
                                           {QStringLiteral("start_line"), 10},
-                                          {QStringLiteral("end_line"), 500}});
+                                          {QStringLiteral("end_line"), lines.size()}});
     QVERIFY(result.success);
     QCOMPARE(result.data.value(QStringLiteral("start_line")).toInt(), 10);
-    QCOMPARE(result.data.value(QStringLiteral("end_line")).toInt(), 409);
-    QCOMPARE(result.data.value(QStringLiteral("total_lines")).toInt(), 500);
+    QCOMPARE(result.data.value(QStringLiteral("end_line")).toInt(), 509);
+    QCOMPARE(result.data.value(QStringLiteral("total_lines")).toInt(), lines.size());
     QCOMPARE(result.data.value(QStringLiteral("sha256")).toString(),
              ProjectManager::computeSha256(lines.join('\n').toUtf8()));
     QVERIFY(result.content.contains(QStringLiteral("    10: line 10")));
