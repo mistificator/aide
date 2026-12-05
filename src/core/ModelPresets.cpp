@@ -21,7 +21,7 @@ void clampOutputLimitsForContext(ModelPreset& preset) {
 
 QVector<ModelPreset> ModelPresets::all() {
     return {
-        {QStringLiteral("qwen3-coder"), QStringLiteral("Qwen3 Coder / Next"),         1.0, 0.95, 262144, 8192, 2048, 8192},
+        {QStringLiteral("qwen3-coder"), QStringLiteral("Qwen3 Coder / Next"),         0.7, 0.95, 262144, 8192, 2048, 8192},
         {QStringLiteral("qwen3"),       QStringLiteral("Qwen3 / Qwen3.5+"),           0.6, 0.95, 131072, 8192, 2048, 8192},
         {QStringLiteral("qwen2.5"),     QStringLiteral("Qwen2.5 / Coder"),            0.2, 0.90, 32768,  8192, 2048, 4096},
         {QStringLiteral("gemma4"),      QStringLiteral("Gemma 4"),                    0.7, 0.95, 262144, 8192, 2048, 8192},

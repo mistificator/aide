@@ -1154,7 +1154,7 @@ void AgentSession::enqueueNextStep() {
     task.contextReport = prepared.report;
     task.stream = true;
     task.expectJsonObject = true;
-    task.temperatureOverride = qMin(cfg.temperature, 0.2);
+    task.temperatureOverride = qMax(cfg.temperature, 0.2);
     m_currentTaskId = m_taskQueue->enqueueTask(task);
     saveSession();
     const QString modeNote = m_forceFinalStep

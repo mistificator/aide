@@ -61,13 +61,14 @@ constexpr PromptActionMeta kPromptActions[] = {
     {"FileSummary",         "Code: Rebuild File Summary",               "Used when indexing a source file into Markdown summary (background or manual)."},
     {"ProjectSummary",      "Code: Rebuild Project Summary",            "Used when synthesizing the global project architecture summary from file summaries."},
     {"AgentExploreProject", "Agent: Explore Project",                   "Workflow inserted into the agent goal for the Explore Project template."},
-    {"AgentDiagnoseProblem", "Agent: Diagnose Problem",                 "Workflow inserted into the agent goal for the Diagnose Problem template."},
+    {"AgentDiagnoseProblem","Agent: Diagnose Problem",                  "Workflow inserted into the agent goal for the Diagnose Problem template."},
     {"AgentFixBug",         "Agent: Fix Bug",                           "Workflow inserted into the agent goal for the Fix Bug template."},
     {"AgentSmallFeature",   "Agent: Small Feature",                     "Workflow inserted into the agent goal for the Small Feature template."},
     {"AgentRefactorSafely", "Agent: Refactor Safely",                   "Workflow inserted into the agent goal for the Refactor Safely template."},
     {"AgentDocumentation",  "Agent: Documentation",                     "Workflow inserted into the agent goal for the Documentation template."},
     {"AgentDraftTests",     "Agent: Draft Tests",                       "Workflow inserted into the agent goal for the Draft Tests template."},
     {"AgentDocumentEdit",   "Agent: Document Edit",                     "Workflow inserted into the agent goal for the Document Edit template."},
+    {"AgentSummaryCrawler", "Agent: Summary Crawler",                   "Workflow inserted into the agent goal for the Summary Crawler template."},
     {"ExplainText",         "Documents: Explain Text",                  "Used instead of Explain Code for document projects. Output is rendered as Markdown in a dialog."},
     {"ImproveWriting",      "Documents: Edit & Improve Text",           "Used instead of Refactor & Clean Up. Replaces the selected text or full document."},
     {"CheckTextConsistency", "Documents: Check Consistency & Gaps",     "Checks and corrects contradictions, continuity, unresolved references, and missing transitions."},
@@ -753,11 +754,11 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     m_ctxWindowSpin->setValue(131072);
 
     m_timeoutSpin = new QSpinBox(connPage);
-    m_timeoutSpin->setRange(10, 3600);
+    m_timeoutSpin->setRange(10, 99999);
     m_timeoutSpin->setSuffix(" sec");
 
     m_summaryIntervalSpin = new QSpinBox(connPage);
-    m_summaryIntervalSpin->setRange(1, 120);
+    m_summaryIntervalSpin->setRange(1, 999);
     m_summaryIntervalSpin->setSuffix(" min");
 
     form->addRow("Provider:", m_backendCombo);

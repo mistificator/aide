@@ -17,8 +17,8 @@ namespace {
 constexpr qint64 kMaxReadFileBytes = 8 * 1024 * 1024;
 constexpr qint64 kMaxSearchFileBytes = 2 * 1024 * 1024;
 constexpr qint64 kMaxSearchBytesPerCall = 48 * 1024 * 1024;
-constexpr int kMaxReadLines = 400;
-constexpr int kMaxReadChars = 30000;
+constexpr int kMaxReadLines = 500;
+constexpr int kMaxReadChars = 50000;
 constexpr int kMaxRegexPatternChars = 512;
 constexpr int kMaxRegexLineChars = 32768;
 

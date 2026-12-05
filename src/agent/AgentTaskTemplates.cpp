@@ -36,7 +36,11 @@ QVector<AgentTaskTemplate> AgentTaskTemplates::all() {
         {QStringLiteral("document"), QStringLiteral("Document Edit"),
          QStringLiteral("Review or edit prose while preserving meaning, terminology and voice."),
          prompts[QStringLiteral("AgentDocumentEdit")].toString(),
-         AgentTaskAccessMode::EditWithDiffApproval, 20, 1}
+         AgentTaskAccessMode::EditWithDiffApproval, 20, 1},
+        {QStringLiteral("summary"), QStringLiteral("Summary Crawler"),
+         QStringLiteral("Gather and summarize all information on this topic."),
+         prompts[QStringLiteral("AgentSummaryCrawler")].toString(),
+         AgentTaskAccessMode::EditWithDiffApproval, 40, 1},
     };
 }
 
@@ -56,6 +60,7 @@ QString AgentTaskTemplates::promptKeyForTaskType(const QString& taskType) {
     if (taskType == QStringLiteral("docs")) return QStringLiteral("AgentDocumentation");
     if (taskType == QStringLiteral("tests")) return QStringLiteral("AgentDraftTests");
     if (taskType == QStringLiteral("document")) return QStringLiteral("AgentDocumentEdit");
+    if (taskType == QStringLiteral("summary")) return QStringLiteral("AgentSummaryCrawler");
     return QStringLiteral("AgentExploreProject");
 }
 

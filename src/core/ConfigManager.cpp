@@ -208,6 +208,8 @@ QJsonObject ConfigManager::defaultPromptTemplates() {
          "Draft useful focused tests for the stated behavior, following frameworks already present in the project. Return complete test code and setup notes in the final answer; do not claim to create files or run tests."},
         {"AgentDocumentEdit",
          "Work on the document as prose, not source code. Preserve facts, established terminology and authorial voice. In edit mode propose only focused changes to the existing document through diff approval."},
+        {"AgentSummaryCrawler",
+         "Search the entire project to gather all information relevant to the given topic. Summarize the findings into a structured overview, including references to the source files, and save the final result to the single specified output file."},
         {"ExplainText",
          "Explain the meaning, structure, central ideas or events, and notable details of the following text clearly and concisely. "
          "Do not rewrite the source text; provide the explanation in Markdown:"},
