@@ -29,6 +29,8 @@ private slots:
     void retriesTruncatedModelResponse();
     void infersMissingPatchPathFromReadHash();
     void rejectsAmbiguousMissingPatchPath();
+    void allowsOneRecoveryReadAfterFailedPatchAndBlocksSecondRedundantRead();
+    void autoCorrectsMinorPatchShaTypoAndRejectsUnrelatedSha();
     void detectsRepeatedActionLoop();
     void gracefullyFinalizesRepeatedLoopWithFinalStep();
     void detectsHypothesisStagnationAndInjectsOneShotReset();
@@ -407,6 +409,228 @@ void TestAgentSession::rejectsAmbiguousMissingPatchPath() {
     QVERIFY2(!patchEvent.value(QStringLiteral("arguments")).toObject().contains(QStringLiteral("path")),
              qPrintable(QString::fromUtf8(QJsonDocument(events).toJson(QJsonDocument::Compact))));
     QVERIFY(patchEvent.value(QStringLiteral("result")).toString().contains(QStringLiteral("non-empty project-relative file path")));
+}
+
+void TestAgentSession::allowsOneRecoveryReadAfterFailedPatchAndBlocksSecondRedundantRead() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/app.cpp");
+    QStringList lines;
+    lines << QStringLiteral("void Worker::run() {")
+          << QStringLiteral("    if (!ready) {")
+          << QStringLiteral("        return;")
+          << QStringLiteral("    }")
+          << QStringLiteral("    int total = computeValue();")
+          << QStringLiteral("    applyResult(total);")
+          << QStringLiteral("}");
+    for (int i = 8; i <= 30; ++i) {
+        lines << QStringLiteral("// trailing comment %1").arg(i);
+    }
+    const QByteArray before = (lines.join(QLatin1Char('\n')) + QLatin1Char('\n')).toUtf8();
+    const QString sha = ProjectManager::computeSha256(before);
+    QVERIFY(TestUtils::writeFile(path, before));
+
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+
+    // Step 1: read entire file
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("read_file")},
+                              {QStringLiteral("arguments"), QJsonObject{
+                                                                        {QStringLiteral("path"), QStringLiteral("src/app.cpp")},
+                                                                        {QStringLiteral("start_line"), 1},
+                                                                        {QStringLiteral("end_line"), 30}}}
+                          });
+    // Step 2: apply_patch fails with imperfect old_text (wrong function call)
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("apply_patch")},
+                              {QStringLiteral("arguments"), QJsonObject{
+                                                                        {QStringLiteral("path"), QStringLiteral("src/app.cpp")},
+                                                                        {QStringLiteral("expected_sha256"), sha},
+                                                                        {QStringLiteral("old_text"), QStringLiteral("    int total = calcValue();\n    applyResult(total);")},
+                                                                        {QStringLiteral("new_text"), QStringLiteral("    int total = computeValue() + 1;\n    applyResult(total);")}}}
+                          });
+    // Step 3: one recovery read_file of the same file MUST be allowed without loop_warning
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("read_file")},
+                              {QStringLiteral("arguments"), QJsonObject{
+                                                                        {QStringLiteral("path"), QStringLiteral("src/app.cpp")},
+                                                                        {QStringLiteral("start_line"), 1},
+                                                                        {QStringLiteral("end_line"), 30}}}
+                          });
+    // Step 4: a second redundant read_file (recovery allowance already consumed) MUST be blocked
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("read_file")},
+                              {QStringLiteral("arguments"), QJsonObject{
+                                                                        {QStringLiteral("path"), QStringLiteral("src/app.cpp")},
+                                                                        {QStringLiteral("start_line"), 1},
+                                                                        {QStringLiteral("end_line"), 15}}}
+                          });
+    // Step 5: retry apply_patch with relaxed 2-space indentation -> succeeds and re-indents to 4 spaces
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("apply_patch")},
+                              {QStringLiteral("arguments"), QJsonObject{
+                                                                        {QStringLiteral("path"), QStringLiteral("src/app.cpp")},
+                                                                        {QStringLiteral("expected_sha256"), sha},
+                                                                        {QStringLiteral("old_text"), QStringLiteral("  int total = computeValue();\n  applyResult(total);")},
+                                                                        {QStringLiteral("new_text"), QStringLiteral("  int total = computeValue() + 1;\n  applyResult(total);")}}}
+                          });
+    // Step 6: final
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("final")},
+                              {QStringLiteral("answer"), QStringLiteral("Recovered and applied patch")}
+                          });
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    QTimer dialogTimer;
+    dialogTimer.setInterval(50);
+    connect(&dialogTimer, &QTimer::timeout, &session, [] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
+    });
+
+    AgentTaskRequest editReq = request();
+    editReq.accessMode = AgentTaskAccessMode::EditWithDiffApproval;
+    editReq.maxSteps = 10;
+    editReq.maxChangedFiles = 2;
+    queue.setLlmConnected(true);
+    dialogTimer.start();
+    session.start(editReq);
+    QVERIFY(finished.wait(15000));
+    dialogTimer.stop();
+
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("Recovered and applied patch"));
+    QCOMPARE(server.requestCount(), 6);
+
+    // Step 3 prompt must include the ACTUAL FILE TEXT snippet and PATCH RECOVERY guidance
+    const QString step3Prompt = QJsonDocument::fromJson(server.requests().at(2).body).object()
+                                    .value(QStringLiteral("prompt")).toString();
+    QVERIFY(step3Prompt.contains(QStringLiteral("ACTUAL FILE TEXT")));
+    QVERIFY(step3Prompt.contains(QStringLiteral("PATCH RECOVERY:")));
+
+    const QJsonArray events = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object()
+                                  .value(QStringLiteral("events")).toArray();
+    QCOMPARE(events.size(), 6);
+    QVERIFY(events.at(0).toObject().value(QStringLiteral("success")).toBool());
+    QVERIFY(!events.at(1).toObject().value(QStringLiteral("success")).toBool());
+    QCOMPARE(events.at(2).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("read_file"));
+    QVERIFY(events.at(2).toObject().value(QStringLiteral("success")).toBool());
+    QCOMPARE(events.at(3).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("loop_warning"));
+    QVERIFY(events.at(3).toObject().value(QStringLiteral("result")).toString().contains(QStringLiteral("Redundant read_file blocked")));
+    QCOMPARE(events.at(4).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("apply_patch"));
+    QVERIFY(events.at(4).toObject().value(QStringLiteral("success")).toBool());
+
+    CodeEditor* editor = tabs.findEditorByPath(path);
+    QVERIFY(editor);
+    QVERIFY(editor->toPlainText().contains(QStringLiteral("    int total = computeValue() + 1;\n    applyResult(total);")));
+}
+
+void TestAgentSession::autoCorrectsMinorPatchShaTypoAndRejectsUnrelatedSha() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/main.cpp");
+    const QByteArray before("int value = 1;\nint other = 2;\n");
+    const QString actualSha = ProjectManager::computeSha256(before);
+    QVERIFY(TestUtils::writeFile(path, before));
+
+    // Construct a completely unrelated 64-char hex string (0% positional match)
+    QString unrelatedSha;
+    unrelatedSha.reserve(actualSha.size());
+    for (const QChar ch : actualSha) {
+        unrelatedSha.append(ch == QLatin1Char('0') ? QLatin1Char('f') : QLatin1Char('0'));
+    }
+
+    // Construct a minor transcription typo (last 2 hex characters flipped)
+    QString typoSha = actualSha;
+    typoSha[62] = (typoSha[62] == QLatin1Char('a')) ? QLatin1Char('b') : QLatin1Char('a');
+    typoSha[63] = (typoSha[63] == QLatin1Char('a')) ? QLatin1Char('b') : QLatin1Char('a');
+
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+
+    // Step 1: read file so AgentSession learns its verified SHA-256
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("read_file")},
+                              {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}}
+                          });
+    // Step 2: completely unrelated SHA must NOT be auto-corrected -> returns SHA-256 mismatch
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("apply_patch")},
+                              {QStringLiteral("arguments"), QJsonObject{
+                                                                        {QStringLiteral("path"), QStringLiteral("src/main.cpp")},
+                                                                        {QStringLiteral("expected_sha256"), unrelatedSha},
+                                                                        {QStringLiteral("old_text"), QStringLiteral("value = 1;")},
+                                                                        {QStringLiteral("new_text"), QStringLiteral("value = 99;")}}}
+                          });
+    // Step 3: minor 2-char SHA transcription typo IS auto-corrected using last verified SHA -> succeeds
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("apply_patch")},
+                              {QStringLiteral("arguments"), QJsonObject{
+                                                                        {QStringLiteral("path"), QStringLiteral("src/main.cpp")},
+                                                                        {QStringLiteral("expected_sha256"), typoSha},
+                                                                        {QStringLiteral("old_text"), QStringLiteral("value = 1;")},
+                                                                        {QStringLiteral("new_text"), QStringLiteral("value = 99;")}}}
+                          });
+    // Step 4: final
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("final")},
+                              {QStringLiteral("answer"), QStringLiteral("SHA typo auto-corrected and patched")}
+                          });
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    QTimer dialogTimer;
+    dialogTimer.setInterval(50);
+    connect(&dialogTimer, &QTimer::timeout, &session, [] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
+    });
+
+    AgentTaskRequest editReq = request();
+    editReq.accessMode = AgentTaskAccessMode::EditWithDiffApproval;
+    editReq.maxSteps = 8;
+    editReq.maxChangedFiles = 2;
+    queue.setLlmConnected(true);
+    dialogTimer.start();
+    session.start(editReq);
+    QVERIFY(finished.wait(15000));
+    dialogTimer.stop();
+
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("SHA typo auto-corrected and patched"));
+    QCOMPARE(server.requestCount(), 4);
+
+    // Step 3 prompt must include SHA-specific PATCH RECOVERY guidance
+    const QString step3Prompt = QJsonDocument::fromJson(server.requests().at(2).body).object()
+                                    .value(QStringLiteral("prompt")).toString();
+    QVERIFY(step3Prompt.contains(QStringLiteral("PATCH RECOVERY: Your previous apply_patch on src/main.cpp failed only because expected_sha256 did not match.")));
+
+    const QJsonArray events = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object()
+                                  .value(QStringLiteral("events")).toArray();
+    QCOMPARE(events.size(), 4);
+    QVERIFY(!events.at(1).toObject().value(QStringLiteral("success")).toBool());
+    QVERIFY(events.at(1).toObject().value(QStringLiteral("result")).toString().contains(QStringLiteral("SHA-256 mismatch")));
+    QVERIFY(events.at(2).toObject().value(QStringLiteral("success")).toBool());
+    QCOMPARE(events.at(2).toObject().value(QStringLiteral("arguments")).toObject().value(QStringLiteral("expected_sha256")).toString(),
+             actualSha);
+
+    CodeEditor* editor = tabs.findEditorByPath(path);
+    QVERIFY(editor);
+    QCOMPARE(editor->toPlainText(), QStringLiteral("int value = 99;\nint other = 2;\n"));
 }
 
 void TestAgentSession::detectsRepeatedActionLoop() {

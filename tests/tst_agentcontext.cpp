@@ -13,6 +13,7 @@ private slots:
     void largeContextWindowUsesExpandedExcerptBudgets();
     void editBudgetReminderTriggersOnlyInEditModeWithoutPatches();
     void targetFileModeAdaptsContextPrompts();
+    void failedPatchUpdatesKnownFilesShaAndInjectsRecoveryHint();
     void preparationChoosesSmallerBudgetWithoutMutatingJournal();
     void preparationRejectsOversizedPinnedGoal();
     void emptyJournalFitsAtFirstLevel();
@@ -328,6 +329,101 @@ void TestAgentContext::targetFileModeAdaptsContextPrompts() {
     state.forcePatchOrFinalReason = QStringLiteral("Loop detected.");
     const QString patchOrFinalPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
     QVERIFY(patchOrFinalPrompt.contains(QStringLiteral("Call apply_patch on docs/SUMMARY.md now")));
+}
+
+void TestAgentContext::failedPatchUpdatesKnownFilesShaAndInjectsRecoveryHint() {
+    const QString oldSha(64, QLatin1Char('a'));
+    const QString freshSha(64, QLatin1Char('b'));
+
+    AgentContextState state = makeState();
+    state.changedFiles = QJsonArray();
+    state.editMode = true;
+    state.step = 3;
+
+    AgentEvent readEv;
+    readEv.step = 1;
+    readEv.action = QStringLiteral("read_file");
+    readEv.arguments = QJsonObject{{QStringLiteral("path"), QStringLiteral("src/app.cpp")},
+                                   {QStringLiteral("start_line"), 1},
+                                   {QStringLiteral("end_line"), 20}};
+    readEv.result = QStringLiteral("FILE: src/app.cpp\nSHA256 (entire current file/buffer): %1\nLINES: 1-20 OF 20\nCONTENT:\n     1: int x = 1;")
+                        .arg(oldSha);
+    readEv.success = true;
+    state.events.append(readEv);
+
+    // 1. Failed patch with ACTUAL FILE TEXT + updated SHA-256
+    AgentEvent patchFail1;
+    patchFail1.step = 2;
+    patchFail1.action = QStringLiteral("apply_patch");
+    patchFail1.arguments = QJsonObject{{QStringLiteral("path"), QStringLiteral("src/app.cpp")}};
+    patchFail1.result = QStringLiteral(
+                            "ERROR: PATCH NOT APPLIED: old_text was not found verbatim in src/app.cpp.\n"
+                            "First mismatch at line 5: your old_text has \"int x = 0;\", actual file has \"int x = 1;\".\n"
+                            "Closest match in file: lines 3-7. Current SHA256: %1\n"
+                            "ACTUAL FILE TEXT (lines 3-7, copy verbatim into old_text):\n"
+                            "    int x = 1;\n"
+                            "%2\nOLD_FAILED_PATCH_MARKER_")
+                            .arg(freshSha, QString(500, QLatin1Char('p')));
+    patchFail1.success = false;
+    state.events.append(patchFail1);
+
+    const QString prompt1 = AgentContextBuilder::buildStatePrompt(state, 10, 4000, 1500);
+    QVERIFY(prompt1.contains(QStringLiteral("src/app.cpp | sha256=%1").arg(freshSha)));
+    QVERIFY(prompt1.contains(QStringLiteral("OLD_FAILED_PATCH_MARKER_")));
+    QVERIFY(prompt1.contains(QStringLiteral("PATCH RECOVERY: The actual lines from src/app.cpp are already shown above in ACTUAL FILE TEXT")));
+    QVERIFY(prompt1.contains(QStringLiteral("Do NOT call read_file for these lines")));
+
+    // 2. Second consecutive failure on the same file switches to 2-5 line shrink guidance
+    AgentEvent patchFail2 = patchFail1;
+    patchFail2.step = 3;
+    patchFail2.result = QStringLiteral(
+                            "ERROR: PATCH NOT APPLIED: old_text was not found verbatim in src/app.cpp.\n"
+                            "Closest match in file: lines 3-7. Current SHA256: %1\n"
+                            "ACTUAL FILE TEXT (lines 3-7, copy verbatim into old_text):\n"
+                            "    int x = 1;")
+                            .arg(freshSha);
+    state.events.append(patchFail2);
+
+    const QString prompt2 = AgentContextBuilder::buildStatePrompt(state, 10, 4000, 1500);
+    QVERIFY(prompt2.contains(QStringLiteral("PATCH RECOVERY (attempt 2 on src/app.cpp): Shrink old_text to the smallest unique 2-5 line snippet")));
+
+    // 3. Adding one more event makes patchFail1 older (remaining >= 2), so it is clipped to <= 420 chars
+    AgentEvent patchFail3;
+    patchFail3.step = 4;
+    patchFail3.action = QStringLiteral("apply_patch");
+    patchFail3.arguments = QJsonObject{{QStringLiteral("path"), QStringLiteral("src/app.cpp")}};
+    patchFail3.result = QStringLiteral("ERROR: PATCH NOT APPLIED: SHA-256 mismatch for src/app.cpp.\nActual SHA256: %1").arg(freshSha);
+    patchFail3.success = false;
+    state.events.append(patchFail3);
+
+    const QString prompt3 = AgentContextBuilder::buildStatePrompt(state, 10, 4000, 1500);
+    QVERIFY(!prompt3.contains(QStringLiteral("OLD_FAILED_PATCH_MARKER_")));
+    QVERIFY(prompt3.contains(QStringLiteral("PATCH RECOVERY: Your previous apply_patch on src/app.cpp failed only because expected_sha256 did not match.")));
+
+    // 4. Multiple matches guidance mentions start_line
+    AgentEvent multiFail;
+    multiFail.step = 5;
+    multiFail.action = QStringLiteral("apply_patch");
+    multiFail.arguments = QJsonObject{{QStringLiteral("path"), QStringLiteral("src/app.cpp")}};
+    multiFail.result = QStringLiteral("ERROR: PATCH NOT APPLIED: old_text occurs more than once (2 places in src/app.cpp).");
+    multiFail.success = false;
+    state.events.append(multiFail);
+
+    const QString prompt4 = AgentContextBuilder::buildStatePrompt(state, 10, 4000, 1500);
+    QVERIFY(prompt4.contains(QStringLiteral("matched multiple places")));
+    QVERIFY(prompt4.contains(QStringLiteral("start_line")));
+
+    // 5. User rejection must NOT inject PATCH RECOVERY
+    AgentEvent rejected;
+    rejected.step = 6;
+    rejected.action = QStringLiteral("apply_patch");
+    rejected.arguments = QJsonObject{{QStringLiteral("path"), QStringLiteral("src/app.cpp")}};
+    rejected.result = QStringLiteral("ERROR: User rejected the proposed patch for src/app.cpp. No changes were applied.");
+    rejected.success = false;
+    state.events.append(rejected);
+
+    const QString prompt5 = AgentContextBuilder::buildStatePrompt(state, 10, 4000, 1500);
+    QVERIFY(!prompt5.contains(QStringLiteral("PATCH RECOVERY")));
 }
 
 void TestAgentContext::preparationChoosesSmallerBudgetWithoutMutatingJournal() {

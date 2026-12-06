@@ -491,7 +491,7 @@ bool tryNormalizeFlatArguments(const QString& action, const QJsonObject& root, Q
         {QStringLiteral("search_text"), {QStringLiteral("query"), QStringLiteral("path"), QStringLiteral("case_sensitive"), QStringLiteral("regex"), QStringLiteral("limit")}},
         {QStringLiteral("outline_file"), {QStringLiteral("path")}},
         {QStringLiteral("read_file"), {QStringLiteral("path"), QStringLiteral("start_line"), QStringLiteral("end_line")}},
-        {QStringLiteral("apply_patch"), {QStringLiteral("path"), QStringLiteral("expected_sha256"), QStringLiteral("old_text"), QStringLiteral("new_text")}}
+        {QStringLiteral("apply_patch"), {QStringLiteral("path"), QStringLiteral("expected_sha256"), QStringLiteral("old_text"), QStringLiteral("new_text"), QStringLiteral("start_line")}}
     };
     const QStringList keys = kKnownKeys.value(action);
     if (keys.isEmpty()) return false;
@@ -530,20 +530,107 @@ QString exampleSchemaForAction(const QString& action) {
     return QStringLiteral("{\"action\":\"final\",\"answer\":\"concise final report\"}");
 }
 
-bool parseReadResultMetadata(const QString& result, QString* outPath, int* outStart, int* outEnd, int* outTotal) {
+bool parseReadResultMetadata(const QString& result,
+                             QString* outPath,
+                             int* outStart,
+                             int* outEnd,
+                             int* outTotal,
+                             QString* outSha = nullptr) {
     static const QRegularExpression linesRx(QStringLiteral(R"(^LINES:\s*(\d+)-(\d+)\s+OF\s+(\d+))"));
     const QStringList rows = result.split('\n');
     if (rows.size() < 3 || !rows[0].startsWith(QStringLiteral("FILE: "))) return false;
     const QString path = rows[0].mid(6).trimmed();
     if (path.isEmpty()) return false;
+    bool foundLines = false;
     for (int r = 1; r < qMin(5, rows.size()); ++r) {
-        if (rows[r].startsWith(QStringLiteral("LINES:"))) {
+        if (rows[r].startsWith(QStringLiteral("SHA256"))) {
+            const int sep = rows[r].indexOf(QLatin1Char(':'));
+            if (sep >= 0 && outSha) {
+                const QString sha = rows[r].mid(sep + 1).trimmed();
+                if (sha.size() == 64) *outSha = sha.toLower();
+            }
+        } else if (rows[r].startsWith(QStringLiteral("LINES:"))) {
             const QRegularExpressionMatch match = linesRx.match(rows[r]);
             if (match.hasMatch()) {
                 if (outPath) *outPath = path;
                 if (outStart) *outStart = match.captured(1).toInt();
                 if (outEnd) *outEnd = match.captured(2).toInt();
                 if (outTotal) *outTotal = match.captured(3).toInt();
+                foundLines = true;
+            }
+        }
+    }
+    return foundLines;
+}
+
+QString extractReportedShaFromPatchFailure(const QString& text) {
+    static const QRegularExpression shaRx(
+        QStringLiteral(R"((?:Actual|Current)\s+SHA256:\s*([0-9a-fA-F]{64}))"));
+    const QRegularExpressionMatch match = shaRx.match(text);
+    return match.hasMatch() ? match.captured(1).toLower() : QString();
+}
+
+QString extractShaAfterFromPatchSuccess(const QString& text) {
+    static const QRegularExpression shaRx(QStringLiteral(R"(^SHA256 AFTER:\s*([0-9a-fA-F]{64}))"),
+                                          QRegularExpression::MultilineOption);
+    const QRegularExpressionMatch match = shaRx.match(text);
+    return match.hasMatch() ? match.captured(1).toLower() : QString();
+}
+
+bool isRecoverablePatchFailureResult(const QString& resultText) {
+    if (resultText.contains(QStringLiteral("User rejected the proposed patch"), Qt::CaseInsensitive) ||
+        resultText.contains(QStringLiteral("read-only/plan-only"), Qt::CaseInsensitive) ||
+        resultText.contains(QStringLiteral("restricted to patching only"), Qt::CaseInsensitive) ||
+        resultText.contains(QStringLiteral("task limit of"), Qt::CaseInsensitive) ||
+        resultText.contains(QStringLiteral("Path is outside"), Qt::CaseInsensitive) ||
+        resultText.contains(QStringLiteral("File does not exist"), Qt::CaseInsensitive)) {
+        return false;
+    }
+    return true;
+}
+
+bool isLikelySha256Typo(const QString& providedRaw, const QString& knownRaw) {
+    const QString provided = providedRaw.trimmed().toLower();
+    const QString known = knownRaw.trimmed().toLower();
+    if (provided.isEmpty() || known.size() != 64 || provided == known) return false;
+
+    int hexCount = 0;
+    for (const QChar ch : provided) {
+        if ((ch >= QLatin1Char('0') && ch <= QLatin1Char('9')) ||
+            (ch >= QLatin1Char('a') && ch <= QLatin1Char('f'))) {
+            ++hexCount;
+        }
+    }
+    if (hexCount < 8 || hexCount * 10 < provided.size() * 8) return false;
+
+    // Case 1: Truncated prefix or suffix copy (>= 8 hex chars)
+    if (provided.size() >= 8 && provided.size() < 64) {
+        if (known.startsWith(provided) || known.endsWith(provided)) {
+            return true;
+        }
+    }
+
+    // Case 2: Near-length copy with small transcription typos (substitutions, 1-4 dropped/inserted chars)
+    if (provided.size() >= 16 && provided.size() <= 68) {
+        int commonPrefix = 0;
+        const int minLen = qMin(provided.size(), known.size());
+        while (commonPrefix < minLen && provided[commonPrefix] == known[commonPrefix]) {
+            ++commonPrefix;
+        }
+        int commonSuffix = 0;
+        while (commonSuffix < minLen - commonPrefix &&
+               provided[provided.size() - 1 - commonSuffix] == known[known.size() - 1 - commonSuffix]) {
+            ++commonSuffix;
+        }
+        if (commonPrefix >= 12 || commonSuffix >= 12 || (commonPrefix + commonSuffix >= 14)) {
+            return true;
+        }
+        if (qAbs(provided.size() - known.size()) <= 4) {
+            int samePos = 0;
+            for (int i = 0; i < minLen; ++i) {
+                if (provided[i] == known[i]) ++samePos;
+            }
+            if (samePos * 100 >= minLen * 75) {
                 return true;
             }
         }
@@ -779,12 +866,21 @@ bool AgentSession::detectHypothesisStagnation() const {
 
 void AgentSession::recordSuccessfulReadCoverage(const QString& toolResult, int step) {
     QString path;
+    QString sha;
     int start = 0;
     int end = 0;
     int total = 0;
-    if (!parseReadResultMetadata(toolResult, &path, &start, &end, &total)) return;
+    if (!parseReadResultMetadata(toolResult, &path, &start, &end, &total, &sha)) return;
     const QString key = normalizedPathKey(path);
     if (key.isEmpty()) return;
+
+    if (!sha.isEmpty()) {
+        const QString prevSha = m_knownFileSha256.value(key);
+        if (!prevSha.isEmpty() && prevSha.compare(sha, Qt::CaseInsensitive) != 0) {
+            m_readCoverage.remove(key);
+        }
+        m_knownFileSha256.insert(key, sha);
+    }
 
     FileReadCoverage& cov = m_readCoverage[key];
     cov.displayPath = path;
@@ -811,6 +907,8 @@ void AgentSession::recordSuccessfulReadCoverage(const QString& toolResult, int s
 void AgentSession::rebuildTrackingFromEvents() {
     m_recentActions.clear();
     m_readCoverage.clear();
+    m_knownFileSha256.clear();
+    m_patchRecoveryRereadAllowed.clear();
 
     int lastSuccessfulPatchIdx = -1;
     for (int i = 0; i < m_events.size(); ++i) {
@@ -823,10 +921,34 @@ void AgentSession::rebuildTrackingFromEvents() {
         const AgentEvent& ev = m_events[i];
         if (ev.success && ev.action == QStringLiteral("read_file")) {
             recordSuccessfulReadCoverage(ev.result, ev.step);
+            const QString readKey = normalizedPathKey(ev.arguments.value(QStringLiteral("path")).toString());
+            if (!readKey.isEmpty()) {
+                m_patchRecoveryRereadAllowed.remove(readKey);
+            }
         } else if (ev.success && ev.action == QStringLiteral("apply_patch")) {
             const QString patchedKey = normalizedPathKey(ev.arguments.value(QStringLiteral("path")).toString());
             if (!patchedKey.isEmpty()) {
                 m_readCoverage.remove(patchedKey);
+                m_patchRecoveryRereadAllowed.remove(patchedKey);
+                const QString shaAfter = extractShaAfterFromPatchSuccess(ev.result);
+                if (!shaAfter.isEmpty()) {
+                    m_knownFileSha256.insert(patchedKey, shaAfter);
+                }
+            }
+        } else if (!ev.success && ev.action == QStringLiteral("apply_patch")) {
+            const QString failedKey = normalizedPathKey(ev.arguments.value(QStringLiteral("path")).toString());
+            if (!failedKey.isEmpty()) {
+                const QString reportedSha = extractReportedShaFromPatchFailure(ev.result);
+                if (!reportedSha.isEmpty()) {
+                    const QString prevSha = m_knownFileSha256.value(failedKey);
+                    if (!prevSha.isEmpty() && prevSha.compare(reportedSha, Qt::CaseInsensitive) != 0) {
+                        m_readCoverage.remove(failedKey);
+                    }
+                    m_knownFileSha256.insert(failedKey, reportedSha);
+                }
+                if (isRecoverablePatchFailureResult(ev.result)) {
+                    m_patchRecoveryRereadAllowed.insert(failedKey);
+                }
             }
         }
 
@@ -865,6 +987,8 @@ void AgentSession::resetIdleState() {
     m_pendingThought.clear();
     m_recentActions.clear();
     m_readCoverage.clear();
+    m_knownFileSha256.clear();
+    m_patchRecoveryRereadAllowed.clear();
     m_lastVisibleReadRanges.clear();
     m_lastClippedReadLine.clear();
 
@@ -972,7 +1096,7 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         "{\"thought\":\"one short sentence\",\"action\":\"read_file\",\"arguments\":{\"path\":\"src/main.cpp\",\"start_line\":1,\"end_line\":120}}\n");
     if (AgentTaskTemplates::isEditMode(m_accessMode)) {
         actionSchemas += QStringLiteral(
-            "{\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"unique exact fragment\",\"new_text\":\"complete replacement fragment\"}}\n");
+            "{\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short 3-8 line exact fragment\",\"new_text\":\"replacement fragment\",\"start_line\":10}}\n");
     }
     actionSchemas += QStringLiteral(
         "{\"thought\":\"one short sentence\",\"action\":\"final\",\"answer\":\"concise final report with files and line references\"}\n");
@@ -1002,13 +1126,14 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
                             "Attempts to read outside the authorized scope/target file or to patch any file other than %2 are rejected by the workspace layer.")
                             .arg(m_scope.isEmpty() ? QStringLiteral("project root") : m_scope, m_targetFile));
         sections.append(QStringLiteral(
-                            "EDIT ACTION (TARGET FILE ONLY): {\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"%1\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"unique exact fragment\",\"new_text\":\"complete replacement fragment\"}}\n"
+                            "EDIT ACTION (TARGET FILE ONLY): {\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"%1\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short 3-8 line exact fragment\",\"new_text\":\"replacement fragment\"}}\n"
                             "Collect & Patch workflow:\n"
                             "1. Inspect the existing target file (%1) first with read_file to see its current content, formatting, and whole-file SHA256.\n"
                             "2. Search and read relevant files inside the authorized read scope to gather verified facts and exact project-relative source references.\n"
                             "3. Synthesize the gathered data and apply focused patches ONLY to %1 using apply_patch.\n"
-                            "Edit rules: apply_patch requires the current whole-file SHA256 returned by read_file (or KNOWN FILES) and a unique old_text fragment. "
+                            "Edit rules: apply_patch requires the current whole-file SHA256 returned by read_file (or KNOWN FILES) and a short unique old_text fragment (3-8 lines; optional \"start_line\" helps disambiguate duplicates). "
                             "Omit read_file display prefixes from both old_text and new_text and preserve the actual source whitespace and newlines. "
+                            "If apply_patch fails and returns ACTUAL FILE TEXT, copy directly from ACTUAL FILE TEXT into old_text and retry apply_patch without calling read_file. "
                             "Always set \"path\" to \"%1\". Patching any other file is blocked by the workspace layer. "
                             "Every patch requires separate user diff approval and modifies only an unsaved editor buffer; never claim it was saved to disk.")
                             .arg(m_targetFile));
@@ -1016,11 +1141,12 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         sections.append(QStringLiteral("AUTHORIZED PROJECT SCOPE: %1. Every read, search and edit must stay inside this scope; attempts outside it are rejected by the workspace layer.")
                             .arg(m_scope.isEmpty() ? QStringLiteral("project root") : m_scope));
         sections.append(QStringLiteral(
-                            "EDIT ACTION: {\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"unique exact fragment\",\"new_text\":\"complete replacement fragment\"}}\n"
+                            "EDIT ACTION: {\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short 3-8 line exact fragment\",\"new_text\":\"replacement fragment\"}}\n"
                             "Edit rules: read exact source lines before editing. Once you verify the root cause or implementation target in exact source lines, apply the minimal change with apply_patch instead of re-reading or searching the same code. "
-                            "apply_patch requires the current whole-file SHA256 returned by read_file (or KNOWN FILES) and a unique old_text fragment. "
+                            "apply_patch requires the current whole-file SHA256 returned by read_file (or KNOWN FILES) and a short unique old_text fragment (3-8 lines; optional \"start_line\" helps disambiguate repeated snippets). "
                             "Omit read_file display prefixes from both old_text and new_text and preserve the actual source whitespace and newlines. "
                             "Use the smallest unique contiguous old_text fragment; never resend the whole file or a large function. Split broad refactoring into several small patch actions. "
+                            "If apply_patch fails and returns ACTUAL FILE TEXT, copy directly from ACTUAL FILE TEXT into old_text and retry apply_patch instead of calling read_file. "
                             "Always include path in every apply_patch call, including retries, and copy it from the FILE line returned by read_file. "
                             "You may modify at most %1 unique file(s). Every patch requires separate user diff approval and modifies only an unsaved editor buffer; never claim it was saved to disk.")
                             .arg(m_maxChangedFiles));
@@ -1103,6 +1229,8 @@ void AgentSession::start(const AgentTaskRequest& request, const QString& skillsC
     m_changedFiles = QJsonArray();
     m_recentActions.clear();
     m_readCoverage.clear();
+    m_knownFileSha256.clear();
+    m_patchRecoveryRereadAllowed.clear();
     m_lastVisibleReadRanges.clear();
     m_lastClippedReadLine.clear();
     m_pendingThought.clear();
@@ -1851,29 +1979,44 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
         }
     }
 
-    if (action == QStringLiteral("apply_patch") && arguments.value(QStringLiteral("path")).toString().trimmed().isEmpty()) {
-        const QString inferredPath = inferPatchPath(arguments);
-        if (!inferredPath.isEmpty()) {
-            arguments.insert(QStringLiteral("path"), inferredPath);
-            emit traceAppended(QString("Step %1: restored missing apply_patch path '%2'.")
+    if (action == QStringLiteral("apply_patch")) {
+        if (arguments.value(QStringLiteral("path")).toString().trimmed().isEmpty()) {
+            const QString inferredPath = inferPatchPath(arguments);
+            if (!inferredPath.isEmpty()) {
+                arguments.insert(QStringLiteral("path"), inferredPath);
+                emit traceAppended(QString("Step %1: restored missing apply_patch path '%2'.")
+                                       .arg(m_step)
+                                       .arg(inferredPath));
+            }
+        }
+        QString correctedPath;
+        if (tryCorrectPatchSha256(&arguments, &correctedPath)) {
+            emit traceAppended(QString("Step %1: auto-corrected minor expected_sha256 transcription typo for '%2' using last verified hash.")
                                    .arg(m_step)
-                                   .arg(inferredPath));
+                                   .arg(correctedPath));
         }
     }
 
+    const QString readPathKey = (action == QStringLiteral("read_file"))
+                                    ? normalizedPathKey(arguments.value(QStringLiteral("path")).toString())
+                                    : QString();
+    const bool allowRecoveryReread = !readPathKey.isEmpty() && m_patchRecoveryRereadAllowed.contains(readPathKey);
+
     const QString signature = actionSignature(action, arguments);
     QString loopBlockMessage;
-    QString customRepeatWarning;
-    const int repeatedStep = detectRepeatedActionStep(action, arguments, signature, &customRepeatWarning);
-    if (repeatedStep > 0) {
-        loopBlockMessage = !customRepeatWarning.isEmpty()
-        ? customRepeatWarning
-        : QString("Duplicate action blocked: you already ran %1 %2 at step %3 with no intervening file edits. "
-                  "Reuse the existing result or KNOWN FILES, search another file/symbol, or finish with final.")
-                .arg(action, compactActionArguments(arguments))
-                .arg(repeatedStep);
-    } else if (action == QStringLiteral("read_file")) {
-        detectCoveredReadBlock(arguments, &loopBlockMessage);
+    if (!allowRecoveryReread) {
+        QString customRepeatWarning;
+        const int repeatedStep = detectRepeatedActionStep(action, arguments, signature, &customRepeatWarning);
+        if (repeatedStep > 0) {
+            loopBlockMessage = !customRepeatWarning.isEmpty()
+            ? customRepeatWarning
+            : QString("Duplicate action blocked: you already ran %1 %2 at step %3 with no intervening file edits. "
+                      "Reuse the existing result or KNOWN FILES, search another file/symbol, or finish with final.")
+                    .arg(action, compactActionArguments(arguments))
+                    .arg(repeatedStep);
+        } else if (action == QStringLiteral("read_file")) {
+            detectCoveredReadBlock(arguments, &loopBlockMessage);
+        }
     }
 
     if (!loopBlockMessage.isEmpty()) {
@@ -1926,6 +2069,13 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
         return;
     }
 
+    if (allowRecoveryReread) {
+        m_patchRecoveryRereadAllowed.remove(readPathKey);
+        emit traceAppended(QString("Step %1: allowing one recovery read_file for '%2' after previous apply_patch failure.")
+                               .arg(m_step)
+                               .arg(arguments.value(QStringLiteral("path")).toString()));
+    }
+
     m_loopWarnings = 0;
     m_recentActions.append({
         m_step,
@@ -1949,7 +2099,8 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
 QString AgentSession::inferPatchPath(const QJsonObject& arguments) const {
     const QString expectedSha = arguments["expected_sha256"].toString().trimmed();
     if (!expectedSha.isEmpty()) {
-        QMap<QString, QString> candidates;
+        QMap<QString, QString> exactCandidates;
+        QMap<QString, QString> fuzzyCandidates;
         for (const AgentEvent& event : m_events) {
             if (!event.success || event.action != QStringLiteral("read_file")) continue;
             const QStringList lines = event.result.split('\n');
@@ -1958,16 +2109,38 @@ QString AgentSession::inferPatchPath(const QJsonObject& arguments) const {
                 continue;
             }
             const int separator = lines[1].indexOf(':');
-            if (separator < 0 || lines[1].mid(separator + 1).trimmed().compare(expectedSha, Qt::CaseInsensitive) != 0) continue;
+            if (separator < 0) continue;
+            const QString fileSha = lines[1].mid(separator + 1).trimmed();
             const QString path = lines[0].mid(6).trimmed();
-            if (!path.isEmpty()) candidates.insert(path.toLower(), path);
+            if (path.isEmpty()) continue;
+            if (fileSha.compare(expectedSha, Qt::CaseInsensitive) == 0) {
+                exactCandidates.insert(path.toLower(), path);
+            } else if (isLikelySha256Typo(expectedSha, fileSha)) {
+                fuzzyCandidates.insert(path.toLower(), path);
+            }
         }
-        if (candidates.size() == 1) return candidates.first();
+        if (exactCandidates.size() == 1) return exactCandidates.first();
+        if (exactCandidates.isEmpty() && fuzzyCandidates.size() == 1) return fuzzyCandidates.first();
     }
     if (m_accessMode == AgentTaskAccessMode::EditTargetFile && !m_targetFile.isEmpty()) {
         return m_targetFile;
     }
     return {};
+}
+
+bool AgentSession::tryCorrectPatchSha256(QJsonObject* arguments, QString* outPath) const {
+    if (!arguments) return false;
+    const QString rawPath = arguments->value(QStringLiteral("path")).toString().trimmed();
+    const QString pathKey = normalizedPathKey(rawPath);
+    if (pathKey.isEmpty() || !m_knownFileSha256.contains(pathKey)) return false;
+
+    const QString knownSha = m_knownFileSha256.value(pathKey);
+    const QString providedSha = arguments->value(QStringLiteral("expected_sha256")).toString().trimmed();
+    if (!isLikelySha256Typo(providedSha, knownSha)) return false;
+
+    arguments->insert(QStringLiteral("expected_sha256"), knownSha);
+    if (outPath) *outPath = rawPath;
+    return true;
 }
 
 bool AgentSession::enqueueIncompleteJsonContinuation(const AiTask& previousTask, const QString& partialResponse) {
@@ -2059,11 +2232,36 @@ void AgentSession::onToolFinished(const QString& requestId, const WorkspaceToolR
         m_recentActions.clear();
         const QString patchedKey = normalizedPathKey(path);
         m_readCoverage.remove(patchedKey);
+        m_patchRecoveryRereadAllowed.remove(patchedKey);
         m_lastVisibleReadRanges.remove(patchedKey);
         m_lastClippedReadLine.remove(patchedKey);
+        const QString shaAfter = result.data.value(QStringLiteral("sha256_after")).toString().trimmed();
+        if (shaAfter.size() == 64 && !patchedKey.isEmpty()) {
+            m_knownFileSha256.insert(patchedKey, shaAfter.toLower());
+        }
         m_lastHypothesisResetEventIndex = m_events.size();
         m_loopWarnings = 0;
         saveSession();
+    } else if (action == QStringLiteral("apply_patch") && !result.success && !result.userRejected) {
+        const QString rawPath = result.data.contains(QStringLiteral("path"))
+        ? result.data.value(QStringLiteral("path")).toString()
+        : arguments.value(QStringLiteral("path")).toString();
+        const QString failedKey = normalizedPathKey(rawPath);
+        if (!failedKey.isEmpty()) {
+            const QString actualSha = result.data.value(QStringLiteral("actual_sha256")).toString().trimmed();
+            if (actualSha.size() == 64) {
+                const QString prevSha = m_knownFileSha256.value(failedKey);
+                if (!prevSha.isEmpty() && prevSha.compare(actualSha, Qt::CaseInsensitive) != 0) {
+                    m_readCoverage.remove(failedKey);
+                    m_lastVisibleReadRanges.remove(failedKey);
+                    m_lastClippedReadLine.remove(failedKey);
+                }
+                m_knownFileSha256.insert(failedKey, actualSha.toLower());
+            }
+            if (isRecoverablePatchFailureResult(result.content)) {
+                m_patchRecoveryRereadAllowed.insert(failedKey);
+            }
+        }
     }
     QTimer::singleShot(0, this, &AgentSession::enqueueNextStep);
 }

@@ -5,6 +5,7 @@
 #include <QJsonArray>
 #include <QDateTime>
 #include <QMap>
+#include <QSet>
 #include <QStringList>
 #include <QVector>
 #include "../ai/AiTaskQueue.h"
@@ -127,6 +128,7 @@ private:
     QString buildWorkspaceFilesSection() const;
     QString progressReport(const QString& reason) const;
     QString inferPatchPath(const QJsonObject& arguments) const;
+    bool tryCorrectPatchSha256(QJsonObject* arguments, QString* outPath = nullptr) const;
     QStringList allowedActionNames() const;
     int detectRepeatedActionStep(const QString& action,
                                  const QJsonObject& arguments,
@@ -169,6 +171,8 @@ private:
     QString m_pendingThought;
     QVector<RecentActionRecord> m_recentActions;
     QMap<QString, FileReadCoverage> m_readCoverage;
+    QMap<QString, QString> m_knownFileSha256;
+    QSet<QString> m_patchRecoveryRereadAllowed;
     QMap<QString, QVector<AgentLineRange>> m_lastVisibleReadRanges;
     QMap<QString, int> m_lastClippedReadLine;
 

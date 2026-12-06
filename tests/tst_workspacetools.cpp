@@ -22,6 +22,8 @@ private slots:
     void readOnlyAndPatchValidation();
     void approvedPatchChangesOnlyUnsavedBuffer();
     void numberedPatchFragmentIsNormalizedSafely();
+    void patchMatchesTrailingWhitespaceAndAdjustsIndentation();
+    void patchDisambiguatesDuplicatesWithStartLineAndReportsDiagnostics();
     void targetFilePolicyAllowsReadingTargetOutsideScopeAndBlocksOtherWrites();
 
 private:
@@ -190,24 +192,34 @@ void TestWorkspaceTools::readOnlyAndPatchValidation() {
     QVERIFY(!result.success);
     QVERIFY(result.content.contains(QStringLiteral("SHA-256 mismatch")));
     const QString actualSha = ProjectManager::computeSha256(QByteArray("same\nsame\nunique\n"));
+    QCOMPARE(result.data.value(QStringLiteral("error_code")).toString(), QStringLiteral("sha256_mismatch"));
+    QCOMPARE(result.data.value(QStringLiteral("actual_sha256")).toString(), actualSha);
+
     patch.insert(QStringLiteral("expected_sha256"), actualSha);
     patch.insert(QStringLiteral("old_text"), QString());
     result = execute(tools, QStringLiteral("apply_patch"), patch);
     QVERIFY(!result.success);
     QVERIFY(result.content.contains(QStringLiteral("non-empty")));
+
     patch.insert(QStringLiteral("old_text"), QStringLiteral("     1: same"));
     result = execute(tools, QStringLiteral("apply_patch"), patch);
     QVERIFY(!result.success);
     QVERIFY(result.content.contains(QStringLiteral("more than once")));
+    QCOMPARE(result.data.value(QStringLiteral("error_code")).toString(), QStringLiteral("multiple_matches"));
+
+    // Non-consecutive line numbers (1 -> 3) must NOT be stripped into a fake contiguous match
     patch.insert(QStringLiteral("old_text"), QStringLiteral("     1: same\n     3: unique"));
     result = execute(tools, QStringLiteral("apply_patch"), patch);
     QVERIFY(!result.success);
-    QVERIFY(result.content.contains(QStringLiteral("not found exactly")));
+    QVERIFY(result.content.contains(QStringLiteral("was not found")));
+    QCOMPARE(result.data.value(QStringLiteral("error_code")).toString(), QStringLiteral("old_text_not_found"));
+
     patch.insert(QStringLiteral("old_text"), QStringLiteral("unique"));
     patch.insert(QStringLiteral("new_text"), QStringLiteral("unique"));
     result = execute(tools, QStringLiteral("apply_patch"), patch);
     QVERIFY(!result.success);
     QVERIFY(result.content.contains(QStringLiteral("identical")));
+
     patch.insert(QStringLiteral("old_text"), QString(200001, QChar('x')));
     patch.insert(QStringLiteral("new_text"), QStringLiteral("replacement"));
     result = execute(tools, QStringLiteral("apply_patch"), patch);
@@ -276,6 +288,154 @@ void TestWorkspaceTools::numberedPatchFragmentIsNormalizedSafely() {
     QVERIFY(editor);
     QCOMPARE(editor->toPlainText(), QStringLiteral("int value = 10;\nint other = 20;\n"));
     QCOMPARE(TestUtils::readFile(path), before.toUtf8());
+}
+
+void TestWorkspaceTools::patchMatchesTrailingWhitespaceAndAdjustsIndentation() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/indent.cpp");
+    const QString before = QStringLiteral(
+        "void Demo::run() {\n"
+        "    if (!ready) {   \n"
+        "        return;  \n"
+        "    }\n"
+        "    if (flag) {\n"
+        "        doWork(1);\n"
+        "    }\n"
+        "}\n");
+    QVERIFY(TestUtils::writeFile(path, before.toUtf8()));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setAccessPolicy({QStringLiteral("src"), {}, false, 1});
+
+    // 1. Trailing whitespace tolerance
+    QTimer::singleShot(50, &tools, [] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
+    });
+    const WorkspaceToolResult trailingRes = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/indent.cpp")},
+         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before.toUtf8())},
+         {QStringLiteral("old_text"), QStringLiteral("    if (!ready) {\n        return;\n    }")},
+         {QStringLiteral("new_text"), QStringLiteral("    if (!ready) {\n        logNotReady();\n        return;\n    }")}});
+    QVERIFY2(trailingRes.success, qPrintable(trailingRes.content));
+    QCOMPARE(trailingRes.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("trailing_whitespace"));
+
+    CodeEditor* editor = tabs.findEditorByPath(path);
+    QVERIFY(editor);
+    const QString afterTrailing = editor->toPlainText();
+    QVERIFY(afterTrailing.contains(QStringLiteral("        logNotReady();\n        return;\n")));
+
+    // 2. Indentation-insensitive match (2-space proposal -> 4-space file) with automatic re-indentation
+    QTimer::singleShot(50, &tools, [] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
+    });
+    const WorkspaceToolResult indentRes = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/indent.cpp")},
+         {QStringLiteral("expected_sha256"), trailingRes.data.value(QStringLiteral("sha256_after")).toString()},
+         {QStringLiteral("old_text"), QStringLiteral("  if (flag) {\n    doWork(1);\n  }")},
+         {QStringLiteral("new_text"), QStringLiteral("  if (flag) {\n    doWork(2);\n  }")}});
+    QVERIFY2(indentRes.success, qPrintable(indentRes.content));
+    QCOMPARE(indentRes.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("indent_adjusted"));
+    QVERIFY(editor->toPlainText().contains(QStringLiteral("    if (flag) {\n      doWork(2);\n    }")));
+
+    // 3. Line-0 missing indent only (with trailing space so exact/trailing levels don't intercept) must indent only line 0
+    QTimer::singleShot(50, &tools, [] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
+    });
+    const WorkspaceToolResult line0Res = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/indent.cpp")},
+         {QStringLiteral("expected_sha256"), indentRes.data.value(QStringLiteral("sha256_after")).toString()},
+         {QStringLiteral("old_text"), QStringLiteral("if (flag) { \n      doWork(2);\n    }")},
+         {QStringLiteral("new_text"), QStringLiteral("if (flag) {\n        doWork(3);\n    }")}});
+    QVERIFY2(line0Res.success, qPrintable(line0Res.content));
+    QCOMPARE(line0Res.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("indent_adjusted"));
+    QVERIFY(editor->toPlainText().contains(QStringLiteral("    if (flag) {\n        doWork(3);\n    }")));
+}
+
+void TestWorkspaceTools::patchDisambiguatesDuplicatesWithStartLineAndReportsDiagnostics() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/dup.cpp");
+    QStringList lines;
+    lines << QStringLiteral("void firstHandler() {")
+          << QStringLiteral("    if (!view()) {")
+          << QStringLiteral("        return;")
+          << QStringLiteral("    }")
+          << QStringLiteral("    const auto* ctx = view()->lastContextMenuRequest();")
+          << QStringLiteral("    QUrl url = ctx ? ctx->mediaUrl() : QUrl();")
+          << QStringLiteral("    openTab(url);")
+          << QStringLiteral("}");
+    for (int i = 0; i < 30; ++i) {
+        lines << QStringLiteral("// filler line %1").arg(i + 1);
+    }
+    lines << QStringLiteral("void secondHandler() {")
+          << QStringLiteral("    if (!view()) {")
+          << QStringLiteral("        return;")
+          << QStringLiteral("    }")
+          << QStringLiteral("    closeTab();")
+          << QStringLiteral("}");
+    const QString before = lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
+    const QString sha = ProjectManager::computeSha256(before.toUtf8());
+    QVERIFY(TestUtils::writeFile(path, before.toUtf8()));
+
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setAccessPolicy({QStringLiteral("src"), {}, false, 1});
+
+    // 1. Duplicate snippet without start_line reports match locations and guidance
+    const WorkspaceToolResult dupRes = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/dup.cpp")},
+         {QStringLiteral("expected_sha256"), sha},
+         {QStringLiteral("old_text"), QStringLiteral("    if (!view()) {\n        return;\n    }")},
+         {QStringLiteral("new_text"), QStringLiteral("    if (!view()) {\n        logMissing();\n        return;\n    }")}});
+    QVERIFY(!dupRes.success);
+    QCOMPARE(dupRes.data.value(QStringLiteral("error_code")).toString(), QStringLiteral("multiple_matches"));
+    QCOMPARE(dupRes.data.value(QStringLiteral("match_count")).toInt(), 2);
+    QVERIFY(dupRes.content.contains(QStringLiteral("lines 2-4:")));
+    QVERIFY(dupRes.content.contains(QStringLiteral("lines 40-42:")));
+    QVERIFY(dupRes.content.contains(QStringLiteral("start_line")));
+
+    // 2. Imperfect old_text returns closest ACTUAL FILE TEXT without 'N: ' prefixes and first mismatch
+    const WorkspaceToolResult diagRes = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/dup.cpp")},
+         {QStringLiteral("expected_sha256"), sha},
+         {QStringLiteral("old_text"), QStringLiteral("    const auto* ctx = view()->lastContextMenuRequest();\n    QUrl url = ctx->mediaUrl();\n    openTab(url);")},
+         {QStringLiteral("new_text"), QStringLiteral("    const auto* ctx = view()->lastContextMenuRequest();\n    if (!ctx) return;\n    openTab(ctx->mediaUrl());")}});
+    QVERIFY(!diagRes.success);
+    QCOMPARE(diagRes.data.value(QStringLiteral("error_code")).toString(), QStringLiteral("old_text_not_found"));
+    QVERIFY(diagRes.data.value(QStringLiteral("has_closest_snippet")).toBool());
+    QVERIFY(diagRes.content.contains(QStringLiteral("First mismatch at line 6:")));
+    QVERIFY(diagRes.content.contains(QStringLiteral("ACTUAL FILE TEXT")));
+    QVERIFY(diagRes.content.contains(QStringLiteral("    QUrl url = ctx ? ctx->mediaUrl() : QUrl();")));
+    QVERIFY(!diagRes.content.contains(QStringLiteral("     6: ")));
+    QVERIFY(diagRes.content.contains(QStringLiteral("Do NOT call read_file for these lines")));
+
+    // 3. Providing start_line disambiguates the duplicate block and patches only secondHandler
+    QTimer::singleShot(50, &tools, [] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
+    });
+    const WorkspaceToolResult hintedRes = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/dup.cpp")},
+         {QStringLiteral("expected_sha256"), sha},
+         {QStringLiteral("start_line"), 40},
+         {QStringLiteral("old_text"), QStringLiteral("    if (!view()) {\n        return;\n    }")},
+         {QStringLiteral("new_text"), QStringLiteral("    if (!view()) {\n        logMissing();\n        return;\n    }")}});
+    QVERIFY2(hintedRes.success, qPrintable(hintedRes.content));
+    QCOMPARE(hintedRes.data.value(QStringLiteral("start_line")).toInt(), 40);
+    CodeEditor* editor = tabs.findEditorByPath(path);
+    QVERIFY(editor);
+    QCOMPARE(editor->toPlainText().count(QStringLiteral("logMissing();")), 1);
+    QVERIFY(editor->toPlainText().contains(QStringLiteral("void secondHandler() {\n    if (!view()) {\n        logMissing();\n        return;\n    }")));
 }
 
 void TestWorkspaceTools::targetFilePolicyAllowsReadingTargetOutsideScopeAndBlocksOtherWrites() {

@@ -117,6 +117,88 @@ void computeDeliveredReadRange(const QString& fullResult,
     if (outVisibleEnd) *outVisibleEnd = lastVisible;
 }
 
+QString extractReportedShaFromPatchFailure(const QString& text) {
+    static const QRegularExpression shaRx(
+        QStringLiteral(R"((?:Actual|Current)\s+SHA256:\s*([0-9a-fA-F]{64}))"));
+    const QRegularExpressionMatch match = shaRx.match(text);
+    return match.hasMatch() ? match.captured(1).toLower() : QString();
+}
+
+bool isRecoverablePatchFailure(const AgentEvent& event) {
+    if (event.success || event.action != QStringLiteral("apply_patch")) return false;
+    if (event.result.contains(QStringLiteral("User rejected the proposed patch"), Qt::CaseInsensitive) ||
+        event.result.contains(QStringLiteral("read-only/plan-only"), Qt::CaseInsensitive) ||
+        event.result.contains(QStringLiteral("restricted to patching only"), Qt::CaseInsensitive) ||
+        event.result.contains(QStringLiteral("task limit of"), Qt::CaseInsensitive) ||
+        event.result.contains(QStringLiteral("Path is outside"), Qt::CaseInsensitive) ||
+        event.result.contains(QStringLiteral("File does not exist"), Qt::CaseInsensitive)) {
+        return false;
+    }
+    return true;
+}
+
+QString buildPatchRecoveryHint(const AgentContextState& state) {
+    if (state.events.isEmpty()) return {};
+    const AgentEvent& last = state.events.last();
+    if (!isRecoverablePatchFailure(last)) return {};
+
+    const QString rawPath = last.arguments.value(QStringLiteral("path")).toString().trimmed();
+    const QString pathLabel = rawPath.isEmpty() ? QStringLiteral("the target file") : rawPath;
+    const QString pathKey = normalizePathKey(rawPath);
+
+    int consecutiveFailuresOnFile = 0;
+    for (int i = state.events.size() - 1; i >= 0; --i) {
+        const AgentEvent& ev = state.events[i];
+        if (ev.action != QStringLiteral("apply_patch")) continue;
+        if (ev.success) break;
+        if (!isRecoverablePatchFailure(ev)) break;
+        const QString evKey = normalizePathKey(ev.arguments.value(QStringLiteral("path")).toString());
+        if (!pathKey.isEmpty() && !evKey.isEmpty() && evKey != pathKey) break;
+        ++consecutiveFailuresOnFile;
+    }
+
+    if (last.result.contains(QStringLiteral("SHA-256 mismatch"), Qt::CaseInsensitive)) {
+        return QStringLiteral(
+                   "PATCH RECOVERY: Your previous apply_patch on %1 failed only because expected_sha256 did not match. "
+                   "Use the exact Actual SHA256 shown above (also updated in KNOWN FILES) and retry apply_patch now without re-reading the file.")
+            .arg(pathLabel);
+    }
+
+    if (last.result.contains(QStringLiteral("occurs more than once"), Qt::CaseInsensitive)) {
+        return QStringLiteral(
+                   "PATCH RECOVERY: Your previous apply_patch on %1 matched multiple places. "
+                   "Add 2-3 unique surrounding lines from the intended match (or pass \"start_line\") and retry apply_patch.")
+            .arg(pathLabel);
+    }
+
+    if (consecutiveFailuresOnFile >= 2) {
+        if (last.result.contains(QStringLiteral("ACTUAL FILE TEXT"))) {
+            return QStringLiteral(
+                       "PATCH RECOVERY (attempt %1 on %2): Shrink old_text to the smallest unique 2-5 line snippet copied verbatim from ACTUAL FILE TEXT above (no 'N: ' prefixes) and keep the edit minimal. "
+                       "If ACTUAL FILE TEXT is not the location you meant to edit, use search_text or read_file once to verify the right lines before retrying.")
+                .arg(consecutiveFailuresOnFile)
+                .arg(pathLabel);
+        }
+        return QStringLiteral(
+                   "PATCH RECOVERY (attempt %1 on %2): Previous patches did not match. "
+                   "Use search_text or read_file once to confirm the exact lines, then retry apply_patch with a short 2-5 line verbatim old_text (no 'N: ' prefixes).")
+            .arg(consecutiveFailuresOnFile)
+            .arg(pathLabel);
+    }
+
+    if (last.result.contains(QStringLiteral("ACTUAL FILE TEXT"))) {
+        return QStringLiteral(
+                   "PATCH RECOVERY: The actual lines from %1 are already shown above in ACTUAL FILE TEXT (without 'N: ' prefixes). "
+                   "Do NOT call read_file for these lines; copy only the 3-6 lines you need verbatim into old_text and retry apply_patch now.")
+            .arg(pathLabel);
+    }
+
+    return QStringLiteral(
+               "PATCH RECOVERY: Your previous apply_patch on %1 was not applied. "
+               "Check the reason above, verify the target lines if needed, and retry apply_patch with a short 3-6 line verbatim old_text that differs from new_text.")
+        .arg(pathLabel);
+}
+
 struct KnownFileEntry {
     QString path;
     QString sha256;
@@ -136,7 +218,23 @@ QStringList buildKnownFilesLines(const AgentContextState& state,
 
     QMap<QString, KnownFileEntry> byKey;
     for (const AgentEvent& event : state.events) {
-        if (!event.success) continue;
+        if (!event.success) {
+            if (event.action == QStringLiteral("apply_patch")) {
+                const QString reportedSha = extractReportedShaFromPatchFailure(event.result);
+                const QString path = event.arguments.value(QStringLiteral("path")).toString().trimmed();
+                const QString key = normalizePathKey(path);
+                if (!reportedSha.isEmpty() && !key.isEmpty()) {
+                    KnownFileEntry& entry = byKey[key];
+                    if (entry.path.isEmpty()) entry.path = path;
+                    entry.lastStep = qMax(entry.lastStep, event.step);
+                    if (!entry.sha256.isEmpty() && entry.sha256.compare(reportedSha, Qt::CaseInsensitive) != 0) {
+                        entry.readRanges.clear();
+                    }
+                    entry.sha256 = reportedSha;
+                }
+            }
+            continue;
+        }
 
         if (event.action == QStringLiteral("read_file")) {
             const QStringList rows = event.result.split('\n');
@@ -289,10 +387,15 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
                                      (event.action == QStringLiteral("invalid_response") ||
                                       event.action == QStringLiteral("truncated_response") ||
                                       event.action == QStringLiteral("loop_warning"));
+        const bool isOlderFailedPatch = !event.success &&
+                                        event.action == QStringLiteral("apply_patch") &&
+                                        remaining >= 2;
         int resultLimit = remaining < 2 ? recentExcerptChars
                                         : (remaining < 6 ? mediumExcerptChars : oldEventLimit);
         if (isProtocolError && remaining >= 2) {
             resultLimit = qMin(resultLimit, 240);
+        } else if (isOlderFailedPatch) {
+            resultLimit = qMin(resultLimit, 420);
         }
         detailedLimits.append(resultLimit);
 
@@ -419,6 +522,11 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
         lines.append(QStringLiteral(
             "=== NEXT ACTION ===\nReturn exactly one valid JSON action now. Keep \"thought\" to one short sentence and always include \"action\". "
             "Preserve the pinned goal, do not re-read lines already visible in recent steps, follow callers/signals/state mutations across files, and do not add Markdown or commentary."));
+
+        const QString patchRecovery = buildPatchRecoveryHint(state);
+        if (!patchRecovery.isEmpty()) {
+            lines.append(patchRecovery);
+        }
 
         if (!state.hypothesisResetHint.trimmed().isEmpty()) {
             lines.append(QStringLiteral("HYPOTHESIS RESET: ") + state.hypothesisResetHint.trimmed());
