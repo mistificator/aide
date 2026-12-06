@@ -65,7 +65,8 @@ private slots:
     void onRecursiveProjectSummary(const QString& startDir = {});
     void onRebuildProjectSummary(const QString& subprojectRel = {});
     void onContinueProjectSummary(const QString& subprojectRel = {});
-    void onProjectCustomPrompt(const QString& initialPromptText = {});
+    void onProjectCustomPrompt(const QString& initialPromptText = {},
+                               const QStringList& initialSelectedSkills = {});
     void onGitReview();
     void onAgentStart(const QString& goal,
                       const QStringList& selectedSkills,

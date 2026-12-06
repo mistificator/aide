@@ -210,10 +210,25 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     m_maxChangedFilesSpin->setObjectName(QStringLiteral("maxChangedFilesSpin"));
     m_maxChangedFilesSpin->setRange(1, 20);
     executionForm->addRow(QStringLiteral("Maximum changed files:"), m_maxChangedFilesSpin);
-    m_skillCombo = new SkillSelectionComboBox(executionGroup);
+
+    auto* skillsFieldWidget = new QWidget(executionGroup);
+    auto* skillsFieldLay = new QVBoxLayout(skillsFieldWidget);
+    skillsFieldLay->setContentsMargins(0, 0, 0, 0);
+    skillsFieldLay->setSpacing(4);
+    m_skillCombo = new SkillSelectionComboBox(skillsFieldWidget);
     m_skillCombo->setSkills(skills);
     m_skillCombo->setSelectedSkillNames(selectedSkills);
-    executionForm->addRow(QStringLiteral("Optional skills:"), m_skillCombo);
+    m_missingSkillsWarningLabel = new QLabel(skillsFieldWidget);
+    m_missingSkillsWarningLabel->setObjectName(QStringLiteral("missingSkillsWarningLabel"));
+    m_missingSkillsWarningLabel->setWordWrap(true);
+    m_missingSkillsWarningLabel->setStyleSheet(
+        QStringLiteral("QLabel { color: #ffb86c; background-color: rgba(255, 184, 108, 28); "
+                       "border: 1px solid #ffb86c; border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
+    m_missingSkillsWarningLabel->setVisible(false);
+    skillsFieldLay->addWidget(m_skillCombo);
+    skillsFieldLay->addWidget(m_missingSkillsWarningLabel);
+    executionForm->addRow(QStringLiteral("Optional skills:"), skillsFieldWidget);
+
     layout->addWidget(executionGroup);
 
     layout->addWidget(new QLabel(QStringLiteral("Generated task preview (execution policy + pinned goal):"), page));
@@ -301,6 +316,7 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
 
     applyTemplateDefaults();
     updateAdvancedToggleLabel();
+    updateMissingSkillsWarning();
     updatePreview();
     m_goalEdit->setFocus();
 }
@@ -380,7 +396,24 @@ void AgentTaskWizard::setInitialRequest(const AgentTaskRequest& req, bool applyT
         m_skillCombo->setSelectedSkillNames(req.selectedSkills);
     }
     updateModeDependentUi();
+    updateMissingSkillsWarning();
     updatePreview();
+}
+
+QStringList AgentTaskWizard::missingSkillNames() const {
+    return m_skillCombo ? m_skillCombo->missingSkillNames() : QStringList();
+}
+
+void AgentTaskWizard::updateMissingSkillsWarning() {
+    if (!m_missingSkillsWarningLabel) return;
+    const QStringList missing = missingSkillNames();
+    if (missing.isEmpty()) {
+        m_missingSkillsWarningLabel->setVisible(false);
+        m_missingSkillsWarningLabel->clear();
+        return;
+    }
+    m_missingSkillsWarningLabel->setText(SkillRegistry::formatMissingSkillsWarning(missing));
+    m_missingSkillsWarningLabel->setVisible(true);
 }
 
 void AgentTaskWizard::onBrowseTargetFileClicked() {

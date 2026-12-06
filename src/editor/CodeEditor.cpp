@@ -29,11 +29,15 @@ bool showWrappedPromptDialog(QWidget* parent,
                              const QString& labelText,
                              const QString& initialText,
                              QString* outText,
+                             bool showSkillSelector = false,
                              const QVector<SkillDefinition>& availableSkills = {},
-                             QStringList* outSelectedSkillNames = nullptr) {
+                             const QStringList& initialSelectedSkills = {},
+                             QStringList* outSelectedSkillNames = nullptr,
+                             QStringList* outMissingSkillNames = nullptr) {
     QDialog dlg(parent);
+    dlg.setObjectName(QStringLiteral("customPromptDialog"));
     dlg.setWindowTitle(windowTitle);
-    dlg.resize(620, 320);
+    dlg.resize(620, showSkillSelector ? 360 : 320);
 
     auto* lay = new QVBoxLayout(&dlg);
     lay->setContentsMargins(10, 10, 10, 10);
@@ -44,13 +48,29 @@ bool showWrappedPromptDialog(QWidget* parent,
     lay->addWidget(lbl);
 
     SkillSelectionComboBox* skillsCombo = nullptr;
-    if (!availableSkills.isEmpty()) {
+    QStringList missingSkills;
+    if (showSkillSelector) {
         auto* skillsRow = new QHBoxLayout();
-        skillsRow->addWidget(new QLabel("Skills (optional):", &dlg));
+        skillsRow->addWidget(new QLabel(QStringLiteral("Skills (optional):"), &dlg));
         skillsCombo = new SkillSelectionComboBox(&dlg);
+        skillsCombo->setObjectName(QStringLiteral("customPromptSkillCombo"));
         skillsCombo->setSkills(availableSkills);
+        if (!initialSelectedSkills.isEmpty()) {
+            skillsCombo->setSelectedSkillNames(initialSelectedSkills);
+        }
         skillsRow->addWidget(skillsCombo, 1);
         lay->addLayout(skillsRow);
+
+        missingSkills = skillsCombo->missingSkillNames();
+        if (!missingSkills.isEmpty()) {
+            auto* warningLabel = new QLabel(SkillRegistry::formatMissingSkillsWarning(missingSkills), &dlg);
+            warningLabel->setObjectName(QStringLiteral("missingSkillsWarningLabel"));
+            warningLabel->setWordWrap(true);
+            warningLabel->setStyleSheet(
+                QStringLiteral("QLabel { color: #ffb86c; background-color: rgba(255, 184, 108, 28); "
+                               "border: 1px solid #ffb86c; border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
+            lay->addWidget(warningLabel);
+        }
     }
 
     auto* edit = new QPlainTextEdit(&dlg);
@@ -83,6 +103,9 @@ bool showWrappedPromptDialog(QWidget* parent,
     }
     if (outSelectedSkillNames) {
         *outSelectedSkillNames = skillsCombo ? skillsCombo->selectedSkillNames() : QStringList();
+    }
+    if (outMissingSkillNames) {
+        *outMissingSkillNames = missingSkills;
     }
     return true;
 }
@@ -393,7 +416,8 @@ void CodeEditor::triggerAiAction(AiEditAction action) {
     emit aiActionRequested(this, action, targetText, {}, {});
 }
 
-void CodeEditor::triggerCustomPromptWithText(const QString& initialPromptText) {
+void CodeEditor::triggerCustomPromptWithText(const QString& initialPromptText,
+                                             const QStringList& initialSelectedSkills) {
     if (m_isAiBusy) return;
 
     QTextCursor c = textCursor();
@@ -407,19 +431,26 @@ void CodeEditor::triggerCustomPromptWithText(const QString& initialPromptText) {
 
     QString customInst;
     QStringList selectedSkillNames;
+    QStringList missingSkillNames;
     if (!showWrappedPromptDialog(this,
-                                 "AI Custom Prompt (Document)",
+                                 QStringLiteral("AI Custom Prompt (Document)"),
                                  labelText,
                                  initialPromptText,
                                  &customInst,
+                                 true,
                                  m_availableSkills,
-                                 &selectedSkillNames) ||
+                                 initialSelectedSkills,
+                                 &selectedSkillNames,
+                                 &missingSkillNames) ||
         customInst.isEmpty()) {
         return;
     }
 
-    // Сохраняет промпт и автоматически поднимает его в глобальной истории по SHA-256
+    // Сохраняем промпт и выбранные скилы в глобальной истории по SHA-256 (не затирая Advanced-поля,
+    // и не удаляя временно отсутствующие проектные скилы, если выборка пуста лишь из-за их отсутствия).
     ConfigManager::instance().setLastCustomPrompt(customInst);
+    const bool overwriteSkillsWhenEmpty = missingSkillNames.isEmpty();
+    ConfigManager::instance().addPromptToHistoryWithSkills(customInst, selectedSkillNames, overwriteSkillsWhenEmpty);
 
     QString targetText = hasSel ? c.selectedText().replace(QChar(0x2029), '\n') : toPlainText();
     emit aiActionRequested(this, AiEditAction::CustomPrompt, targetText, customInst, selectedSkillNames);

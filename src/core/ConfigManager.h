@@ -121,8 +121,10 @@ struct PromptHistoryItem {
     bool pinned = false;
     QDateTime updatedAt;
     PromptHistoryAdvancedFields advanced;
+    QStringList selectedSkills;
 
     bool hasAdvancedFields() const { return !advanced.isEmpty(); }
+    bool hasSelectedSkills() const { return !selectedSkills.isEmpty(); }
 };
 
 struct FileTypeRule {
@@ -174,9 +176,18 @@ public:
     void addPromptToHistory(const QString& promptText,
                             const PromptHistoryAdvancedFields& advanced,
                             bool overwriteWhenEmpty = false);
+    void addPromptToHistory(const QString& promptText,
+                            const PromptHistoryAdvancedFields& advanced,
+                            const QStringList& selectedSkills,
+                            bool overwriteAdvancedWhenEmpty = false,
+                            bool overwriteSkillsWhenEmpty = false);
+    void addPromptToHistoryWithSkills(const QString& promptText,
+                                      const QStringList& selectedSkills,
+                                      bool overwriteSkillsWhenEmpty = true);
     int promptHistoryLimit() const { return m_aiBehavior.promptHistoryLimit; }
     void setPromptHistoryLimit(int limit);
     static QString computePromptHash(const QString& promptText);
+    static QStringList normalizeSkillNames(const QStringList& skills);
 
     void invalidateSyntaxExtensionsCache();
     QStringList extensionsFromLoadedSyntaxes() const;

@@ -73,6 +73,19 @@ QString ConfigManager::computePromptHash(const QString& promptText) {
     return QString::fromLatin1(QCryptographicHash::hash(norm, QCryptographicHash::Sha256).toHex());
 }
 
+QStringList ConfigManager::normalizeSkillNames(const QStringList& skills) {
+    QStringList normalized;
+    QSet<QString> seen;
+    for (const QString& raw : skills) {
+        const QString clean = raw.trimmed();
+        const QString key = clean.toLower();
+        if (key.isEmpty() || seen.contains(key)) continue;
+        seen.insert(key);
+        normalized.append(clean);
+    }
+    return normalized;
+}
+
 QVector<AiConnectionConfig> ConfigManager::defaultAiProfiles() {
     AiConnectionConfig ollamaLocal;
     ollamaLocal.profileName = "Ollama (Offline)";
@@ -308,6 +321,7 @@ void ConfigManager::setPromptHistory(const QVector<PromptHistoryItem>& items) {
         it.text = it.text.trimmed();
         if (it.text.isEmpty()) continue;
         it.advanced = it.advanced.trimmed();
+        it.selectedSkills = normalizeSkillNames(it.selectedSkills);
         it.sha256 = computePromptHash(it.text);
         if (seenHashes.contains(it.sha256)) continue;
         seenHashes.insert(it.sha256);
@@ -321,16 +335,31 @@ void ConfigManager::setPromptHistory(const QVector<PromptHistoryItem>& items) {
 }
 
 void ConfigManager::addPromptToHistory(const QString& promptText) {
-    addPromptToHistory(promptText, {}, false);
+    addPromptToHistory(promptText, PromptHistoryAdvancedFields{}, QStringList{}, false, false);
 }
 
 void ConfigManager::addPromptToHistory(const QString& promptText,
                                        const PromptHistoryAdvancedFields& advanced,
                                        bool overwriteWhenEmpty) {
+    addPromptToHistory(promptText, advanced, QStringList{}, overwriteWhenEmpty, false);
+}
+
+void ConfigManager::addPromptToHistoryWithSkills(const QString& promptText,
+                                                 const QStringList& selectedSkills,
+                                                 bool overwriteSkillsWhenEmpty) {
+    addPromptToHistory(promptText, PromptHistoryAdvancedFields{}, selectedSkills, false, overwriteSkillsWhenEmpty);
+}
+
+void ConfigManager::addPromptToHistory(const QString& promptText,
+                                       const PromptHistoryAdvancedFields& advanced,
+                                       const QStringList& selectedSkills,
+                                       bool overwriteAdvancedWhenEmpty,
+                                       bool overwriteSkillsWhenEmpty) {
     const QString clean = promptText.trimmed();
     if (clean.isEmpty()) return;
 
     const PromptHistoryAdvancedFields cleanAdv = advanced.trimmed();
+    const QStringList cleanSkills = normalizeSkillNames(selectedSkills);
     const QString hash = computePromptHash(clean);
     const QDateTime now = QDateTime::currentDateTimeUtc();
 
@@ -351,8 +380,11 @@ void ConfigManager::addPromptToHistory(const QString& promptText,
         PromptHistoryItem item = m_promptHistory.takeAt(existingIdx);
         item.text = clean;
         item.updatedAt = now;
-        if (!cleanAdv.isEmpty() || overwriteWhenEmpty) {
+        if (!cleanAdv.isEmpty() || overwriteAdvancedWhenEmpty) {
             item.advanced = cleanAdv;
+        }
+        if (!cleanSkills.isEmpty() || overwriteSkillsWhenEmpty) {
+            item.selectedSkills = cleanSkills;
         }
         if (item.pinned) {
             m_promptHistory.prepend(item);
@@ -370,6 +402,7 @@ void ConfigManager::addPromptToHistory(const QString& promptText,
         item.pinned = false;
         item.updatedAt = now;
         item.advanced = cleanAdv;
+        item.selectedSkills = cleanSkills;
         m_promptHistory.insert(firstUnpinnedIdx, item);
     }
 
@@ -577,6 +610,14 @@ void ConfigManager::loadConfig() {
                     item.advanced.actualResult = advObj["actualResult"].toString().trimmed();
                     item.advanced.acceptanceCriteria = advObj["acceptanceCriteria"].toString().trimmed();
                     item.advanced.constraints = advObj["constraints"].toString().trimmed();
+                }
+                if (po.contains("skills") && po["skills"].isArray()) {
+                    QStringList loadedSkills;
+                    for (const auto& sv : po["skills"].toArray()) {
+                        const QString s = sv.toString().trimmed();
+                        if (!s.isEmpty()) loadedSkills.append(s);
+                    }
+                    item.selectedSkills = normalizeSkillNames(loadedSkills);
                 }
                 m_promptHistory.append(item);
             }
@@ -854,6 +895,14 @@ void ConfigManager::saveConfig() {
             if (!adv.acceptanceCriteria.isEmpty()) advObj["acceptanceCriteria"] = adv.acceptanceCriteria;
             if (!adv.constraints.isEmpty()) advObj["constraints"] = adv.constraints;
             entryObj["advanced"] = advObj;
+        }
+        const QStringList normSkills = normalizeSkillNames(item.selectedSkills);
+        if (!normSkills.isEmpty()) {
+            QJsonArray skillsArr;
+            for (const QString& skillName : normSkills) {
+                skillsArr.append(skillName);
+            }
+            entryObj["skills"] = skillsArr;
         }
         historyArr.append(entryObj);
     }

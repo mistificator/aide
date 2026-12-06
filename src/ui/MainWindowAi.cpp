@@ -1022,6 +1022,7 @@ void MainWindow::onAgentStart(const QString& goal,
                               const QString& initialScope,
                               const QString& initialTargetFile) {
     if (!m_projectMgr->hasOpenProject() || m_agentSession->isRunning()) return;
+    m_skillRegistry->refresh();
     m_agentDock->show();
     m_agentDock->raise();
 
@@ -1077,8 +1078,14 @@ void MainWindow::onAgentStart(const QString& goal,
         }
     }
 
+    const bool overwriteSkillsWhenEmpty = wizard.missingSkillNames().isEmpty();
     ConfigManager::instance().setLastCustomPrompt(wizard.goalText());
-    ConfigManager::instance().addPromptToHistory(wizard.goalText(), wizard.advancedFields(), true);
+    ConfigManager::instance().addPromptToHistory(
+        wizard.goalText(),
+        wizard.advancedFields(),
+        request.selectedSkills,
+        true,
+        overwriteSkillsWhenEmpty);
     m_agentDock->clearSessionView();
     m_agentSession->start(request, m_skillRegistry->buildContext(request.selectedSkills));
 
@@ -1212,7 +1219,8 @@ void MainWindow::onGitReview() {
                                  : QStringLiteral("Git review queued."), 5000);
 }
 
-void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
+void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
+                                       const QStringList& initialSelectedSkills) {
     if (!m_projectMgr->hasOpenProject()) {
         QMessageBox::information(this, "Custom Prompt for Project",
                                  "Please open a project folder first (File -> Open Folder / Project...).");
@@ -1260,9 +1268,24 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
     auto* skillsRow = new QHBoxLayout();
     skillsRow->addWidget(new QLabel("Skills (optional):", &dlg));
     auto* skillCombo = new SkillSelectionComboBox(&dlg);
+    skillCombo->setObjectName(QStringLiteral("projectCustomPromptSkillCombo"));
     skillCombo->setSkills(m_skillRegistry->skills());
+    if (!initialSelectedSkills.isEmpty()) {
+        skillCombo->setSelectedSkillNames(initialSelectedSkills);
+    }
     skillsRow->addWidget(skillCombo, 1);
     lay->addLayout(skillsRow);
+
+    const QStringList missingSkills = skillCombo->missingSkillNames();
+    if (!missingSkills.isEmpty()) {
+        auto* warningLabel = new QLabel(SkillRegistry::formatMissingSkillsWarning(missingSkills), &dlg);
+        warningLabel->setObjectName(QStringLiteral("missingSkillsWarningLabel"));
+        warningLabel->setWordWrap(true);
+        warningLabel->setStyleSheet(
+            QStringLiteral("QLabel { color: #ffb86c; background-color: rgba(255, 184, 108, 28); "
+                           "border: 1px solid #ffb86c; border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
+        lay->addWidget(warningLabel);
+    }
 
     auto* split = new QSplitter(Qt::Vertical, &dlg);
     split->setChildrenCollapsible(false);
@@ -1401,6 +1424,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
 
     QString finalCustomInst;
     QString finalFullUserPrompt;
+    QStringList finalSelectedSkills;
     int finalMaxOutputTokens = ConfigManager::instance().aiConfig().maxOutputCodeTokens;
     int finalContextWindow = ConfigManager::instance().aiConfig().contextWindow;
 
@@ -1446,6 +1470,8 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
             if (ans == QMessageBox::No) return;
         }
 
+        updateSystemPrompt();
+
         QString fullUserPrompt = customInst;
         if (!mdSuffix.trimmed().isEmpty()) {
             fullUserPrompt += "\n\n" + mdSuffix.trimmed();
@@ -1478,6 +1504,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
 
         finalCustomInst = customInst;
         finalFullUserPrompt = fullUserPrompt;
+        finalSelectedSkills = skillCombo->selectedSkillNames();
         finalMaxOutputTokens = maxTokens;
         finalContextWindow = ctxWindow;
         dlg.accept();
@@ -1487,7 +1514,10 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
 
     if (dlg.exec() != QDialog::Accepted) return;
 
+    const bool overwriteSkillsWhenEmpty = missingSkills.isEmpty();
     ConfigManager::instance().setLastCustomPrompt(finalCustomInst);
+    ConfigManager::instance().addPromptToHistoryWithSkills(
+        finalCustomInst, finalSelectedSkills, overwriteSkillsWhenEmpty);
 
     const auto& cfg = ConfigManager::instance().aiConfig();
 

@@ -35,10 +35,12 @@ public:
     AgentTaskRequest request() const;
     QString goalText() const;
     PromptHistoryAdvancedFields advancedFields() const;
+    QStringList missingSkillNames() const;
 
 private:
     void applyTemplateDefaults();
     void updateModeDependentUi();
+    void updateMissingSkillsWarning();
     void updatePreview();
     void updateAdvancedToggleLabel();
     void onBrowseTargetFileClicked();
@@ -64,6 +66,7 @@ private:
     QSpinBox* m_maxStepsSpin = nullptr;
     QSpinBox* m_maxChangedFilesSpin = nullptr;
     SkillSelectionComboBox* m_skillCombo = nullptr;
+    QLabel* m_missingSkillsWarningLabel = nullptr;
     QPlainTextEdit* m_previewEdit = nullptr;
     QString m_activeFileRel;
     QString m_projectRootPath;

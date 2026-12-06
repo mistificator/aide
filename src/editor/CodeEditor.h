@@ -42,9 +42,11 @@ public:
     void setProjectMode(ProjectMode mode) { m_projectMode = mode; }
     ProjectMode projectMode() const { return m_projectMode; }
     void setAvailableSkills(const QVector<SkillDefinition>& skills) { m_availableSkills = skills; }
+    const QVector<SkillDefinition>& availableSkills() const { return m_availableSkills; }
 
     void triggerAiAction(AiEditAction action);
-    void triggerCustomPromptWithText(const QString& initialPromptText);
+    void triggerCustomPromptWithText(const QString& initialPromptText,
+                                     const QStringList& initialSelectedSkills = {});
     void triggerContinueAiGeneration();
     void triggerFollowUpAiPrompt();
 

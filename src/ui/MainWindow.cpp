@@ -593,7 +593,11 @@ void MainWindow::setupMenus() {
         AppIcon::actionIcon(AppIcon::ActionIcon::FileCustomPrompt),
         "Custom Prompt...",
         this,
-        [this]() { if (auto* e = m_tabWidget->currentEditor()) e->triggerAiAction(AiEditAction::CustomPrompt); });
+        [this]() {
+            m_skillRegistry->refresh();
+            m_tabWidget->setAvailableSkills(m_skillRegistry->skills());
+            if (auto* e = m_tabWidget->currentEditor()) e->triggerAiAction(AiEditAction::CustomPrompt);
+        });
     m_actFileCustomPrompt->setToolTip("File Custom Prompt...");
 
     m_actFileAiContinueGen = currentFileMenu->addAction(
@@ -742,10 +746,14 @@ void MainWindow::setupMenus() {
 }
 
 void MainWindow::setupConnections() {
-    connect(m_skillRegistry, &SkillRegistry::skillsChanged, this, [this]() {
-        m_tabWidget->setAvailableSkills(m_skillRegistry->skills());
-    });
-    m_tabWidget->setAvailableSkills(m_skillRegistry->skills());
+    auto syncSkillsToUi = [this]() {
+        const auto& skills = m_skillRegistry->skills();
+        m_tabWidget->setAvailableSkills(skills);
+        if (m_promptHistoryDock) m_promptHistoryDock->setAvailableSkills(skills);
+    };
+    connect(m_skillRegistry, &SkillRegistry::skillsChanged, this, syncSkillsToUi);
+    syncSkillsToUi();
+
     connect(m_projectMgr, &ProjectManager::projectLoaded, m_skillRegistry, &SkillRegistry::setProjectRootPath);
     connect(m_agentDock, &AgentDock::startRequested, this, [this]() { onAgentStart({}, {}); });
     connect(m_agentDock, &AgentDock::resumeRequested, this, &MainWindow::onAgentResume);
@@ -917,19 +925,23 @@ void MainWindow::setupConnections() {
     connect(m_summaryWorker, &SummaryWorker::summaryStreamingReset,
             m_inspectorDock, &ContextInspectorDock::resetLiveSummary);
 
-    connect(m_promptHistoryDock, &PromptHistoryDock::usePromptRequested, this, [this](const QString& promptText) {
-        CodeEditor* ed = m_tabWidget->currentEditor();
-        if (!ed) {
-            ed = m_tabWidget->newDocument();
-            updateCentralViewState();
-        }
-        if (ed) {
-            ed->triggerCustomPromptWithText(promptText);
-        }
-    });
-    connect(m_promptHistoryDock, &PromptHistoryDock::useProjectPromptRequested, this, [this](const QString& promptText) {
-        onProjectCustomPrompt(promptText);
-    });
+    connect(m_promptHistoryDock, &PromptHistoryDock::usePromptHistoryItemRequested, this,
+            [this](const PromptHistoryItem& item) {
+                m_skillRegistry->refresh();
+                m_tabWidget->setAvailableSkills(m_skillRegistry->skills());
+                CodeEditor* ed = m_tabWidget->currentEditor();
+                if (!ed) {
+                    ed = m_tabWidget->newDocument();
+                    updateCentralViewState();
+                }
+                if (ed) {
+                    ed->triggerCustomPromptWithText(item.text, item.selectedSkills);
+                }
+            });
+    connect(m_promptHistoryDock, &PromptHistoryDock::useProjectHistoryItemRequested, this,
+            [this](const PromptHistoryItem& item) {
+                onProjectCustomPrompt(item.text, item.selectedSkills);
+            });
     connect(m_promptHistoryDock, &PromptHistoryDock::useAgentHistoryItemRequested, this,
             [this](const PromptHistoryItem& item) {
                 if (!m_projectMgr->hasOpenProject()) {
@@ -937,7 +949,7 @@ void MainWindow::setupConnections() {
                                              QStringLiteral("Please open a project folder first to start an agent task."));
                     return;
                 }
-                onAgentStart(item.text, {}, item.advanced);
+                onAgentStart(item.text, item.selectedSkills, item.advanced);
             });
 
     connect(m_projectFilterCombo, &QComboBox::currentIndexChanged, this, [this](int idx) {

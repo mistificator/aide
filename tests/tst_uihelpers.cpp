@@ -1,4 +1,5 @@
 #include <QtTest>
+#include <QAbstractItemView>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDateTime>
@@ -13,6 +14,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScopeGuard>
 #include <QScrollBar>
 #include <QSpinBox>
 #include <QStandardItemModel>
@@ -44,6 +46,7 @@ private slots:
     void initTestCase();
     void markdownRenderingEscapesAndFormats();
     void skillSelectionAndRefresh();
+    void skillComboOpensOnFirstClickAndTogglesByMouse();
     void wizardBuildsCompleteRequest();
     void wizardSupportsCollectAndPatchTargetFileMode();
     void agentWizardHasDistinctIcon();
@@ -51,6 +54,7 @@ private slots:
     void agentDockShowsProgressAndFormattedTrace();
     void agentGoalCanBeFilledFromHistory();
     void promptHistoryPersistsAdvancedFieldsAndIgnoresForNonAgent();
+    void promptHistoryPersistsSkillsAndWarnsMissing();
     void promptResultEmitsRawMarkdownForNewAgentTask();
     void agentDockSessionsButtonAndSessionBrowserDialog();
     void diffViewerShowsBeforeAndAfter();
@@ -100,24 +104,36 @@ void TestUiHelpers::skillSelectionAndRefresh() {
     SkillSelectionComboBox combo;
     QVERIFY(!combo.isEnabled());
     QCOMPARE(combo.lineEdit()->text(), QStringLiteral("No skills found"));
+
+    const QString alphaName = QStringLiteral("test-alpha-coding-skill");
+    const QString betaName = QStringLiteral("test-beta-review-skill");
+    const QString unknownName = QStringLiteral("test-unknown-missing-skill");
+
     SkillDefinition alpha;
-    alpha.name = QStringLiteral("alpha");
-    alpha.description = QStringLiteral("Alpha");
+    alpha.name = alphaName;
+    alpha.description = QStringLiteral("Alpha test skill");
     alpha.scope = SkillScope::User;
     SkillDefinition beta;
-    beta.name = QStringLiteral("beta");
-    beta.description = QStringLiteral("Beta");
+    beta.name = betaName;
+    beta.description = QStringLiteral("Beta test skill");
     beta.scope = SkillScope::Project;
+
     QSignalSpy changed(&combo, &SkillSelectionComboBox::selectionChanged);
     combo.setSkills({alpha, beta});
-    combo.setSelectedSkillNames({QStringLiteral("alpha"), QStringLiteral("unknown")});
-    QCOMPARE(combo.selectedSkillNames(), QStringList{QStringLiteral("alpha")});
-    QCOMPARE(combo.lineEdit()->text(), QStringLiteral("alpha"));
+    combo.setSelectedSkillNames({alphaName, unknownName});
+    QCOMPARE(combo.selectedSkillNames(), QStringList{alphaName});
+    QCOMPARE(combo.missingSkillNames(), QStringList{unknownName});
+    QCOMPARE(combo.lineEdit()->text(), alphaName);
+    QVERIFY(combo.toolTip().contains(unknownName));
+
     combo.setSkills({beta, alpha});
-    QCOMPARE(combo.selectedSkillNames(), QStringList{QStringLiteral("alpha")});
-    QVERIFY(combo.toolTip().contains(QStringLiteral("alpha")));
-    combo.setSelectedSkillNames({QStringLiteral("alpha"), QStringLiteral("beta")});
+    QCOMPARE(combo.selectedSkillNames(), QStringList{alphaName});
+    QVERIFY(combo.toolTip().contains(alphaName));
+
+    combo.setSelectedSkillNames({alphaName, betaName});
+    QVERIFY(combo.missingSkillNames().isEmpty());
     QCOMPARE(combo.lineEdit()->text(), QStringLiteral("2 skills selected"));
+
     combo.setSelectedSkillNames({});
     QCOMPARE(combo.lineEdit()->text(), QStringLiteral("No skills selected"));
     QVERIFY(changed.size() >= 2);
@@ -125,18 +141,83 @@ void TestUiHelpers::skillSelectionAndRefresh() {
     QVERIFY(!combo.isEnabled());
 }
 
+void TestUiHelpers::skillComboOpensOnFirstClickAndTogglesByMouse() {
+    SkillSelectionComboBox combo;
+    const QString firstSkillName = QStringLiteral("test-mouse-first-skill");
+    const QString secondSkillName = QStringLiteral("test-mouse-second-skill");
+
+    SkillDefinition first;
+    first.name = firstSkillName;
+    first.description = QStringLiteral("First clickable skill");
+    first.scope = SkillScope::User;
+
+    SkillDefinition second;
+    second.name = secondSkillName;
+    second.description = QStringLiteral("Second clickable skill");
+    second.scope = SkillScope::Project;
+
+    combo.setSkills({first, second});
+    combo.resize(280, 32);
+    combo.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&combo));
+    QCoreApplication::processEvents();
+
+    // 1. Clicking lineEdit opens the dropdown popup on the very first click
+    QVERIFY(!combo.view()->isVisible());
+    QTest::mouseClick(combo.lineEdit(), Qt::LeftButton, Qt::NoModifier, combo.lineEdit()->rect().center());
+    QCoreApplication::processEvents();
+    QVERIFY(combo.view()->isVisible());
+
+    // 2. Clicking row 0 with the mouse checks it and keeps the popup open
+    QWidget* vp = combo.view()->viewport();
+    QVERIFY(vp);
+    const QRect row0Rect = combo.view()->visualRect(combo.model()->index(0, 0));
+    const QRect row1Rect = combo.view()->visualRect(combo.model()->index(1, 0));
+    QVERIFY(row0Rect.isValid() && row1Rect.isValid());
+
+    QTest::mouseClick(vp, Qt::LeftButton, Qt::NoModifier, row0Rect.center());
+    QCoreApplication::processEvents();
+    QCOMPARE(combo.selectedSkillNames(), QStringList{firstSkillName});
+    QCOMPARE(combo.lineEdit()->text(), firstSkillName);
+    QVERIFY(combo.view()->isVisible());
+
+    // 3. Clicking row 1 checks it too without closing the popup
+    QTest::mouseClick(vp, Qt::LeftButton, Qt::NoModifier, row1Rect.center());
+    QCoreApplication::processEvents();
+    QCOMPARE(combo.selectedSkillNames(), (QStringList{firstSkillName, secondSkillName}));
+    QCOMPARE(combo.lineEdit()->text(), QStringLiteral("2 skills selected"));
+    QVERIFY(combo.view()->isVisible());
+
+    // 4. Clicking row 0 again unchecks it
+    QTest::mouseClick(vp, Qt::LeftButton, Qt::NoModifier, row0Rect.center());
+    QCoreApplication::processEvents();
+    QCOMPARE(combo.selectedSkillNames(), QStringList{secondSkillName});
+    QVERIFY(combo.view()->isVisible());
+
+    // 5. Space key still toggles the current row, Escape closes the popup
+    combo.view()->setCurrentIndex(combo.model()->index(0, 0));
+    QTest::keyClick(combo.view(), Qt::Key_Space);
+    QCoreApplication::processEvents();
+    QCOMPARE(combo.selectedSkillNames(), (QStringList{firstSkillName, secondSkillName}));
+
+    QTest::keyClick(combo.view(), Qt::Key_Escape);
+    QCoreApplication::processEvents();
+    QVERIFY(!combo.view()->isVisible());
+}
+
 void TestUiHelpers::wizardBuildsCompleteRequest() {
     ConfigManager::instance().setLastAgentTaskType({});
+    const QString skillName = QStringLiteral("test-testing-guidance-skill");
     SkillDefinition skill;
-    skill.name = QStringLiteral("testing");
+    skill.name = skillName;
     skill.description = QStringLiteral("Test guidance");
     AgentTaskWizard wizard(QStringLiteral("Initial goal"), QStringLiteral("src/main.cpp"),
-                           {QStringLiteral("testing")}, {skill});
+                           {skillName}, {skill});
     AgentTaskRequest initial = wizard.request();
     QCOMPARE(initial.taskType, QStringLiteral("explore"));
     QCOMPARE(initial.accessMode, AgentTaskAccessMode::ReadOnly);
     QCOMPARE(initial.maxChangedFiles, 0);
-    QCOMPARE(initial.selectedSkills, QStringList{QStringLiteral("testing")});
+    QCOMPARE(initial.selectedSkills, QStringList{skillName});
     QVERIFY(initial.goal.contains(QStringLiteral("Initial goal")));
 
     auto* advancedToggle = wizard.findChild<QToolButton*>(QStringLiteral("advancedDetailsToggle"));
@@ -199,7 +280,7 @@ void TestUiHelpers::wizardBuildsCompleteRequest() {
     QCOMPARE(result.maxChangedFiles, 2);
     QCOMPARE(result.scope, QStringLiteral("src/core"));
     QCOMPARE(result.activeFileRel, QStringLiteral("src/main.cpp"));
-    QCOMPARE(result.selectedSkills, QStringList{QStringLiteral("testing")});
+    QCOMPARE(result.selectedSkills, QStringList{skillName});
     for (const QString& expectedText : {QStringLiteral("Fix incorrect return value"), QStringLiteral("Returns zero"),
                                         QStringLiteral("Returns one"), QStringLiteral("Existing API unchanged"),
                                         QStringLiteral("No broad refactor"), QStringLiteral("src/core")}) {
@@ -474,6 +555,121 @@ void TestUiHelpers::promptHistoryPersistsAdvancedFieldsAndIgnoresForNonAgent() {
              QStringLiteral("Zero crashes on reload or reset"));
 
     cfg.setPromptHistory({});
+}
+
+void TestUiHelpers::promptHistoryPersistsSkillsAndWarnsMissing() {
+    auto& cfg = ConfigManager::instance();
+    const auto historyGuard = qScopeGuard([&cfg]() {
+        cfg.setPromptHistory({});
+    });
+    cfg.setPromptHistory({});
+
+    const QString availableSkillName = QStringLiteral("test-history-available-skill");
+    const QString missingSkillName = QStringLiteral("test-history-missing-project-skill");
+    const QString promptText = QStringLiteral("Review architecture and edge cases");
+
+    PromptHistoryAdvancedFields adv;
+    adv.expectedResult = QStringLiteral("Clear list of risks");
+
+    cfg.addPromptToHistory(promptText, adv, {availableSkillName, missingSkillName}, true, true);
+
+    // Reload from disk to verify JSON persistence of saved skills
+    cfg.loadConfig();
+    QCOMPARE(cfg.promptHistory().size(), 1);
+    QVERIFY(cfg.promptHistory().first().hasSelectedSkills());
+    QCOMPARE(cfg.promptHistory().first().selectedSkills, (QStringList{availableSkillName, missingSkillName}));
+
+    // Plain addPromptToHistory(text) must preserve both advanced fields and selectedSkills
+    cfg.addPromptToHistory(promptText);
+    QCOMPARE(cfg.promptHistory().first().advanced, adv);
+    QCOMPARE(cfg.promptHistory().first().selectedSkills, (QStringList{availableSkillName, missingSkillName}));
+
+    SkillDefinition availableSkill;
+    availableSkill.name = availableSkillName;
+    availableSkill.description = QStringLiteral("Available test skill");
+    availableSkill.scope = SkillScope::User;
+
+    PromptHistoryDock history;
+    history.setAvailableSkills({availableSkill});
+
+    auto* list = history.findChild<QListWidget*>();
+    auto* warningLbl = history.findChild<QLabel*>(QStringLiteral("historyMissingSkillsWarningLabel"));
+    auto* dropMissingBtn = history.findChild<QPushButton*>(QStringLiteral("historyDropMissingSkillsButton"));
+    QVERIFY(list && warningLbl && dropMissingBtn);
+    QCOMPARE(list->count(), 1);
+    QVERIFY(list->item(0)->text().contains(QStringLiteral("[SKILLS] ")));
+    QVERIFY(list->item(0)->toolTip().contains(QStringLiteral("[Saved Skills]")));
+    QVERIFY(list->item(0)->toolTip().contains(availableSkillName));
+    QVERIFY(!warningLbl->isHidden());
+    QVERIFY(warningLbl->text().contains(missingSkillName));
+
+    // Searching by saved skill name finds the prompt entry
+    auto* searchEdit = history.findChild<QLineEdit*>();
+    QVERIFY(searchEdit);
+    searchEdit->setText(missingSkillName);
+    QCOMPARE(list->count(), 1);
+    searchEdit->clear();
+
+    // All three launch buttons emit PromptHistoryItem with saved skills
+    PromptHistoryItem capturedDoc;
+    PromptHistoryItem capturedProj;
+    PromptHistoryItem capturedAgent;
+    int docCount = 0;
+    int projCount = 0;
+    int agentCount = 0;
+    connect(&history, &PromptHistoryDock::usePromptHistoryItemRequested, this, [&](const PromptHistoryItem& it) {
+        capturedDoc = it;
+        ++docCount;
+    });
+    connect(&history, &PromptHistoryDock::useProjectHistoryItemRequested, this, [&](const PromptHistoryItem& it) {
+        capturedProj = it;
+        ++projCount;
+    });
+    connect(&history, &PromptHistoryDock::useAgentHistoryItemRequested, this, [&](const PromptHistoryItem& it) {
+        capturedAgent = it;
+        ++agentCount;
+    });
+
+    QPushButton* docBtn = nullptr;
+    QPushButton* projBtn = nullptr;
+    QPushButton* saveBtn = nullptr;
+    for (QPushButton* btn : history.findChildren<QPushButton*>()) {
+        if (btn->text() == QStringLiteral("Doc Prompt...")) docBtn = btn;
+        else if (btn->text() == QStringLiteral("Project...")) projBtn = btn;
+        else if (btn->text() == QStringLiteral("Save Changes")) saveBtn = btn;
+    }
+    auto* agentBtn = history.findChild<QPushButton*>(QStringLiteral("useAgentPromptButton"));
+    QVERIFY(docBtn && projBtn && agentBtn && saveBtn);
+
+    docBtn->click();
+    QCOMPARE(docCount, 1);
+    QCOMPARE(capturedDoc.selectedSkills, (QStringList{availableSkillName, missingSkillName}));
+
+    projBtn->click();
+    QCOMPARE(projCount, 1);
+    QCOMPARE(capturedProj.selectedSkills, (QStringList{availableSkillName, missingSkillName}));
+
+    agentBtn->click();
+    QCOMPARE(agentCount, 1);
+    QCOMPARE(capturedAgent.selectedSkills, (QStringList{availableSkillName, missingSkillName}));
+    QCOMPARE(capturedAgent.advanced, adv);
+
+    // AgentTaskWizard displays an inline warning for the missing skill while pre-selecting available ones
+    AgentTaskWizard wizard(capturedAgent.text, QStringLiteral("src/main.cpp"),
+                           capturedAgent.selectedSkills, {availableSkill});
+    auto* wizWarning = wizard.findChild<QLabel*>(QStringLiteral("missingSkillsWarningLabel"));
+    QVERIFY(wizWarning);
+    QVERIFY(!wizWarning->isHidden());
+    QVERIFY(wizWarning->text().contains(missingSkillName));
+    QCOMPARE(wizard.missingSkillNames(), QStringList{missingSkillName});
+    QCOMPARE(wizard.request().selectedSkills, QStringList{availableSkillName});
+
+    // Dropping missing skills in PromptHistoryDock enables Save Changes and persists the cleaned list
+    dropMissingBtn->click();
+    QVERIFY(warningLbl->isHidden());
+    QVERIFY(saveBtn->isEnabled());
+    saveBtn->click();
+    QCOMPARE(cfg.promptHistory().first().selectedSkills, QStringList{availableSkillName});
 }
 
 void TestUiHelpers::promptResultEmitsRawMarkdownForNewAgentTask() {

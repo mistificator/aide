@@ -1,4 +1,7 @@
 #include <QtTest>
+#include <QDir>
+#include <QFileInfo>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include "core/AgentInstructions.h"
 #include "core/ConfigManager.h"
@@ -9,22 +12,39 @@ class TestInstructionsSkills : public QObject {
     Q_OBJECT
 private slots:
     void initTestCase();
+    void cleanup();
     void instructionHierarchyAndExternalTargets();
     void skillDiscoveryOverrideAndValidation();
-    void selectedSkillContext();
+    void selectedSkillContextAndMissingWarnings();
 private:
     QTemporaryDir m_home;
     static void writeSkill(const QString& root, const QString& name, const QByteArray& contents);
+    static void removeTestSkillsInDir(const QString& root);
 };
 
 void TestInstructionsSkills::writeSkill(const QString& root, const QString& name, const QByteArray& contents) {
-    QVERIFY(TestUtils::writeFile(QDir(root).filePath(name + "/SKILL.md"), contents));
+    QVERIFY(TestUtils::writeFile(QDir(root).filePath(name + QStringLiteral("/SKILL.md")), contents));
+}
+
+void TestInstructionsSkills::removeTestSkillsInDir(const QString& root) {
+    QDir dir(root);
+    if (!dir.exists()) return;
+    const QFileInfoList entries = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden);
+    for (const QFileInfo& info : entries) {
+        if (info.fileName().startsWith(QStringLiteral("test-"), Qt::CaseInsensitive)) {
+            QDir(info.absoluteFilePath()).removeRecursively();
+        }
+    }
 }
 
 void TestInstructionsSkills::initTestCase() {
     QVERIFY(m_home.isValid());
     TestUtils::setIsolatedHome(m_home.path());
     QVERIFY(ConfigManager::instance().initializeStorage());
+}
+
+void TestInstructionsSkills::cleanup() {
+    removeTestSkillsInDir(ConfigManager::instance().configDirPath() + QStringLiteral("/skills"));
 }
 
 void TestInstructionsSkills::instructionHierarchyAndExternalTargets() {
@@ -59,54 +79,85 @@ void TestInstructionsSkills::instructionHierarchyAndExternalTargets() {
 void TestInstructionsSkills::skillDiscoveryOverrideAndValidation() {
     QTemporaryDir project;
     QVERIFY(project.isValid());
-    const QString userRoot = ConfigManager::instance().configDirPath() + "/skills";
-    writeSkill(userRoot, QStringLiteral("shared"),
-               "---\nname: shared\ndescription: User version\n---\nUser instructions\n");
-    writeSkill(userRoot, QStringLiteral("user-only"),
-               "---\nname: \"user-only\"\ndescription: 'User only'\n---\nOnly user\n");
-    writeSkill(userRoot, QStringLiteral("bad-name"),
-               "---\nname: another\ndescription: Invalid\n---\nInvalid\n");
-    writeSkill(userRoot, QStringLiteral("no-frontmatter"), "name: invalid\n");
-    writeSkill(userRoot, QStringLiteral("empty-body"), "---\nname: empty-body\ndescription: Empty\n---\n");
+    const QString userRoot = ConfigManager::instance().configDirPath() + QStringLiteral("/skills");
+    const QString projectRoot = project.filePath(QStringLiteral(".agents/skills"));
 
-    const QString projectRoot = project.filePath(".agents/skills");
-    writeSkill(projectRoot, QStringLiteral("shared"),
-               "---\nname: shared\ndescription: Project version\n---\nProject instructions\n");
-    writeSkill(projectRoot, QStringLiteral("project-only"),
-               "---\nname: project-only\ndescription: Project only\n---\nProject feature\n");
+    // Объявляем очистку до SkillRegistry, чтобы watcher освободил папки до удаления
+    const auto cleanupGuard = qScopeGuard([userRoot, projectRoot]() {
+        removeTestSkillsInDir(userRoot);
+        removeTestSkillsInDir(projectRoot);
+    });
+
+    const QString sharedName = QStringLiteral("test-shared-override-skill");
+    const QString userOnlyName = QStringLiteral("test-user-only-guidelines-skill");
+    const QString projectOnlyName = QStringLiteral("test-project-only-workflow-skill");
+
+    writeSkill(userRoot, sharedName,
+               "---\nname: test-shared-override-skill\ndescription: User version\n---\nUser instructions\n");
+    writeSkill(userRoot, userOnlyName,
+               "---\nname: \"test-user-only-guidelines-skill\"\ndescription: 'User only'\n---\nOnly user\n");
+    writeSkill(userRoot, QStringLiteral("test-bad-name-mismatch-skill"),
+               "---\nname: test-another-name-skill\ndescription: Invalid\n---\nInvalid\n");
+    writeSkill(userRoot, QStringLiteral("test-no-frontmatter-invalid-skill"), "name: invalid\n");
+    writeSkill(userRoot, QStringLiteral("test-empty-body-invalid-skill"),
+               "---\nname: test-empty-body-invalid-skill\ndescription: Empty\n---\n");
+
+    writeSkill(projectRoot, sharedName,
+               "---\nname: test-shared-override-skill\ndescription: Project version\n---\nProject instructions\n");
+    writeSkill(projectRoot, projectOnlyName,
+               "---\nname: test-project-only-workflow-skill\ndescription: Project only\n---\nProject feature\n");
 
     SkillRegistry registry;
     QSignalSpy changed(&registry, &SkillRegistry::skillsChanged);
     registry.setProjectRootPath(project.path());
     QCOMPARE(registry.skills().size(), 3);
     QCOMPARE(changed.size(), 1);
-    const SkillDefinition shared = *std::find_if(registry.skills().cbegin(), registry.skills().cend(),
-                                                  [](const SkillDefinition& skill) {
-                                                      return skill.name == QStringLiteral("shared");
-                                                  });
-    QCOMPARE(shared.scope, SkillScope::Project);
-    QCOMPARE(shared.description, QStringLiteral("Project version"));
-    QVERIFY(QFileInfo(shared.filePath).absoluteFilePath().startsWith(QDir::cleanPath(project.path()),
-                                                                     Qt::CaseInsensitive));
+    const auto sharedIt = std::find_if(registry.skills().cbegin(), registry.skills().cend(),
+                                       [&sharedName](const SkillDefinition& skill) {
+                                           return skill.name == sharedName;
+                                       });
+    QVERIFY(sharedIt != registry.skills().cend());
+    QCOMPARE(sharedIt->scope, SkillScope::Project);
+    QCOMPARE(sharedIt->description, QStringLiteral("Project version"));
+    QVERIFY(QFileInfo(sharedIt->filePath).absoluteFilePath().startsWith(QDir::cleanPath(project.path()),
+                                                                        Qt::CaseInsensitive));
     registry.setProjectRootPath({});
     QCOMPARE(registry.skills().size(), 2);
     for (const SkillDefinition& skill : registry.skills()) QCOMPARE(skill.scope, SkillScope::User);
 }
 
-void TestInstructionsSkills::selectedSkillContext() {
-    const QString userRoot = ConfigManager::instance().configDirPath() + "/skills";
-    writeSkill(userRoot, QStringLiteral("alpha"),
-               "---\nname: alpha\ndescription: First skill\n---\nAlpha instructions\n");
-    writeSkill(userRoot, QStringLiteral("beta"),
-               "---\nname: beta\ndescription: Second skill\n---\nBeta instructions\n");
+void TestInstructionsSkills::selectedSkillContextAndMissingWarnings() {
+    const QString userRoot = ConfigManager::instance().configDirPath() + QStringLiteral("/skills");
+    const auto cleanupGuard = qScopeGuard([userRoot]() {
+        removeTestSkillsInDir(userRoot);
+    });
+
+    const QString alphaName = QStringLiteral("test-alpha-formatting-skill");
+    const QString betaName = QStringLiteral("test-beta-architecture-skill");
+    const QString missingFirst = QStringLiteral("test-missing-first-skill");
+    const QString missingSecond = QStringLiteral("test-missing-second-skill");
+
+    writeSkill(userRoot, alphaName,
+               "---\nname: test-alpha-formatting-skill\ndescription: First skill\n---\nAlpha instructions\n");
+    writeSkill(userRoot, betaName,
+               "---\nname: test-beta-architecture-skill\ndescription: Second skill\n---\nBeta instructions\n");
+
     SkillRegistry registry;
-    const QString context = registry.buildContext({QStringLiteral("beta"), QStringLiteral("unknown"),
-                                                   QStringLiteral("alpha")});
+    const QString context = registry.buildContext({betaName, missingFirst, alphaName});
     QVERIFY(context.indexOf(QStringLiteral("Beta instructions")) < context.indexOf(QStringLiteral("Alpha instructions")));
-    QVERIFY(context.contains(QStringLiteral("ACTIVE USER SKILL: beta")));
-    QVERIFY(!context.contains(QStringLiteral("unknown")));
+    QVERIFY(context.contains(QStringLiteral("ACTIVE USER SKILL: ") + betaName));
+    QVERIFY(!context.contains(missingFirst));
     QVERIFY(registry.buildContext({}).isEmpty());
-    QVERIFY(registry.buildContext({QStringLiteral("unknown")}).isEmpty());
+    QVERIFY(registry.buildContext({missingFirst}).isEmpty());
+
+    const QStringList missing = registry.missingSkillNames(
+        {alphaName.toUpper(), missingFirst, betaName, missingFirst.toUpper(), missingSecond});
+    QCOMPARE(missing, (QStringList{missingFirst, missingSecond}));
+
+    const QString warning = SkillRegistry::formatMissingSkillsWarning(missing);
+    QVERIFY(warning.contains(missingFirst));
+    QVERIFY(warning.contains(missingSecond));
+    QVERIFY(SkillRegistry::formatMissingSkillsWarning({}).isEmpty());
 }
 
 QTEST_GUILESS_MAIN(TestInstructionsSkills)
