@@ -20,14 +20,17 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QDir>
+#include <QFile>
 #include <QMessageBox>
 #include <QLabel>
 #include <QLocale>
+#include <QMap>
 #include <QSet>
 #include <QCoreApplication>
 #include <QRegularExpression>
 #include <QThread>
 #include <algorithm>
+#include <functional>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -82,6 +85,35 @@ constexpr PromptActionMeta kPromptActions[] = {
     {"DocumentCollectionSummary", "Documents: Rebuild Collection Summary", "Synthesizes an editorial overview of the document collection or book."}
 };
 
+void collectSubtreePostOrder(qint64 pid,
+                             const QMap<qint64, QVector<qint64>>& childrenByParent,
+                             QSet<qint64>& visited,
+                             QVector<qint64>& outPostOrder) {
+    if (pid <= 0 || visited.contains(pid)) return;
+    visited.insert(pid);
+    const auto it = childrenByParent.constFind(pid);
+    if (it != childrenByParent.constEnd()) {
+        for (qint64 childPid : it.value()) {
+            collectSubtreePostOrder(childPid, childrenByParent, visited, outPostOrder);
+        }
+    }
+    outPostOrder.append(pid);
+}
+
+#ifndef Q_OS_WIN
+qint64 readLinuxParentPid(qint64 pid) {
+    QFile statusFile(QStringLiteral("/proc/%1/status").arg(pid));
+    if (!statusFile.open(QIODevice::ReadOnly)) return 0;
+    while (!statusFile.atEnd()) {
+        const QByteArray line = statusFile.readLine();
+        if (line.startsWith("PPid:")) {
+            return line.mid(5).trimmed().toLongLong();
+        }
+    }
+    return 0;
+}
+#endif
+
 } // namespace
 
 // ============================================================================
@@ -98,24 +130,18 @@ LocalLlmProcessManager& LocalLlmProcessManager::instance() {
 LocalLlmProcessManager::LocalLlmProcessManager(QObject* parent)
     : QObject(parent),
     m_process(new QProcess(this)),
-    m_killFallbackTimer(new QTimer(this)) {
+    m_stopPollTimer(new QTimer(this)) {
     m_process->setProcessChannelMode(QProcess::SeparateChannels);
 
-    m_killFallbackTimer->setSingleShot(true);
-    m_killFallbackTimer->setInterval(1500);
-    connect(m_killFallbackTimer, &QTimer::timeout, this, [this]() {
-        if (m_process && m_process->state() != QProcess::NotRunning) {
-            emit debugLog("LOCAL_LLM",
-                          "Force killing local LLM process (timeout waiting for graceful exit)",
-                          m_launchedExecPath);
-            m_process->kill();
-        }
-    });
+    m_stopPollTimer->setSingleShot(false);
+    m_stopPollTimer->setInterval(150);
+    connect(m_stopPollTimer, &QTimer::timeout, this, &LocalLlmProcessManager::onStopPollTick);
 
     connect(m_process, &QProcess::started, this, [this]() {
         if (!m_process) return;
         const QString exeName = QFileInfo(m_launchedExecPath).fileName();
         const qint64 pid = m_process->processId();
+        assignProcessToWinJob(pid);
         emit debugLog("LOCAL_LLM",
                       QString("Process started: %1 (PID: %2)").arg(exeName).arg(pid),
                       QString("Executable: %1\nArguments: %2")
@@ -164,7 +190,8 @@ LocalLlmProcessManager::LocalLlmProcessManager(QObject* parent)
                       "Process error: " + m_lastError,
                       m_launchedExecPath);
         if (err == QProcess::FailedToStart) {
-            if (m_killFallbackTimer) m_killFallbackTimer->stop();
+            if (m_stopPollTimer) m_stopPollTimer->stop();
+            closeWinJob(false);
             finishTransitionToIdle();
             emit processFailure("Failed to start local LLM executable:\n" + m_lastError);
         }
@@ -172,7 +199,6 @@ LocalLlmProcessManager::LocalLlmProcessManager(QObject* parent)
 
     connect(m_process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
             this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
-                if (m_killFallbackTimer) m_killFallbackTimer->stop();
                 const QString exeName = QFileInfo(m_launchedExecPath).fileName();
                 if (m_process) {
                     const QByteArray remOut = m_process->readAllStandardOutput();
@@ -195,18 +221,16 @@ LocalLlmProcessManager::LocalLlmProcessManager(QObject* parent)
                                   .arg(exitStatus == QProcess::NormalExit ? "Normal" : "Terminated"),
                               {});
 
-                if (m_transitionState == TransitionState::Restarting) {
-                    const QString nextExec = m_pendingExecPath;
-                    const QString nextArgs = m_pendingCliArgs;
-                    m_pendingExecPath.clear();
-                    m_pendingCliArgs.clear();
-                    QTimer::singleShot(300, this, [this, nextExec, nextArgs]() {
-                        beginStartInternal(nextExec, nextArgs);
-                    });
+                // Если идёт управляемая остановка или перезапуск — проверку полного
+                // завершения дерева дочерних процессов выполняет onStopPollTick().
+                if (m_transitionState == TransitionState::Stopping ||
+                    m_transitionState == TransitionState::Restarting) {
+                    QTimer::singleShot(50, this, &LocalLlmProcessManager::onStopPollTick);
                     return;
                 }
 
-                QTimer::singleShot(350, this, [this]() {
+                closeWinJob(false);
+                QTimer::singleShot(250, this, [this]() {
                     finishTransitionToIdle();
                 });
             });
@@ -220,28 +244,97 @@ LocalLlmProcessManager::~LocalLlmProcessManager() {
     shutdown();
 }
 
-void LocalLlmProcessManager::shutdown() {
-    if (m_killFallbackTimer) {
-        m_killFallbackTimer->stop();
-        delete m_killFallbackTimer;
-        m_killFallbackTimer = nullptr;
+void LocalLlmProcessManager::assignProcessToWinJob(qint64 pid) {
+#ifdef Q_OS_WIN
+    closeWinJob(false);
+    if (pid <= 0) return;
+
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (!job) return;
+
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli))) {
+        CloseHandle(job);
+        return;
     }
+
+    HANDLE hProc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, static_cast<DWORD>(pid));
+    if (!hProc) {
+        CloseHandle(job);
+        return;
+    }
+
+    if (!AssignProcessToJobObject(job, hProc)) {
+        CloseHandle(hProc);
+        CloseHandle(job);
+        return;
+    }
+
+    CloseHandle(hProc);
+    m_winJobHandle = job;
+#else
+    Q_UNUSED(pid)
+#endif
+}
+
+void LocalLlmProcessManager::closeWinJob(bool terminateAll) {
+#ifdef Q_OS_WIN
+    if (!m_winJobHandle) return;
+    HANDLE job = static_cast<HANDLE>(m_winJobHandle);
+    m_winJobHandle = nullptr;
+    if (terminateAll) {
+        TerminateJobObject(job, 0);
+    }
+    CloseHandle(job);
+#else
+    Q_UNUSED(terminateAll)
+#endif
+}
+
+void LocalLlmProcessManager::shutdown() {
+    if (m_stopPollTimer) {
+        m_stopPollTimer->stop();
+        delete m_stopPollTimer;
+        m_stopPollTimer = nullptr;
+    }
+
+    const qint64 mPid = isManagedRunning() ? m_process->processId() : 0;
+    const QString launchedPath = m_launchedExecPath;
+
     if (m_process) {
         m_process->disconnect(this);
         if (m_process->state() != QProcess::NotRunning) {
             m_process->terminate();
-            if (!m_process->waitForFinished(800)) {
+            if (!m_process->waitForFinished(450)) {
+                closeWinJob(true);
                 m_process->kill();
-                m_process->waitForFinished(1000);
+                m_process->waitForFinished(800);
             }
         }
         delete m_process;
         m_process = nullptr;
     }
+
+    closeWinJob(true);
+
+    if (!launchedPath.isEmpty() || mPid > 0) {
+        const QStringList paths = launchedPath.isEmpty() ? QStringList{} : QStringList{launchedPath};
+        const QVector<qint64> survivors = findAllMatchingPids(paths, mPid);
+        if (!survivors.isEmpty()) {
+            terminatePidsForcefully(survivors);
+        }
+    }
+
+    m_stopTargetExecPaths.clear();
+    m_pendingExecPath.clear();
+    m_pendingCliArgs.clear();
     m_transitionState = TransitionState::Idle;
 }
 
 void LocalLlmProcessManager::finishTransitionToIdle() {
+    if (m_stopPollTimer) m_stopPollTimer->stop();
+    m_stopTargetExecPaths.clear();
     m_transitionState = TransitionState::Idle;
     emit processStateChanged();
 }
@@ -266,80 +359,191 @@ qint64 LocalLlmProcessManager::managedPid() const {
     return isManagedRunning() ? m_process->processId() : 0;
 }
 
-qint64 LocalLlmProcessManager::findExternalProcessPid(const QString& execPath, qint64 excludePid) {
-    const QString normTarget = normalizeExecPath(execPath);
-    if (normTarget.isEmpty()) return 0;
+QVector<qint64> LocalLlmProcessManager::findAllMatchingPids(const QStringList& execPaths,
+                                                            qint64 managedRootPid,
+                                                            qint64 excludePid) {
+    QStringList normTargets;
+    QStringList targetFileNames;
+    for (const QString& rawPath : execPaths) {
+        const QString norm = normalizeExecPath(rawPath);
+        if (norm.isEmpty()) continue;
+        if (!normTargets.contains(norm, Qt::CaseInsensitive)) {
+            normTargets.append(norm);
+            const QString fn = QFileInfo(norm).fileName();
+            if (!fn.isEmpty()) targetFileNames.append(fn);
+        }
+    }
+    if (normTargets.isEmpty() && managedRootPid <= 0) return {};
 
-    const QFileInfo targetFi(normTarget);
-    const QString targetFileName = targetFi.fileName();
-    if (targetFileName.isEmpty()) return 0;
+    QMap<qint64, QVector<qint64>> childrenByParent;
+    QSet<qint64> rootMatches;
 
 #ifdef Q_OS_WIN
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap == INVALID_HANDLE_VALUE) return 0;
+    if (snap == INVALID_HANDLE_VALUE) return {};
+
+    const qint64 selfPid = static_cast<qint64>(GetCurrentProcessId());
+    struct WinProcInfo {
+        qint64 pid = 0;
+        qint64 ppid = 0;
+        QString exeName;
+    };
+    QVector<WinProcInfo> allProcs;
 
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
-    const DWORD selfPid = GetCurrentProcessId();
-    qint64 matchedPid = 0;
-
     if (Process32FirstW(snap, &pe)) {
         do {
             const qint64 pid = static_cast<qint64>(pe.th32ProcessID);
-            if (pid <= 0 || pid == static_cast<qint64>(selfPid) || (excludePid > 0 && pid == excludePid)) {
-                continue;
+            const qint64 ppid = static_cast<qint64>(pe.th32ParentProcessID);
+            if (pid <= 0 || pid == selfPid) continue;
+            allProcs.append({pid, ppid, QString::fromWCharArray(pe.szExeFile)});
+            if (ppid > 0 && ppid != pid) {
+                childrenByParent[ppid].append(pid);
             }
-            const QString exeName = QString::fromWCharArray(pe.szExeFile);
-            if (exeName.compare(targetFileName, Qt::CaseInsensitive) != 0) {
-                continue;
-            }
-
-            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-            if (hProc) {
-                wchar_t fullPathBuf[MAX_PATH * 4]{};
-                DWORD bufLen = static_cast<DWORD>(std::size(fullPathBuf));
-                if (QueryFullProcessImageNameW(hProc, 0, fullPathBuf, &bufLen)) {
-                    const QString procNorm = normalizeExecPath(QString::fromWCharArray(fullPathBuf, bufLen));
-                    CloseHandle(hProc);
-                    if (procNorm.compare(normTarget, Qt::CaseInsensitive) == 0) {
-                        matchedPid = pid;
-                        break;
-                    }
-                    continue;
-                }
-                CloseHandle(hProc);
-            }
-            matchedPid = pid;
-            break;
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
-    return matchedPid;
-#else
-    QDir procDir("/proc");
-    if (!procDir.exists()) return 0;
 
-    const qint64 selfPid = QCoreApplication::applicationPid();
-    const QStringList entries = procDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
-    for (const QString& entry : entries) {
-        bool ok = false;
-        qint64 pid = entry.toLongLong(&ok);
-        if (!ok || pid <= 0 || pid == selfPid || (excludePid > 0 && pid == excludePid)) {
+    for (const auto& proc : allProcs) {
+        if (excludePid > 0 && proc.pid == excludePid) continue;
+
+        if (managedRootPid > 0 && proc.pid == managedRootPid) {
+            rootMatches.insert(proc.pid);
             continue;
         }
-        const QString exeLink = QFile::symLinkTarget(QString("/proc/%1/exe").arg(pid));
-        if (exeLink.isEmpty()) continue;
-        if (normalizeExecPath(exeLink) == normTarget) {
-            return pid;
+
+        if (normTargets.isEmpty()) continue;
+
+        bool nameMatches = false;
+        for (const QString& fn : targetFileNames) {
+            if (proc.exeName.compare(fn, Qt::CaseInsensitive) == 0) {
+                nameMatches = true;
+                break;
+            }
+        }
+        if (!nameMatches) continue;
+
+        bool matched = false;
+        bool resolvedFullPath = false;
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(proc.pid));
+        if (hProc) {
+            wchar_t fullPathBuf[MAX_PATH * 4]{};
+            DWORD bufLen = static_cast<DWORD>(std::size(fullPathBuf));
+            if (QueryFullProcessImageNameW(hProc, 0, fullPathBuf, &bufLen)) {
+                resolvedFullPath = true;
+                const QString procNorm = normalizeExecPath(QString::fromWCharArray(fullPathBuf, bufLen));
+                for (const QString& normTarget : normTargets) {
+                    if (procNorm.compare(normTarget, Qt::CaseInsensitive) == 0) {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            CloseHandle(hProc);
+        }
+        if (matched || !resolvedFullPath) {
+            rootMatches.insert(proc.pid);
         }
     }
-    return 0;
+#else
+    QDir procDir(QStringLiteral("/proc"));
+    const qint64 selfPid = QCoreApplication::applicationPid();
+    if (procDir.exists()) {
+        const QStringList entries = procDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+        for (const QString& entry : entries) {
+            bool ok = false;
+            const qint64 pid = entry.toLongLong(&ok);
+            if (!ok || pid <= 0 || pid == selfPid) continue;
+
+            const qint64 ppid = readLinuxParentPid(pid);
+            if (ppid > 0 && ppid != pid) {
+                childrenByParent[ppid].append(pid);
+            }
+            if (excludePid > 0 && pid == excludePid) continue;
+
+            if (managedRootPid > 0 && pid == managedRootPid) {
+                rootMatches.insert(pid);
+                continue;
+            }
+            if (normTargets.isEmpty()) continue;
+
+            const QString exeLink = QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(pid));
+            if (exeLink.isEmpty()) continue;
+            const QString procNorm = normalizeExecPath(exeLink);
+            for (const QString& normTarget : normTargets) {
+                if (procNorm == normTarget) {
+                    rootMatches.insert(pid);
+                    break;
+                }
+            }
+        }
+    } else if (managedRootPid > 0 && managedRootPid != excludePid) {
+        if (::kill(static_cast<pid_t>(managedRootPid), 0) == 0) {
+            rootMatches.insert(managedRootPid);
+        }
+    }
 #endif
+
+    // Собираем дерево потомков в post-order (дочерние первыми, родитель последним)
+    QVector<qint64> ordered;
+    QSet<qint64> visited;
+    for (qint64 rootPid : rootMatches) {
+        collectSubtreePostOrder(rootPid, childrenByParent, visited, ordered);
+    }
+    if (excludePid > 0) {
+        ordered.removeAll(excludePid);
+    }
+    return ordered;
+}
+
+qint64 LocalLlmProcessManager::findExternalProcessPid(const QString& execPath, qint64 excludePid) {
+    const QString normTarget = normalizeExecPath(execPath);
+    if (normTarget.isEmpty()) return 0;
+    const QVector<qint64> pids = findAllMatchingPids({normTarget}, 0, excludePid);
+    return pids.isEmpty() ? 0 : pids.last();
+}
+
+void LocalLlmProcessManager::terminatePidsGracefully(const QVector<qint64>& pids) {
+#ifdef Q_OS_WIN
+    Q_UNUSED(pids)
+#else
+    for (qint64 pid : pids) {
+        if (pid > 0) {
+            ::kill(static_cast<pid_t>(pid), SIGTERM);
+        }
+    }
+#endif
+}
+
+int LocalLlmProcessManager::terminatePidsForcefully(const QVector<qint64>& pids) {
+    int terminated = 0;
+    for (qint64 pid : pids) {
+        if (pid <= 0) continue;
+#ifdef Q_OS_WIN
+        HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+        if (!hProc) continue;
+        if (TerminateProcess(hProc, 0)) {
+            WaitForSingleObject(hProc, 300);
+            ++terminated;
+        }
+        CloseHandle(hProc);
+#else
+        if (::kill(static_cast<pid_t>(pid), SIGKILL) == 0) {
+            ++terminated;
+        }
+#endif
+    }
+    return terminated;
 }
 
 bool LocalLlmProcessManager::terminateExternalProcessPid(qint64 pid) {
     if (pid <= 0) return false;
 #ifdef Q_OS_WIN
+    const QVector<qint64> tree = findAllMatchingPids({}, pid);
+    if (!tree.isEmpty()) {
+        return terminatePidsForcefully(tree) > 0;
+    }
     HANDLE hProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
     if (!hProc) return false;
     BOOL ok = TerminateProcess(hProc, 0);
@@ -349,15 +553,21 @@ bool LocalLlmProcessManager::terminateExternalProcessPid(qint64 pid) {
     CloseHandle(hProc);
     return ok != FALSE;
 #else
-    if (::kill(static_cast<pid_t>(pid), SIGTERM) == 0) {
-        for (int i = 0; i < 10; ++i) {
-            if (::kill(static_cast<pid_t>(pid), 0) != 0) return true;
-            QThread::msleep(50);
+    const QVector<qint64> tree = findAllMatchingPids({}, pid);
+    const QVector<qint64> targets = tree.isEmpty() ? QVector<qint64>{pid} : tree;
+    terminatePidsGracefully(targets);
+    for (int i = 0; i < 10; ++i) {
+        bool anyAlive = false;
+        for (qint64 p : targets) {
+            if (::kill(static_cast<pid_t>(p), 0) == 0) {
+                anyAlive = true;
+                break;
+            }
         }
-        ::kill(static_cast<pid_t>(pid), SIGKILL);
-        return true;
+        if (!anyAlive) return true;
+        QThread::msleep(50);
     }
-    return false;
+    return terminatePidsForcefully(targets) > 0;
 #endif
 }
 
@@ -438,12 +648,124 @@ void LocalLlmProcessManager::beginStartInternal(const QString& execPath, const Q
     m_process->start(normExec, argsList);
 }
 
+void LocalLlmProcessManager::beginStopSequence(const QStringList& targetExecPaths, TransitionState targetState) {
+    m_stopTargetExecPaths.clear();
+    for (const QString& raw : targetExecPaths) {
+        const QString norm = normalizeExecPath(raw);
+        if (!norm.isEmpty() && !m_stopTargetExecPaths.contains(norm, Qt::CaseInsensitive)) {
+            m_stopTargetExecPaths.append(norm);
+        }
+    }
+
+    m_transitionState = targetState;
+    m_stopForceKillIssued = false;
+    m_stopSecondKillIssued = false;
+    m_stopElapsed.start();
+    emit processStateChanged();
+
+    const qint64 mPid = isManagedRunning() ? m_process->processId() : 0;
+    const QVector<qint64> alivePids = findAllMatchingPids(m_stopTargetExecPaths, mPid);
+
+    emit debugLog("LOCAL_LLM",
+                  QString("%1 local LLM process tree (%2 PID(s))...")
+                      .arg(targetState == TransitionState::Restarting ? "Restarting: stopping" : "Stopping")
+                      .arg(alivePids.size()),
+                  m_stopTargetExecPaths.join("; "));
+
+    if (isManagedRunning()) {
+        m_process->terminate();
+    }
+    terminatePidsGracefully(alivePids);
+
+    if (m_stopPollTimer) {
+        m_stopPollTimer->start();
+    }
+    QTimer::singleShot(80, this, &LocalLlmProcessManager::onStopPollTick);
+}
+
+void LocalLlmProcessManager::onStopPollTick() {
+    if (m_transitionState != TransitionState::Stopping &&
+        m_transitionState != TransitionState::Restarting) {
+        if (m_stopPollTimer) m_stopPollTimer->stop();
+        return;
+    }
+
+    const qint64 mPid = isManagedRunning() ? m_process->processId() : 0;
+    const QVector<qint64> alivePids = findAllMatchingPids(m_stopTargetExecPaths, mPid);
+
+    if (!isManagedRunning() && alivePids.isEmpty()) {
+        if (m_stopPollTimer) m_stopPollTimer->stop();
+        closeWinJob(false);
+        m_stopTargetExecPaths.clear();
+        emit debugLog("LOCAL_LLM", "All local LLM processes terminated cleanly.", {});
+
+        if (m_transitionState == TransitionState::Restarting) {
+            const QString nextExec = m_pendingExecPath;
+            const QString nextArgs = m_pendingCliArgs;
+            m_pendingExecPath.clear();
+            m_pendingCliArgs.clear();
+            QTimer::singleShot(250, this, [this, nextExec, nextArgs]() {
+                if (m_transitionState == TransitionState::Restarting) {
+                    beginStartInternal(nextExec, nextArgs);
+                }
+            });
+            return;
+        }
+
+        finishTransitionToIdle();
+        return;
+    }
+
+    const qint64 elapsed = m_stopElapsed.elapsed();
+    // На Windows консольные серверы не обрабатывают WM_CLOSE от QProcess::terminate(),
+    // поэтому через 350 мс (или сразу, если процесс внешний) принудительно завершаем всё дерево и Job Object.
+    const qint64 forceDelayMs = isManagedRunning() ? 350 : 0;
+    if (!m_stopForceKillIssued && elapsed >= forceDelayMs) {
+        m_stopForceKillIssued = true;
+        emit debugLog("LOCAL_LLM",
+                      QString("Force-killing local LLM process tree (%1 PID(s))").arg(alivePids.size()),
+                      m_stopTargetExecPaths.join("; "));
+        closeWinJob(true);
+        if (isManagedRunning()) {
+            m_process->kill();
+        }
+        terminatePidsForcefully(alivePids);
+        return;
+    }
+
+    if (m_stopForceKillIssued && !m_stopSecondKillIssued && elapsed >= 1400) {
+        m_stopSecondKillIssued = true;
+        emit debugLog("LOCAL_LLM",
+                      QString("Repeating force-kill for remaining child process(es) (%1 PID(s))").arg(alivePids.size()),
+                      m_stopTargetExecPaths.join("; "));
+        closeWinJob(true);
+        if (isManagedRunning()) {
+            m_process->kill();
+        }
+        terminatePidsForcefully(alivePids);
+        return;
+    }
+
+    if (elapsed >= 4500) {
+        if (m_stopPollTimer) m_stopPollTimer->stop();
+        closeWinJob(true);
+        terminatePidsForcefully(alivePids);
+        m_lastError = QString("Could not stop all local LLM processes within timeout (%1 PID(s) still running).")
+                          .arg(alivePids.size());
+        emit debugLog("LOCAL_LLM", m_lastError, m_stopTargetExecPaths.join("; "));
+        m_pendingExecPath.clear();
+        m_pendingCliArgs.clear();
+        finishTransitionToIdle();
+        emit processFailure(m_lastError);
+    }
+}
+
 void LocalLlmProcessManager::startProcess(const QString& execPath, const QString& cliArgs) {
     if (isTransitioning()) return;
     m_transitionState = TransitionState::Starting;
     emit processStateChanged();
 
-    QTimer::singleShot(150, this, [this, execPath, cliArgs]() {
+    QTimer::singleShot(120, this, [this, execPath, cliArgs]() {
         beginStartInternal(execPath, cliArgs);
     });
 }
@@ -451,38 +773,17 @@ void LocalLlmProcessManager::startProcess(const QString& execPath, const QString
 void LocalLlmProcessManager::stopProcess(const QString& execPath) {
     if (isTransitioning()) return;
 
-    if (isManagedRunning()) {
-        m_transitionState = TransitionState::Stopping;
+    QStringList targets;
+    if (!m_launchedExecPath.isEmpty()) targets.append(m_launchedExecPath);
+    if (!execPath.trimmed().isEmpty()) targets.append(execPath.trimmed());
+
+    const qint64 mPid = isManagedRunning() ? m_process->processId() : 0;
+    if (!isManagedRunning() && findAllMatchingPids(targets, mPid).isEmpty()) {
         emit processStateChanged();
-        emit debugLog("LOCAL_LLM",
-                      QString("Stopping local LLM process (PID: %1)...").arg(m_process->processId()),
-                      m_launchedExecPath);
-        m_process->terminate();
-        if (m_killFallbackTimer) m_killFallbackTimer->start();
         return;
     }
 
-    const QString targetExec = execPath.isEmpty() ? m_launchedExecPath : execPath;
-    const qint64 extPid = findExternalProcessPid(targetExec, 0);
-    if (extPid > 0) {
-        m_transitionState = TransitionState::Stopping;
-        emit processStateChanged();
-        emit debugLog("LOCAL_LLM",
-                      QString("Stopping external OS process (PID: %1)...").arg(extPid),
-                      targetExec);
-
-        QTimer::singleShot(300, this, [this, extPid]() {
-            bool ok = terminateExternalProcessPid(extPid);
-            if (!ok) {
-                m_lastError = QString("Could not terminate external process (PID: %1).").arg(extPid);
-                emit debugLog("LOCAL_LLM", m_lastError, {});
-                emit processFailure(m_lastError);
-            } else {
-                emit debugLog("LOCAL_LLM", QString("External process (PID: %1) terminated.").arg(extPid), {});
-            }
-            finishTransitionToIdle();
-        });
-    }
+    beginStopSequence(targets, TransitionState::Stopping);
 }
 
 void LocalLlmProcessManager::restartProcess(const QString& execPath, const QString& cliArgs) {
@@ -490,25 +791,16 @@ void LocalLlmProcessManager::restartProcess(const QString& execPath, const QStri
 
     m_pendingExecPath = execPath;
     m_pendingCliArgs = cliArgs;
-    m_transitionState = TransitionState::Restarting;
-    emit processStateChanged();
 
-    if (isManagedRunning()) {
-        emit debugLog("LOCAL_LLM",
-                      QString("Restarting local LLM process (stopping PID: %1)...").arg(m_process->processId()),
-                      execPath);
-        m_process->terminate();
-        if (m_killFallbackTimer) m_killFallbackTimer->start();
-        return;
-    }
+    QStringList targets;
+    if (!m_launchedExecPath.isEmpty()) targets.append(m_launchedExecPath);
+    if (!execPath.trimmed().isEmpty()) targets.append(execPath.trimmed());
 
-    const qint64 extPid = findExternalProcessPid(execPath, 0);
-    if (extPid > 0) {
-        emit debugLog("LOCAL_LLM",
-                      QString("Restarting external OS process (stopping PID: %1)...").arg(extPid),
-                      execPath);
-        QTimer::singleShot(250, this, [this, extPid]() {
-            terminateExternalProcessPid(extPid);
+    const qint64 mPid = isManagedRunning() ? m_process->processId() : 0;
+    if (!isManagedRunning() && findAllMatchingPids(targets, mPid).isEmpty()) {
+        m_transitionState = TransitionState::Restarting;
+        emit processStateChanged();
+        QTimer::singleShot(150, this, [this]() {
             const QString nextExec = m_pendingExecPath;
             const QString nextArgs = m_pendingCliArgs;
             m_pendingExecPath.clear();
@@ -518,13 +810,7 @@ void LocalLlmProcessManager::restartProcess(const QString& execPath, const QStri
         return;
     }
 
-    QTimer::singleShot(200, this, [this]() {
-        const QString nextExec = m_pendingExecPath;
-        const QString nextArgs = m_pendingCliArgs;
-        m_pendingExecPath.clear();
-        m_pendingCliArgs.clear();
-        beginStartInternal(nextExec, nextArgs);
-    });
+    beginStopSequence(targets, TransitionState::Restarting);
 }
 
 void LocalLlmProcessManager::syncWithProfile(const AiConnectionConfig& cfg, bool autoStartEnabled) {
@@ -865,14 +1151,23 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     gitLayout->addWidget(browseGitButton);
     behLay->addWidget(gitGroup);
 
-    auto* promptGroup = new QGroupBox("System Prompt Context Composition (When Working with a Document)", behPage);
+    auto* promptGroup = new QGroupBox("System Prompt Composition && Reasoning Control", behPage);
     auto* promptLay = new QVBoxLayout(promptGroup);
     m_useDocSummaryCheck = new QCheckBox("Include Document AI Summary in system prompt", promptGroup);
     m_useDocSummaryCheck->setChecked(behCfg.includeDocumentSummaryInPrompt);
     m_useProjSummaryCheck = new QCheckBox("Include Project Architecture Summary in system prompt", promptGroup);
     m_useProjSummaryCheck->setChecked(behCfg.includeProjectSummaryInPrompt);
+    m_forceNoThinkCheck = new QCheckBox(
+        "Force '/no_think' directive in system prompt (disable model reasoning)",
+        promptGroup);
+    m_forceNoThinkCheck->setObjectName(QStringLiteral("forceNoThinkCheckBox"));
+    m_forceNoThinkCheck->setToolTip(
+        "Appends '/no_think' to the system prompt of all AI requests to suppress lengthy reasoning blocks "
+        "on thinking-capable models (e.g. Qwen3). Enabled by default.");
+    m_forceNoThinkCheck->setChecked(behCfg.forceNoThinkInSystemPrompt);
     promptLay->addWidget(m_useDocSummaryCheck);
     promptLay->addWidget(m_useProjSummaryCheck);
+    promptLay->addWidget(m_forceNoThinkCheck);
     behLay->addWidget(promptGroup);
 
     auto* projPromptCtxGroup = new QGroupBox("Custom Prompt for Project — Context Source", behPage);
@@ -1015,6 +1310,11 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     m_promptActionCombo->setCurrentIndex(0);
     loadPromptIntoUi(0);
 
+    m_autoFetchRetryTimer.setSingleShot(true);
+    connect(&m_autoFetchRetryTimer, &QTimer::timeout, this, [this]() {
+        triggerFetchModels(true);
+    });
+
     connect(m_profileCombo, &QComboBox::currentIndexChanged, this, &AiPreferencesDialog::onProfileSelectionChanged);
     connect(m_newProfileBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onNewProfileClicked);
     connect(m_deleteProfileBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onDeleteProfileClicked);
@@ -1046,8 +1346,10 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     });
 
     auto& procMgr = LocalLlmProcessManager::instance();
-    connect(&procMgr, &LocalLlmProcessManager::processStateChanged, this, &AiPreferencesDialog::updateLocalExecProcessUi);
+    connect(&procMgr, &LocalLlmProcessManager::processStateChanged,
+            this, &AiPreferencesDialog::onLocalProcessStateChanged);
     connect(&procMgr, &LocalLlmProcessManager::processFailure, this, [this](const QString& errText) {
+        cancelAutoFetchModels();
         updateLocalExecProcessUi();
         if (isVisible()) {
             QMessageBox::warning(this, "Local LLM Process Error", errText);
@@ -1063,11 +1365,15 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     connect(m_resetAllPromptsBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onResetAllPromptsClicked);
 
     connect(btns, &QDialogButtonBox::accepted, this, [this]() {
+        cancelAutoFetchModels();
         saveUiIntoCurrentProfile();
         saveUiIntoCurrentPrompt();
         accept();
     });
-    connect(btns, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    connect(btns, &QDialogButtonBox::rejected, this, [this]() {
+        cancelAutoFetchModels();
+        reject();
+    });
 
     connect(m_provider, &AiProvider::modelsFetched, this, [this](quint64 requestId, const QStringList& models) {
         if (requestId != m_modelsRequestId) return;
@@ -1075,31 +1381,59 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
         if (models.isEmpty()) {
             auto& procMgr = LocalLlmProcessManager::instance();
             const QString execPath = m_localExecPathEdit->text().trimmed();
-            if (m_useLocalExecCheck->isChecked() && !execPath.isEmpty() &&
-                (procMgr.isTransitioning() || procMgr.isExecutableRunning(execPath))) {
+            const bool localAlive = m_useLocalExecCheck->isChecked() && !execPath.isEmpty() &&
+                                    (procMgr.isTransitioning() || procMgr.isExecutableRunning(execPath));
+            if (localAlive) {
+                if (m_autoFetchRetriesLeft > 0) {
+                    --m_autoFetchRetriesLeft;
+                    m_statusLabel->setStyleSheet("color: #f1fa8c;");
+                    m_statusLabel->setText(
+                        QString("Local process is running — waiting for HTTP port to become ready (retries left: %1)...")
+                            .arg(m_autoFetchRetriesLeft));
+                    m_autoFetchRetryTimer.start(2000);
+                    return;
+                }
                 m_statusLabel->setStyleSheet("color: #f1fa8c;");
-                m_statusLabel->setText("Local process is running — waiting for HTTP port to become ready...");
+                m_statusLabel->setText("Local process is running, but HTTP port did not respond yet. Click 'Test / Fetch Models' to retry.");
                 return;
             }
+            m_autoFetchRetriesLeft = 0;
             m_statusLabel->setStyleSheet("color: #ff5555;");
             m_statusLabel->setText("No models returned or connection failed.");
             return;
         }
-        QString current = m_modelCombo->currentText();
+
+        m_autoFetchRetryTimer.stop();
+        m_autoFetchRetriesLeft = 0;
+
+        const QString prevModel = m_modelCombo->currentText().trimmed();
+        m_updatingProfileUi = true;
         m_modelCombo->clear();
         m_modelCombo->addItems(models);
-        if (models.contains(current)) m_modelCombo->setCurrentText(current);
-        current = m_modelCombo->currentText().trimmed();
-        if (!current.isEmpty() && m_contextWindowSource != QStringLiteral("manual")) {
-            const ModelPreset preset = ModelPresets::forModel(current);
-            m_updatingProfileUi = true;
-            m_ctxWindowSpin->setValue(preset.contextWindow);
-            m_updatingProfileUi = false;
-            m_contextWindowSource = QStringLiteral("name");
-            m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(resultConfig()));
+        if (!prevModel.isEmpty() && models.contains(prevModel)) {
+            m_modelCombo->setCurrentText(prevModel);
+        } else {
+            m_modelCombo->setCurrentIndex(0);
         }
+        const QString selectedModel = m_modelCombo->currentText().trimmed();
+        if (!selectedModel.isEmpty()) {
+            const ModelPreset preset = ModelPresets::forModel(selectedModel);
+            const int presetIndex = m_modelPresetCombo->findData(preset.id);
+            if (presetIndex >= 0) m_modelPresetCombo->setCurrentIndex(presetIndex);
+            if (m_contextWindowSource != QStringLiteral("manual")) {
+                m_ctxWindowSpin->setValue(preset.contextWindow);
+                m_contextWindowSource = QStringLiteral("name");
+            }
+        }
+        m_updatingProfileUi = false;
+
+        m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(resultConfig()));
+        saveUiIntoCurrentProfile();
+
         m_statusLabel->setStyleSheet("color: #50fa7b;");
-        m_statusLabel->setText(QString("Connected! Found %1 model(s).").arg(models.size()));
+        m_statusLabel->setText(QString("Connected! Found %1 model(s). Active model: %2")
+                                   .arg(models.size())
+                                   .arg(selectedModel.isEmpty() ? QStringLiteral("(none)") : selectedModel));
     });
 
     connect(m_provider, &AiProvider::modelContextDetected, this,
@@ -1114,15 +1448,50 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
                 m_contextWindowSource = QStringLiteral("api");
                 const AiConnectionConfig cfg = resultConfig();
                 m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
+                saveUiIntoCurrentProfile();
                 m_statusLabel->setStyleSheet("color: #50fa7b;");
-                m_statusLabel->setText(QStringLiteral("Context window detected through provider API: %1 tokens.")
+                m_statusLabel->setText(QStringLiteral("Connected! Model: %1 | Context window detected via API: %2 tokens.")
+                                           .arg(modelName)
                                            .arg(m_ctxWindowSpin->value()));
             });
 
     updateLocalExecProcessUi();
 }
 
+void AiPreferencesDialog::cancelAutoFetchModels() {
+    m_autoFetchRetryTimer.stop();
+    m_autoFetchRetriesLeft = 0;
+    m_waitingForLocalStartFetch = false;
+}
+
+void AiPreferencesDialog::triggerFetchModels(bool allowLocalRetries) {
+    m_autoFetchRetryTimer.stop();
+    const AiConnectionConfig cfg = resultConfig();
+    if (cfg.endpointUrl.trimmed().isEmpty()) {
+        m_fetchBtn->setEnabled(true);
+        m_statusLabel->setStyleSheet("color: #ff5555;");
+        m_statusLabel->setText("Endpoint URL is empty.");
+        return;
+    }
+
+    auto& procMgr = LocalLlmProcessManager::instance();
+    const QString execPath = m_localExecPathEdit->text().trimmed();
+    const bool localAlive = m_useLocalExecCheck->isChecked() && !execPath.isEmpty() &&
+                            (procMgr.isTransitioning() || procMgr.isExecutableRunning(execPath));
+    if (allowLocalRetries && localAlive && m_autoFetchRetriesLeft <= 0) {
+        m_autoFetchRetriesLeft = 60;
+    } else if (!allowLocalRetries) {
+        m_autoFetchRetriesLeft = 0;
+    }
+
+    m_fetchBtn->setEnabled(false);
+    m_statusLabel->setStyleSheet("color: #f1fa8c;");
+    m_statusLabel->setText(localAlive ? "Connecting to local LLM endpoint..." : "Connecting to endpoint...");
+    m_modelsRequestId = m_provider->fetchAvailableModels(cfg);
+}
+
 void AiPreferencesDialog::loadProfileIntoUi(const AiConnectionConfig& cfg) {
+    cancelAutoFetchModels();
     m_modelsRequestId = 0;
     m_fetchBtn->setEnabled(true);
     m_updatingProfileUi = true;
@@ -1178,6 +1547,7 @@ void AiPreferencesDialog::saveUiIntoCurrentProfile() {
 
 void AiPreferencesDialog::onUseLocalExecToggled(bool checked) {
     m_localExecGroup->setVisible(checked);
+    if (!checked) cancelAutoFetchModels();
     updateLocalExecProcessUi();
 }
 
@@ -1280,10 +1650,20 @@ void AiPreferencesDialog::onStartLocalExecClicked() {
         return;
     }
 
+    saveUiIntoCurrentProfile();
+    m_autoFetchRetryTimer.stop();
+    m_autoFetchRetriesLeft = 60;
+    m_waitingForLocalStartFetch = true;
+    m_statusLabel->setStyleSheet("color: #f1fa8c;");
+    m_statusLabel->setText("Starting local LLM process — will automatically fetch models once port opens...");
     procMgr.startProcess(execPath, cliArgs);
 }
 
 void AiPreferencesDialog::onStopLocalExecClicked() {
+    cancelAutoFetchModels();
+    m_modelsRequestId = 0;
+    m_fetchBtn->setEnabled(true);
+    m_statusLabel->clear();
     const QString execPath = m_localExecPathEdit->text().trimmed();
     LocalLlmProcessManager::instance().stopProcess(execPath);
 }
@@ -1295,7 +1675,38 @@ void AiPreferencesDialog::onRestartLocalExecClicked() {
         QMessageBox::warning(this, "Local LLM Executable", "Please select a local executable file first.");
         return;
     }
+    saveUiIntoCurrentProfile();
+    m_autoFetchRetryTimer.stop();
+    m_autoFetchRetriesLeft = 60;
+    m_waitingForLocalStartFetch = true;
+    m_statusLabel->setStyleSheet("color: #f1fa8c;");
+    m_statusLabel->setText("Restarting local LLM process — will automatically fetch models once port opens...");
     LocalLlmProcessManager::instance().restartProcess(execPath, cliArgs);
+}
+
+void AiPreferencesDialog::onLocalProcessStateChanged() {
+    updateLocalExecProcessUi();
+
+    auto& procMgr = LocalLlmProcessManager::instance();
+    if (procMgr.isTransitioning()) return;
+
+    const QString execPath = m_localExecPathEdit->text().trimmed();
+    const bool running = m_useLocalExecCheck->isChecked() && !execPath.isEmpty() &&
+                         procMgr.isExecutableRunning(execPath);
+
+    if (m_waitingForLocalStartFetch) {
+        m_waitingForLocalStartFetch = false;
+        if (running) {
+            m_autoFetchRetriesLeft = 60;
+            m_statusLabel->setStyleSheet("color: #f1fa8c;");
+            m_statusLabel->setText("Local process started — waiting for HTTP port to fetch models...");
+            m_autoFetchRetryTimer.start(700);
+        } else {
+            cancelAutoFetchModels();
+        }
+    } else if (!running && (m_autoFetchRetryTimer.isActive() || m_autoFetchRetriesLeft > 0)) {
+        cancelAutoFetchModels();
+    }
 }
 
 void AiPreferencesDialog::updateLocalExecProcessUi() {
@@ -1493,10 +1904,8 @@ void AiPreferencesDialog::onBackendChanged(int index) {
 }
 
 void AiPreferencesDialog::onFetchModelsClicked() {
-    m_fetchBtn->setEnabled(false);
-    m_statusLabel->setStyleSheet("color: #f1fa8c;");
-    m_statusLabel->setText("Connecting to endpoint...");
-    m_modelsRequestId = m_provider->fetchAvailableModels(resultConfig());
+    m_autoFetchRetriesLeft = 60;
+    triggerFetchModels(true);
 }
 
 void AiPreferencesDialog::onApplyModelPresetClicked() {
@@ -1588,6 +1997,7 @@ AiBehaviorConfig AiPreferencesDialog::resultBehavior() const {
     b.autoSummaryMode = static_cast<AutoSummaryMode>(m_autoSummaryModeCombo->currentData().toInt());
     b.includeDocumentSummaryInPrompt = m_useDocSummaryCheck->isChecked();
     b.includeProjectSummaryInPrompt = m_useProjSummaryCheck->isChecked();
+    b.forceNoThinkInSystemPrompt = !m_forceNoThinkCheck || m_forceNoThinkCheck->isChecked();
     b.summaryUseSyntaxExtensions = m_useSyntaxExtensionsCheck->isChecked();
     b.summaryAllowedFilenames = splitCommaSeparated(m_allowedFilenamesEdit->text());
     for (QString ext : splitCommaSeparated(m_allowedExtensionsEdit->toPlainText())) {

@@ -515,6 +515,7 @@ void ConfigManager::loadConfig() {
             m_aiBehavior.autoSummaryMode = static_cast<AutoSummaryMode>(qBound(0, modeVal, 2));
             m_aiBehavior.includeDocumentSummaryInPrompt = beh["includeDocumentSummaryInPrompt"].toBool(true);
             m_aiBehavior.includeProjectSummaryInPrompt = beh["includeProjectSummaryInPrompt"].toBool(true);
+            m_aiBehavior.forceNoThinkInSystemPrompt = beh["forceNoThinkInSystemPrompt"].toBool(true);
             int projCtxVal = beh["projectCustomPromptContextMode"].toInt(
                 static_cast<int>(ProjectCustomPromptContextMode::ProjectSummaryOnly));
             m_aiBehavior.projectCustomPromptContextMode =
@@ -826,6 +827,7 @@ void ConfigManager::saveConfig() {
         {"autoSummaryMode", static_cast<int>(m_aiBehavior.autoSummaryMode)},
         {"includeDocumentSummaryInPrompt", m_aiBehavior.includeDocumentSummaryInPrompt},
         {"includeProjectSummaryInPrompt", m_aiBehavior.includeProjectSummaryInPrompt},
+        {"forceNoThinkInSystemPrompt", m_aiBehavior.forceNoThinkInSystemPrompt},
         {"summaryUseSyntaxExtensions", m_aiBehavior.summaryUseSyntaxExtensions},
         {"promptHistoryLimit", m_aiBehavior.promptHistoryLimit},
         {"projectCustomPromptContextMode", static_cast<int>(m_aiBehavior.projectCustomPromptContextMode)},

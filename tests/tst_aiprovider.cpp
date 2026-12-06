@@ -14,6 +14,7 @@ private slots:
     void openAiModelDiscoveryAndAuthorization();
     void ollamaGeneratePayloadAndThinkingRemoval();
     void ollamaChatHistoryPayload();
+    void forceNoThinkSystemPromptDirective();
     void openAiStreamingAndReasoning();
     void koboldNativeRequests();
     void reportsHttpAndTruncationErrors();
@@ -47,6 +48,7 @@ QJsonObject TestAiProvider::requestJson(const FakeHttpRequest& request) {
 void TestAiProvider::initTestCase() {
     QVERIFY(m_home.isValid());
     TestUtils::setIsolatedHome(m_home.path());
+    QVERIFY(ConfigManager::instance().initializeStorage());
     qputenv("NO_PROXY", "127.0.0.1,localhost,::1");
     qputenv("no_proxy", "127.0.0.1,localhost,::1");
 }
@@ -55,8 +57,8 @@ void TestAiProvider::ollamaModelDiscoveryAndContextFallback() {
     FakeLlmServer server;
     QVERIFY(server.start());
     server.enqueueJson({{QStringLiteral("models"), QJsonArray{
-        QJsonObject{{QStringLiteral("name"), QStringLiteral("direct")}, {QStringLiteral("context_length"), 8192}},
-        QJsonObject{{QStringLiteral("name"), QStringLiteral("fallback")}}}}});
+                                                              QJsonObject{{QStringLiteral("name"), QStringLiteral("direct")}, {QStringLiteral("context_length"), 8192}},
+                                                              QJsonObject{{QStringLiteral("name"), QStringLiteral("fallback")}}}}});
     server.enqueueJson({{QStringLiteral("model_info"), QJsonObject{{QStringLiteral("qwen.context_length"), 16384}}}});
     AiProvider provider;
     QSignalSpy models(&provider, &AiProvider::modelsFetched);
@@ -81,8 +83,10 @@ void TestAiProvider::openAiModelDiscoveryAndAuthorization() {
     FakeLlmServer server;
     QVERIFY(server.start());
     server.enqueueJson({{QStringLiteral("data"), QJsonArray{
-        QJsonObject{{QStringLiteral("id"), QStringLiteral("qwen")}, {QStringLiteral("max_model_len"), 32768}},
-        QJsonObject{{QStringLiteral("id"), QStringLiteral("gemma")}}}}});
+                                                            QJsonObject{{QStringLiteral("id"), QStringLiteral("qwen")}, {QStringLiteral("max_model_len"), 32768}},
+                                                            QJsonObject{{QStringLiteral("id"), QStringLiteral("gemma")}}}}});
+    server.enqueueJson({{QStringLiteral("data"), QJsonArray{
+                                                            QJsonObject{{QStringLiteral("id"), QStringLiteral("qwen")}, {QStringLiteral("n_ctx"), 65536}}}}});
     AiProvider provider;
     QSignalSpy models(&provider, &AiProvider::modelsFetched);
     QSignalSpy contexts(&provider, &AiProvider::modelContextDetected);
@@ -96,6 +100,17 @@ void TestAiProvider::openAiModelDiscoveryAndAuthorization() {
     QCOMPARE(server.lastRequest().headers.value(QStringLiteral("authorization")), QByteArray("Bearer secret-test-key"));
     QCOMPARE(contexts.size(), 1);
     QCOMPARE(contexts.first().at(2).toInt(), 32768);
+
+    // When configured modelName is stale / missing from server list, context detection falls back to models.first()
+    models.clear();
+    contexts.clear();
+    config.modelName = QStringLiteral("stale-previous-model");
+    provider.fetchAvailableModels(config);
+    QVERIFY(models.wait(5000));
+    QCOMPARE(models.first().at(1).toStringList(), QStringList{QStringLiteral("qwen")});
+    QCOMPARE(contexts.size(), 1);
+    QCOMPARE(contexts.first().at(1).toString(), QStringLiteral("qwen"));
+    QCOMPARE(contexts.first().at(2).toInt(), 65536);
 }
 
 void TestAiProvider::ollamaGeneratePayloadAndThinkingRemoval() {
@@ -117,7 +132,7 @@ void TestAiProvider::ollamaGeneratePayloadAndThinkingRemoval() {
     QCOMPARE(request.path, QStringLiteral("/api/generate"));
     const QJsonObject json = requestJson(request);
     QCOMPARE(json.value(QStringLiteral("model")).toString(), config.modelName);
-    QCOMPARE(json.value(QStringLiteral("system")).toString(), QStringLiteral("System rules"));
+    QCOMPARE(json.value(QStringLiteral("system")).toString(), QStringLiteral("System rules\n/no_think"));
     QCOMPARE(json.value(QStringLiteral("prompt")).toString(), QStringLiteral("User prompt"));
     QVERIFY(!json.value(QStringLiteral("stream")).toBool());
     const QJsonObject options = json.value(QStringLiteral("options")).toObject();
@@ -145,8 +160,78 @@ void TestAiProvider::ollamaChatHistoryPayload() {
     const QJsonArray messages = json.value(QStringLiteral("messages")).toArray();
     QCOMPARE(messages.size(), 4);
     QCOMPARE(messages[0].toObject().value(QStringLiteral("role")).toString(), QStringLiteral("system"));
+    QCOMPARE(messages[0].toObject().value(QStringLiteral("content")).toString(), QStringLiteral("System\n/no_think"));
     QCOMPARE(messages[1].toObject().value(QStringLiteral("content")).toString(), QStringLiteral("Earlier"));
     QCOMPARE(messages[3].toObject().value(QStringLiteral("content")).toString(), QStringLiteral("Next"));
+}
+
+void TestAiProvider::forceNoThinkSystemPromptDirective() {
+    auto& cfgMgr = ConfigManager::instance();
+    const AiBehaviorConfig originalBehavior = cfgMgr.aiBehavior();
+    QVERIFY(originalBehavior.forceNoThinkInSystemPrompt);
+
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    AiProvider provider;
+    QSignalSpy finished(&provider, &AiProvider::requestFinished);
+    const AiConnectionConfig openAiCfg = configFor(server, AiBackendType::OpenAiCompatible);
+
+    auto enqueueOpenAiOk = [&server]() {
+        server.enqueueJson({{QStringLiteral("choices"), QJsonArray{
+                                                                   QJsonObject{{QStringLiteral("message"), QJsonObject{{QStringLiteral("content"), QStringLiteral("ok")}}},
+                                                                               {QStringLiteral("finish_reason"), QStringLiteral("stop")}}}}});
+    };
+
+    // 1. Enabled (default) with empty system prompt -> injects "/no_think" as system message
+    enqueueOpenAiOk();
+    provider.sendRequest(QStringLiteral("nt-1"), QString(), QStringLiteral("Hello"), false, openAiCfg);
+    QVERIFY(finished.wait(5000));
+    {
+        const QJsonArray msgs = requestJson(server.lastRequest()).value(QStringLiteral("messages")).toArray();
+        QCOMPARE(msgs.size(), 2);
+        QCOMPARE(msgs[0].toObject().value(QStringLiteral("role")).toString(), QStringLiteral("system"));
+        QCOMPARE(msgs[0].toObject().value(QStringLiteral("content")).toString(), QStringLiteral("/no_think"));
+    }
+
+    // 2. Enabled when system prompt already contains /no_think -> not duplicated
+    finished.clear();
+    enqueueOpenAiOk();
+    provider.sendRequest(QStringLiteral("nt-2"), QStringLiteral("Rules /no_think"), QStringLiteral("Hello"),
+                         false, openAiCfg);
+    QVERIFY(finished.wait(5000));
+    {
+        const QJsonArray msgs = requestJson(server.lastRequest()).value(QStringLiteral("messages")).toArray();
+        QCOMPARE(msgs.size(), 2);
+        QCOMPARE(msgs[0].toObject().value(QStringLiteral("content")).toString(), QStringLiteral("Rules /no_think"));
+    }
+
+    // 3. Disabled -> system prompt sent verbatim; empty system prompt omits system message
+    AiBehaviorConfig disabledBehavior = originalBehavior;
+    disabledBehavior.forceNoThinkInSystemPrompt = false;
+    cfgMgr.setAiBehavior(disabledBehavior);
+
+    finished.clear();
+    enqueueOpenAiOk();
+    provider.sendRequest(QStringLiteral("nt-3"), QStringLiteral("Rules only"), QStringLiteral("Hello"),
+                         false, openAiCfg);
+    QVERIFY(finished.wait(5000));
+    {
+        const QJsonArray msgs = requestJson(server.lastRequest()).value(QStringLiteral("messages")).toArray();
+        QCOMPARE(msgs.size(), 2);
+        QCOMPARE(msgs[0].toObject().value(QStringLiteral("content")).toString(), QStringLiteral("Rules only"));
+    }
+
+    finished.clear();
+    enqueueOpenAiOk();
+    provider.sendRequest(QStringLiteral("nt-4"), QString(), QStringLiteral("Hello"), false, openAiCfg);
+    QVERIFY(finished.wait(5000));
+    {
+        const QJsonArray msgs = requestJson(server.lastRequest()).value(QStringLiteral("messages")).toArray();
+        QCOMPARE(msgs.size(), 1);
+        QCOMPARE(msgs[0].toObject().value(QStringLiteral("role")).toString(), QStringLiteral("user"));
+    }
+
+    cfgMgr.setAiBehavior(originalBehavior);
 }
 
 void TestAiProvider::openAiStreamingAndReasoning() {
@@ -186,7 +271,7 @@ void TestAiProvider::koboldNativeRequests() {
     server.enqueueJson({{QStringLiteral("result"), QStringLiteral("kobold-model")},
                         {QStringLiteral("max_context_length"), 12288}});
     server.enqueueJson({{QStringLiteral("results"), QJsonArray{
-        QJsonObject{{QStringLiteral("text"), QStringLiteral("Kobold answer")}}}}});
+                                                               QJsonObject{{QStringLiteral("text"), QStringLiteral("Kobold answer")}}}}});
     AiProvider provider;
     QSignalSpy models(&provider, &AiProvider::modelsFetched);
     QSignalSpy contexts(&provider, &AiProvider::modelContextDetected);

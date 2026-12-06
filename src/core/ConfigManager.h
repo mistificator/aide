@@ -67,6 +67,7 @@ struct AiBehaviorConfig {
     AutoSummaryMode autoSummaryMode = AutoSummaryMode::FilesAndProject;
     bool includeDocumentSummaryInPrompt = true;
     bool includeProjectSummaryInPrompt = true;
+    bool forceNoThinkInSystemPrompt = true;
     bool summaryUseSyntaxExtensions = true;
     int promptHistoryLimit = 50;
     ProjectCustomPromptContextMode projectCustomPromptContextMode =

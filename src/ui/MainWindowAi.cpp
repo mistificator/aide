@@ -270,13 +270,19 @@ void MainWindow::onModelsFetchedForStatus(quint64 requestId, const QStringList& 
         m_llmConnectRetriesLeft = 0;
 
         auto cfg = ConfigManager::instance().aiConfig();
-        QString labelModel = cfg.modelName.trimmed();
-        if (labelModel.isEmpty()) {
-            labelModel = models.first();
+        bool configModified = false;
+
+        QString resolvedModel = cfg.modelName.trimmed();
+        if (resolvedModel.isEmpty() || !models.contains(resolvedModel)) {
+            resolvedModel = models.first().trimmed();
+            if (!resolvedModel.isEmpty() && cfg.modelName != resolvedModel) {
+                cfg.modelName = resolvedModel;
+                configModified = true;
+            }
         }
-        if (cfg.contextWindowSource != QStringLiteral("manual")) {
-            const ModelPreset detected = ModelPresets::forModel(labelModel);
-            bool configModified = false;
+
+        if (cfg.contextWindowSource != QStringLiteral("manual") && !resolvedModel.isEmpty()) {
+            const ModelPreset detected = ModelPresets::forModel(resolvedModel);
             if (cfg.contextWindow != detected.contextWindow ||
                 cfg.contextWindowSource != QStringLiteral("name")) {
                 cfg.contextWindow = detected.contextWindow;
@@ -286,10 +292,13 @@ void MainWindow::onModelsFetchedForStatus(quint64 requestId, const QStringList& 
             if (clampOutputLimitsForContextWindow(cfg)) {
                 configModified = true;
             }
-            if (configModified) {
-                ConfigManager::instance().setAiConfig(cfg);
-            }
         }
+
+        if (configModified) {
+            ConfigManager::instance().setAiConfig(cfg);
+        }
+
+        QString labelModel = resolvedModel;
         if (labelModel.length() > 24) {
             labelModel = labelModel.left(22) + "..";
         }
@@ -300,7 +309,7 @@ void MainWindow::onModelsFetchedForStatus(quint64 requestId, const QStringList& 
             QString("Connected to %1 (%2)\nAvailable models: %3\nActive model: %4\nClick to re-test connection.")
                 .arg(cfg.profileName, cfg.endpointUrl)
                 .arg(models.size())
-                .arg(cfg.modelName.isEmpty() ? models.first() : cfg.modelName));
+                .arg(resolvedModel));
 
         // Зелёная лампа — разрешаем очереди обрабатывать задачи
         m_taskQueue->setLlmConnected(true);
@@ -1827,13 +1836,15 @@ void MainWindow::onAiPreferences() {
             LocalLlmProcessManager::instance().syncWithProfile(cfgMgr.aiConfig(), true);
         }
 
-        // Если изменился профиль, URL, ключ, бэкенд или мы ещё не подключены — запускаем Test/Fetch
+        // Если изменился профиль, URL, ключ, модель, бэкенд, локальный процесс или мы ещё не подключены — запускаем Test/Fetch
         const AiConnectionConfig newCfg = cfgMgr.aiConfig();
         if (m_llmConnState != LlmConnectionState::Connected ||
             prevCfg.profileName != newCfg.profileName ||
             prevCfg.backend != newCfg.backend ||
             prevCfg.endpointUrl != newCfg.endpointUrl ||
             prevCfg.apiKey != newCfg.apiKey ||
+            prevCfg.modelName != newCfg.modelName ||
+            prevCfg.useLocalExecutable != newCfg.useLocalExecutable ||
             prevCfg.localExecutablePath != newCfg.localExecutablePath ||
             prevCfg.localCommandLineArgs != newCfg.localCommandLineArgs) {
             startLlmConnectionCheck(true);

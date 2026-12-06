@@ -1,9 +1,12 @@
 // src/ui/AiPreferencesDialog.h
 #pragma once
 #include <QDialog>
+#include <QElapsedTimer>
 #include <QJsonObject>
 #include <QProcess>
+#include <QStringList>
 #include <QTimer>
+#include <QVector>
 #include "../core/ConfigManager.h"
 
 class QComboBox;
@@ -49,6 +52,9 @@ public:
     void syncWithProfile(const AiConnectionConfig& cfg, bool autoStartEnabled);
 
     static qint64 findExternalProcessPid(const QString& execPath, qint64 excludePid = 0);
+    static QVector<qint64> findAllMatchingPids(const QStringList& execPaths,
+                                               qint64 managedRootPid = 0,
+                                               qint64 excludePid = 0);
     static bool terminateExternalProcessPid(qint64 pid);
     static QString normalizeExecPath(const QString& path);
 
@@ -62,11 +68,24 @@ private:
     ~LocalLlmProcessManager() override;
 
     void beginStartInternal(const QString& execPath, const QString& cliArgs);
+    void beginStopSequence(const QStringList& targetExecPaths, TransitionState targetState);
+    void onStopPollTick();
+    void assignProcessToWinJob(qint64 pid);
+    void closeWinJob(bool terminateAll);
     void finishTransitionToIdle();
     void shutdown();
 
+    static void terminatePidsGracefully(const QVector<qint64>& pids);
+    static int terminatePidsForcefully(const QVector<qint64>& pids);
+
     QProcess* m_process = nullptr;
-    QTimer* m_killFallbackTimer = nullptr;
+    QTimer* m_stopPollTimer = nullptr;
+    QElapsedTimer m_stopElapsed;
+    QStringList m_stopTargetExecPaths;
+    bool m_stopForceKillIssued = false;
+    bool m_stopSecondKillIssued = false;
+    void* m_winJobHandle = nullptr;
+
     TransitionState m_transitionState = TransitionState::Idle;
     QString m_launchedExecPath;
     QString m_launchedCliArgs;
@@ -104,6 +123,7 @@ private slots:
     void onStartLocalExecClicked();
     void onStopLocalExecClicked();
     void onRestartLocalExecClicked();
+    void onLocalProcessStateChanged();
     void updateLocalExecProcessUi();
 
     void onPromptSelectionChanged(int index);
@@ -115,6 +135,8 @@ private:
     void saveUiIntoCurrentProfile();
     void loadPromptIntoUi(int index);
     void saveUiIntoCurrentPrompt();
+    void triggerFetchModels(bool allowLocalRetries);
+    void cancelAutoFetchModels();
     static QStringList splitCommaSeparated(const QString& text);
     static QString substituteModelIntoArgs(const QString& currentArgs,
                                            const QString& modelFilePath,
@@ -142,6 +164,11 @@ private:
     QLabel* m_contextSourceLabel = nullptr;
     QString m_contextWindowSource = QStringLiteral("preset");
     quint64 m_modelsRequestId = 0;
+
+    // Автоматический Test / Fetch Models после запуска/перезапуска локальной LLM
+    QTimer m_autoFetchRetryTimer;
+    int m_autoFetchRetriesLeft = 0;
+    bool m_waitingForLocalStartFetch = false;
 
     // Секция локального исполняемого файла нейросети
     QCheckBox* m_useLocalExecCheck = nullptr;
@@ -173,6 +200,7 @@ private:
     QComboBox* m_autoSummaryModeCombo = nullptr;
     QCheckBox* m_useDocSummaryCheck = nullptr;
     QCheckBox* m_useProjSummaryCheck = nullptr;
+    QCheckBox* m_forceNoThinkCheck = nullptr;
     QComboBox* m_projCustomPromptCtxCombo = nullptr;
     QCheckBox* m_useSyntaxExtensionsCheck = nullptr;
     QLineEdit* m_allowedFilenamesEdit = nullptr;
