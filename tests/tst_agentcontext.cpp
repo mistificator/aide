@@ -12,6 +12,7 @@ private slots:
     void tracksClippedReadVisibilityAndResetHints();
     void largeContextWindowUsesExpandedExcerptBudgets();
     void editBudgetReminderTriggersOnlyInEditModeWithoutPatches();
+    void targetFileModeAdaptsContextPrompts();
     void preparationChoosesSmallerBudgetWithoutMutatingJournal();
     void preparationRejectsOversizedPinnedGoal();
     void emptyJournalFitsAtFirstLevel();
@@ -303,6 +304,30 @@ void TestAgentContext::editBudgetReminderTriggersOnlyInEditModeWithoutPatches() 
     const QString finalPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
     QVERIFY(finalPrompt.contains(QStringLiteral("FINAL STEP")));
     QVERIFY(!finalPrompt.contains(QStringLiteral("EDIT BUDGET REMINDER")));
+}
+
+void TestAgentContext::targetFileModeAdaptsContextPrompts() {
+    AgentContextState state = makeState();
+    state.changedFiles = QJsonArray();
+    state.targetFileRel = QStringLiteral("docs/SUMMARY.md");
+    state.editMode = true;
+    state.step = 1;
+    state.maxSteps = 20;
+
+    const QString initialPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
+    QVERIFY(initialPrompt.contains(QStringLiteral("Target file to patch (ONLY file allowed for apply_patch): docs/SUMMARY.md")));
+    QVERIFY(initialPrompt.contains(QStringLiteral("Inspect the target file (docs/SUMMARY.md) first with read_file")));
+
+    state.step = 15;
+    const QString reminderPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
+    QVERIFY(reminderPrompt.contains(QStringLiteral("EDIT BUDGET REMINDER: 5 step(s) remain")));
+    QVERIFY(reminderPrompt.contains(QStringLiteral("target file docs/SUMMARY.md has not been patched yet")));
+    QVERIFY(reminderPrompt.contains(QStringLiteral("call apply_patch on docs/SUMMARY.md now")));
+
+    state.forcePatchOrFinalStep = true;
+    state.forcePatchOrFinalReason = QStringLiteral("Loop detected.");
+    const QString patchOrFinalPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
+    QVERIFY(patchOrFinalPrompt.contains(QStringLiteral("Call apply_patch on docs/SUMMARY.md now")));
 }
 
 void TestAgentContext::preparationChoosesSmallerBudgetWithoutMutatingJournal() {

@@ -30,12 +30,14 @@ signals:
     void resumeRequested();
     void cancelRequested();
     void openResultRequested();
+    void sessionsRequested();
 
 private:
     QPushButton* m_startButton = nullptr;
     QPushButton* m_resumeButton = nullptr;
     QPushButton* m_cancelButton = nullptr;
     QPushButton* m_openResultButton = nullptr;
+    QPushButton* m_sessionsButton = nullptr;
     QLabel* m_statusLabel = nullptr;
     QProgressBar* m_progressBar = nullptr;
     QPlainTextEdit* m_activityView = nullptr;

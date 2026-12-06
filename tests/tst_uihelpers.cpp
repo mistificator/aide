@@ -1,19 +1,33 @@
 #include <QtTest>
 #include <QComboBox>
 #include <QCoreApplication>
-#include <QLineEdit>
+#include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSpinBox>
 #include <QStandardItemModel>
+#include <QTableWidget>
 #include <QTemporaryDir>
+#include <QTextEdit>
 #include <QToolButton>
 #include <QTreeWidget>
+#include "agent/AgentSession.h"
+#include "agent/WorkspaceTools.h"
+#include "ai/AiProvider.h"
+#include "ai/AiTaskQueue.h"
 #include "core/ProjectManager.h"
 #include "ui/AgentDock.h"
+#include "ui/AgentSessionBrowserDialog.h"
 #include "ui/AgentTaskWizard.h"
 #include "ui/AppIcon.h"
 #include "ui/DiffViewerDialog.h"
@@ -31,10 +45,14 @@ private slots:
     void markdownRenderingEscapesAndFormats();
     void skillSelectionAndRefresh();
     void wizardBuildsCompleteRequest();
+    void wizardSupportsCollectAndPatchTargetFileMode();
     void agentWizardHasDistinctIcon();
     void taskWizardAcceptsEmptyGoal();
     void agentDockShowsProgressAndFormattedTrace();
     void agentGoalCanBeFilledFromHistory();
+    void promptHistoryPersistsAdvancedFieldsAndIgnoresForNonAgent();
+    void promptResultEmitsRawMarkdownForNewAgentTask();
+    void agentDockSessionsButtonAndSessionBrowserDialog();
     void diffViewerShowsBeforeAndAfter();
     void promptResultStreamingModesAndSnippets();
     void projectFileSelectorPresets();
@@ -202,6 +220,84 @@ void TestUiHelpers::wizardBuildsCompleteRequest() {
     ConfigManager::instance().setLastAgentTaskType({});
 }
 
+void TestUiHelpers::wizardSupportsCollectAndPatchTargetFileMode() {
+    ConfigManager::instance().setLastAgentTaskType({});
+    QTemporaryDir projectDir;
+    QVERIFY(projectDir.isValid());
+    QVERIFY(TestUtils::writeFile(projectDir.filePath("src/a.cpp"), "int a() { return 1; }\n"));
+    QVERIFY(TestUtils::writeFile(projectDir.filePath("docs/SUMMARY.md"), "# Summary\n"));
+
+    AgentTaskWizard wizard(QStringLiteral("Collect architecture facts"),
+                           QStringLiteral("src/a.cpp"), {}, {});
+    wizard.setProjectRootPath(projectDir.path());
+    wizard.setProjectFiles({QStringLiteral("src/a.cpp"), QStringLiteral("docs/SUMMARY.md")});
+
+    auto* targetRow = wizard.findChild<QWidget*>(QStringLiteral("targetFileRowWidget"));
+    auto* targetEdit = wizard.findChild<QLineEdit*>(QStringLiteral("targetFileEdit"));
+    auto* targetBrowseBtn = wizard.findChild<QPushButton*>(QStringLiteral("targetFileBrowseButton"));
+    auto* scopeEdit = wizard.findChild<QLineEdit*>(QStringLiteral("scopeEdit"));
+    auto* maxFilesSpin = wizard.findChild<QSpinBox*>(QStringLiteral("maxChangedFilesSpin"));
+    auto* modeCombo = wizard.findChild<QComboBox*>(QStringLiteral("accessModeCombo"));
+    QVERIFY(targetRow && targetEdit && targetBrowseBtn && scopeEdit && maxFilesSpin && modeCombo);
+
+    QVERIFY(targetRow->isHidden());
+    QVERIFY(targetBrowseBtn->isEnabled());
+
+    QComboBox* templates = nullptr;
+    for (QComboBox* combo : wizard.findChildren<QComboBox*>()) {
+        if (combo->findData(QStringLiteral("summary")) >= 0) {
+            templates = combo;
+            break;
+        }
+    }
+    QVERIFY(templates);
+    templates->setCurrentIndex(templates->findData(QStringLiteral("summary")));
+
+    QCOMPARE(modeCombo->currentData().toInt(), static_cast<int>(AgentTaskAccessMode::EditTargetFile));
+    QVERIFY(!targetRow->isHidden());
+    QCOMPARE(targetEdit->text(), QStringLiteral("src/a.cpp"));
+    QCOMPARE(maxFilesSpin->value(), 1);
+    QVERIFY(!maxFilesSpin->isEnabled());
+
+    scopeEdit->setText(QStringLiteral("src"));
+    targetEdit->setText(QStringLiteral("docs\\SUMMARY.md"));
+
+    const AgentTaskRequest req = wizard.request();
+    QCOMPARE(req.taskType, QStringLiteral("summary"));
+    QCOMPARE(req.accessMode, AgentTaskAccessMode::EditTargetFile);
+    QCOMPARE(req.scope, QStringLiteral("src"));
+    QCOMPARE(req.targetFile, QStringLiteral("docs/SUMMARY.md"));
+    QCOMPARE(req.maxChangedFiles, 1);
+    QVERIFY(req.goal.contains(QStringLiteral("AUTHORIZED READ SCOPE: src")));
+    QVERIFY(req.goal.contains(QStringLiteral("TARGET FILE TO PATCH: docs/SUMMARY.md")));
+
+    // setInitialRequest prefills goal, scope, targetFile, and advanced fields and expands advanced section
+    AgentTaskWizard prefilled(QString(), QStringLiteral("src/a.cpp"), {}, {});
+    prefilled.setProjectRootPath(projectDir.path());
+    AgentTaskRequest initReq;
+    initReq.taskType = QStringLiteral("summary");
+    initReq.accessMode = AgentTaskAccessMode::EditTargetFile;
+    initReq.goal = QStringLiteral("Update docs from findings");
+    initReq.expectedResult = QStringLiteral("Structured Markdown table");
+    initReq.constraints = QStringLiteral("Keep existing headings");
+    initReq.scope = QStringLiteral("src");
+    initReq.targetFile = QStringLiteral("docs/SUMMARY.md");
+    prefilled.setInitialRequest(initReq, true);
+
+    auto* advToggle = prefilled.findChild<QToolButton*>(QStringLiteral("advancedDetailsToggle"));
+    auto* advContainer = prefilled.findChild<QWidget*>(QStringLiteral("advancedDetailsContainer"));
+    QVERIFY(advToggle && advContainer);
+    QVERIFY(advToggle->isChecked());
+    QVERIFY(!advContainer->isHidden());
+    QCOMPARE(prefilled.goalText(), QStringLiteral("Update docs from findings"));
+    QCOMPARE(prefilled.advancedFields().expectedResult, QStringLiteral("Structured Markdown table"));
+    QCOMPARE(prefilled.advancedFields().constraints, QStringLiteral("Keep existing headings"));
+    QCOMPARE(prefilled.request().targetFile, QStringLiteral("docs/SUMMARY.md"));
+    QCOMPARE(prefilled.request().scope, QStringLiteral("src"));
+
+    ConfigManager::instance().setLastAgentTaskType({});
+}
+
 void TestUiHelpers::agentWizardHasDistinctIcon() {
     const QImage wizard = AppIcon::renderActionPixmap(AppIcon::ActionIcon::AgentTaskWizard, 32).toImage();
     const QImage prompt = AppIcon::renderActionPixmap(AppIcon::ActionIcon::ProjectCustomPrompt, 32).toImage();
@@ -281,6 +377,269 @@ void TestUiHelpers::agentGoalCanBeFilledFromHistory() {
     AgentTaskWizard wizard(useAgent.first().first().toString(), QStringLiteral("src/main.cpp"), {}, {});
     QCOMPARE(wizard.goalText(), item.text);
     ConfigManager::instance().setPromptHistory({});
+}
+
+void TestUiHelpers::promptHistoryPersistsAdvancedFieldsAndIgnoresForNonAgent() {
+    auto& cfg = ConfigManager::instance();
+    cfg.setPromptHistory({});
+
+    PromptHistoryAdvancedFields adv;
+    adv.expectedResult = QStringLiteral("Zero crashes on reload");
+    adv.actualResult = QStringLiteral("Crash when list is empty");
+    adv.acceptanceCriteria = QStringLiteral("Unit test passes");
+    adv.constraints = QStringLiteral("Keep public API intact");
+
+    const QString goal = QStringLiteral("Stabilize reload handler");
+    cfg.addPromptToHistory(goal, adv, true);
+
+    // Reload from disk to verify JSON persistence of advanced fields
+    cfg.loadConfig();
+    QCOMPARE(cfg.promptHistory().size(), 1);
+    QVERIFY(cfg.promptHistory().first().hasAdvancedFields());
+    QCOMPARE(cfg.promptHistory().first().advanced, adv);
+
+    // Non-agent history addition with identical text must preserve existing advanced fields
+    cfg.addPromptToHistory(goal);
+    QCOMPARE(cfg.promptHistory().size(), 1);
+    QCOMPARE(cfg.promptHistory().first().advanced, adv);
+
+    PromptHistoryDock history;
+    auto* list = history.findChild<QListWidget*>();
+    QVERIFY(list);
+    QCOMPARE(list->count(), 1);
+    QVERIFY(list->item(0)->text().startsWith(QStringLiteral("[ADV] ")));
+    QVERIFY(list->item(0)->toolTip().contains(QStringLiteral("[Agent Advanced Details]")));
+    QVERIFY(list->item(0)->toolTip().contains(QStringLiteral("Keep public API intact")));
+
+    // Searching by text inside an advanced field matches the item
+    auto* searchEdit = history.findChild<QLineEdit*>();
+    QVERIFY(searchEdit);
+    searchEdit->setText(QStringLiteral("public API intact"));
+    QCOMPARE(list->count(), 1);
+    searchEdit->clear();
+    QCOMPARE(list->count(), 1);
+
+    // Non-agent buttons emit only the plain prompt text (advanced fields ignored)
+    QSignalSpy docSpy(&history, &PromptHistoryDock::usePromptRequested);
+    QSignalSpy projSpy(&history, &PromptHistoryDock::useProjectPromptRequested);
+    PromptHistoryItem capturedAgentItem;
+    int agentSignalCount = 0;
+    connect(&history, &PromptHistoryDock::useAgentHistoryItemRequested, this,
+            [&](const PromptHistoryItem& item) {
+                capturedAgentItem = item;
+                ++agentSignalCount;
+            });
+
+    QPushButton* docBtn = nullptr;
+    QPushButton* projBtn = nullptr;
+    QPushButton* saveBtn = nullptr;
+    for (QPushButton* btn : history.findChildren<QPushButton*>()) {
+        if (btn->text() == QStringLiteral("Doc Prompt...")) docBtn = btn;
+        else if (btn->text() == QStringLiteral("Project...")) projBtn = btn;
+        else if (btn->text() == QStringLiteral("Save Changes")) saveBtn = btn;
+    }
+    auto* agentBtn = history.findChild<QPushButton*>(QStringLiteral("useAgentPromptButton"));
+    QVERIFY(docBtn && projBtn && agentBtn && saveBtn);
+
+    docBtn->click();
+    QCOMPARE(docSpy.size(), 1);
+    QCOMPARE(docSpy.first().first().toString(), goal);
+
+    projBtn->click();
+    QCOMPARE(projSpy.size(), 1);
+    QCOMPARE(projSpy.first().first().toString(), goal);
+
+    agentBtn->click();
+    QCOMPARE(agentSignalCount, 1);
+    QCOMPARE(capturedAgentItem.text, goal);
+    QCOMPARE(capturedAgentItem.advanced, adv);
+
+    // Feeding captured item into AgentTaskWizard restores advanced fields and auto-expands section
+    AgentTaskWizard wizard(capturedAgentItem.text, QStringLiteral("src/main.cpp"), {}, {});
+    wizard.setAdvancedFields(capturedAgentItem.advanced);
+    auto* wizToggle = wizard.findChild<QToolButton*>(QStringLiteral("advancedDetailsToggle"));
+    auto* wizContainer = wizard.findChild<QWidget*>(QStringLiteral("advancedDetailsContainer"));
+    QVERIFY(wizToggle && wizContainer);
+    QVERIFY(wizToggle->isChecked());
+    QVERIFY(!wizContainer->isHidden());
+    QCOMPARE(wizard.advancedFields(), adv);
+
+    // Editing an advanced field inside PromptHistoryDock enables Save Changes and persists it
+    auto* expectedEdit = history.findChild<QPlainTextEdit*>(QStringLiteral("historyExpectedEdit"));
+    QVERIFY(expectedEdit);
+    expectedEdit->setPlainText(QStringLiteral("Zero crashes on reload or reset"));
+    QVERIFY(saveBtn->isEnabled());
+    saveBtn->click();
+    QCOMPARE(cfg.promptHistory().first().advanced.expectedResult,
+             QStringLiteral("Zero crashes on reload or reset"));
+
+    cfg.setPromptHistory({});
+}
+
+void TestUiHelpers::promptResultEmitsRawMarkdownForNewAgentTask() {
+    QTemporaryDir project;
+    QVERIFY(project.isValid());
+    QVERIFY(TestUtils::writeFile(project.filePath("src/main.cpp"), "int main() { return 0; }\n"));
+
+    ProjectPromptResultDialog agentResult(QStringLiteral("Explore Project"), project.path(),
+                                          QStringLiteral("agent:42"), {}, QStringLiteral("Inspect"), nullptr, false);
+    auto* newTaskBtn = agentResult.findChild<QPushButton*>(QStringLiteral("newAgentTaskButton"));
+    QVERIFY(newTaskBtn);
+    QVERIFY(newTaskBtn->isHidden());
+
+    agentResult.setAgentFollowUpEnabled(true);
+    QVERIFY(!newTaskBtn->isHidden());
+    QVERIFY(!newTaskBtn->isEnabled());
+
+    const QString rawMarkdown = QStringLiteral(
+        "## Root Cause\n\nFix `src/main.cpp:1`:\n\n```cpp\nint main() { return 1; }\n```\n");
+    agentResult.finalizeResponse(rawMarkdown);
+    QVERIFY(newTaskBtn->isEnabled());
+
+    QSignalSpy startTaskSpy(&agentResult, &ProjectPromptResultDialog::startAgentTaskRequested);
+    newTaskBtn->click();
+    QCOMPARE(startTaskSpy.size(), 1);
+    QCOMPARE(startTaskSpy.first().first().toString(), rawMarkdown.trimmed());
+
+    // Embedded MarkdownDocumentViewer never exposes the New Agent Task button
+    ProjectPromptResultDialog embedded(project.path());
+    embedded.setAgentFollowUpEnabled(true);
+    embedded.setDocumentContent(rawMarkdown, project.path());
+    auto* embeddedBtn = embedded.findChild<QPushButton*>(QStringLiteral("newAgentTaskButton"));
+    QVERIFY(embeddedBtn);
+    QVERIFY(embeddedBtn->isHidden());
+}
+
+void TestUiHelpers::agentDockSessionsButtonAndSessionBrowserDialog() {
+    // 1. AgentDock "Sessions..." button behavior
+    AgentDock dock;
+    auto* sessionsBtn = dock.findChild<QPushButton*>(QStringLiteral("agentSessionsButton"));
+    QVERIFY(sessionsBtn);
+    QVERIFY(!sessionsBtn->isEnabled());
+
+    QSignalSpy sessionsSpy(&dock, &AgentDock::sessionsRequested);
+    dock.setProjectAvailable(true);
+    QVERIFY(sessionsBtn->isEnabled());
+    dock.setRunning(true);
+    QVERIFY(sessionsBtn->isEnabled());
+    sessionsBtn->click();
+    QCOMPARE(sessionsSpy.size(), 1);
+
+    // 2. AgentSessionBrowserDialog listing, filtering, preview, signals, and deletion
+    QTemporaryDir projectDir;
+    QVERIFY(projectDir.isValid());
+    QVERIFY(TestUtils::writeFile(projectDir.filePath("src/main.cpp"), "int main() { return 0; }\n"));
+    QVERIFY(TestUtils::writeFile(projectDir.filePath("docs/OVERVIEW.md"), "# Overview\n"));
+
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(projectDir.path()));
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession session(&project, &queue, &tools);
+
+    const QString sessionsDir = session.sessionsDirectoryPath();
+    QVERIFY(QDir().mkpath(sessionsDir));
+
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    auto writeJournal = [&](const QString& fileName, const QString& id, const QString& taskType,
+                            AgentTaskAccessMode mode, const QString& scope, const QString& targetFile,
+                            const QString& status, const QString& answer, const QDateTime& updated) {
+        const QJsonObject root{
+            {QStringLiteral("version"), 1},
+            {QStringLiteral("session_id"), id},
+            {QStringLiteral("project_root"), QDir::cleanPath(project.projectRootPath())},
+            {QStringLiteral("goal"), QStringLiteral("PRIMARY GOAL:\nGoal for ") + id},
+            {QStringLiteral("active_file"), QStringLiteral("src/main.cpp")},
+            {QStringLiteral("task_type"), taskType},
+            {QStringLiteral("scope"), scope},
+            {QStringLiteral("target_file"), targetFile},
+            {QStringLiteral("access_mode"), static_cast<int>(mode)},
+            {QStringLiteral("max_changed_files"), mode == AgentTaskAccessMode::EditTargetFile ? 1 : 2},
+            {QStringLiteral("system_prompt"), QStringLiteral("System")},
+            {QStringLiteral("status"), status},
+            {QStringLiteral("final_answer"), answer},
+            {QStringLiteral("step"), 3},
+            {QStringLiteral("max_steps"), 12},
+            {QStringLiteral("created_at"), updated.addSecs(-60).toString(Qt::ISODate)},
+            {QStringLiteral("updated_at"), updated.toString(Qt::ISODate)},
+            {QStringLiteral("changed_files"), QJsonArray{}},
+            {QStringLiteral("events"), QJsonArray{}}
+        };
+        const QString path = QDir(sessionsDir).filePath(fileName);
+        [&]() { QVERIFY(TestUtils::writeFile(path, QJsonDocument(root).toJson(QJsonDocument::Indented))); }();
+        return path;
+    };
+
+    const QString pathCompleted = writeJournal(
+        QStringLiteral("s1.json"), QStringLiteral("sess-completed"), QStringLiteral("summary"),
+        AgentTaskAccessMode::EditTargetFile, QStringLiteral("src"), QStringLiteral("docs/OVERVIEW.md"),
+        QStringLiteral("completed"), QStringLiteral("## Summary\nAll items collected."), now.addSecs(-10));
+    const QString pathPaused = writeJournal(
+        QStringLiteral("s2.json"), QStringLiteral("sess-paused"), QStringLiteral("fix"),
+        AgentTaskAccessMode::EditWithDiffApproval, QStringLiteral("src/core"), QString(),
+        QStringLiteral("paused"), QString(), now.addSecs(-120));
+
+    AgentSessionBrowserDialog browser(&session);
+    browser.setConfirmDelete(false);
+
+    auto* table = browser.findChild<QTableWidget*>(QStringLiteral("agentSessionTable"));
+    auto* searchEdit = browser.findChild<QLineEdit*>(QStringLiteral("sessionBrowserSearchEdit"));
+    auto* statusFilter = browser.findChild<QComboBox*>(QStringLiteral("sessionBrowserStatusFilter"));
+    auto* detailsPreview = browser.findChild<QPlainTextEdit*>(QStringLiteral("sessionBrowserDetailsPreview"));
+    auto* openResultBtn = browser.findChild<QPushButton*>(QStringLiteral("browserOpenResultButton"));
+    auto* newTaskBtn = browser.findChild<QPushButton*>(QStringLiteral("browserNewTaskFromResultButton"));
+    auto* loadDockBtn = browser.findChild<QPushButton*>(QStringLiteral("browserLoadInDockButton"));
+    auto* resumeBtn = browser.findChild<QPushButton*>(QStringLiteral("browserResumeButton"));
+    auto* deleteBtn = browser.findChild<QPushButton*>(QStringLiteral("browserDeleteButton"));
+    QVERIFY(table && searchEdit && statusFilter && detailsPreview &&
+            openResultBtn && newTaskBtn && loadDockBtn && resumeBtn && deleteBtn);
+
+    QCOMPARE(browser.visibleSessionCount(), 2);
+    QCOMPARE(QFileInfo(browser.selectedSessionFilePath()), QFileInfo(pathCompleted));
+    QVERIFY(detailsPreview->toPlainText().contains(QStringLiteral("Target file to patch: docs/OVERVIEW.md")));
+    QVERIFY(openResultBtn->isEnabled());
+    QVERIFY(newTaskBtn->isEnabled());
+    QVERIFY(loadDockBtn->isEnabled());
+    QVERIFY(!resumeBtn->isEnabled());
+    QVERIFY(deleteBtn->isEnabled());
+
+    QSignalSpy openResultSpy(&browser, &AgentSessionBrowserDialog::openResultRequested);
+    QSignalSpy loadDockSpy(&browser, &AgentSessionBrowserDialog::loadInDockRequested);
+    openResultBtn->click();
+    QCOMPARE(openResultSpy.size(), 1);
+    QCOMPARE(QFileInfo(openResultSpy.first().first().toString()), QFileInfo(pathCompleted));
+
+    loadDockBtn->click();
+    QCOMPARE(loadDockSpy.size(), 1);
+    QCOMPARE(QFileInfo(loadDockSpy.first().first().toString()), QFileInfo(pathCompleted));
+
+    // Switch selection to paused session
+    table->selectRow(1);
+    QCOMPARE(QFileInfo(browser.selectedSessionFilePath()), QFileInfo(pathPaused));
+    QVERIFY(!openResultBtn->isEnabled());
+    QVERIFY(!newTaskBtn->isEnabled());
+    QVERIFY(resumeBtn->isEnabled());
+
+    // Filter by resumable status
+    statusFilter->setCurrentIndex(statusFilter->findData(QStringLiteral("resumable")));
+    QCOMPARE(browser.visibleSessionCount(), 1);
+    QCOMPARE(QFileInfo(browser.selectedSessionFilePath()), QFileInfo(pathPaused));
+
+    // Filter by target file name
+    statusFilter->setCurrentIndex(statusFilter->findData(QStringLiteral("all")));
+    searchEdit->setText(QStringLiteral("OVERVIEW.md"));
+    QCOMPARE(browser.visibleSessionCount(), 1);
+    QCOMPARE(QFileInfo(browser.selectedSessionFilePath()), QFileInfo(pathCompleted));
+
+    // Delete paused session
+    searchEdit->clear();
+    QCOMPARE(browser.visibleSessionCount(), 2);
+    table->selectRow(1);
+    deleteBtn->click();
+    QCOMPARE(browser.visibleSessionCount(), 1);
+    QVERIFY(!QFileInfo::exists(pathPaused));
+    QVERIFY(QFileInfo::exists(pathCompleted));
 }
 
 void TestUiHelpers::diffViewerShowsBeforeAndAfter() {

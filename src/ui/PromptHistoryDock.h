@@ -10,6 +10,8 @@ class QListWidgetItem;
 class QPlainTextEdit;
 class QPushButton;
 class QLabel;
+class QToolButton;
+class QWidget;
 
 class PromptHistoryDock : public QDockWidget {
     Q_OBJECT
@@ -23,6 +25,7 @@ signals:
     void usePromptRequested(const QString& promptText);
     void useProjectPromptRequested(const QString& promptText);
     void useAgentPromptRequested(const QString& promptText);
+    void useAgentHistoryItemRequested(const PromptHistoryItem& item);
 
 private slots:
     void onSearchTextChanged(const QString& text);
@@ -42,6 +45,9 @@ private:
     int currentHistoryIndex() const;
     void selectByHash(const QString& sha256);
     void updateButtonsState();
+    void updateAdvancedToggleLabel();
+    PromptHistoryAdvancedFields currentEditedAdvanced() const;
+    void setEditedAdvanced(const PromptHistoryAdvancedFields& fields);
 
     QLineEdit* m_searchEdit = nullptr;
     QLabel* m_countLabel = nullptr;
@@ -56,6 +62,12 @@ private:
     QPushButton* m_deleteBtn = nullptr;
 
     QPlainTextEdit* m_editorEdit = nullptr;
+    QToolButton* m_advancedToggle = nullptr;
+    QWidget* m_advancedContainer = nullptr;
+    QPlainTextEdit* m_expectedEdit = nullptr;
+    QPlainTextEdit* m_actualEdit = nullptr;
+    QPlainTextEdit* m_acceptanceEdit = nullptr;
+    QPlainTextEdit* m_constraintsEdit = nullptr;
     QPushButton* m_saveEditBtn = nullptr;
     QPushButton* m_addNewBtn = nullptr;
 

@@ -39,10 +39,14 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
     m_openResultButton = new QPushButton(QStringLiteral("Open Result"), page);
     m_openResultButton->setObjectName(QStringLiteral("agentOpenResultButton"));
     m_openResultButton->setToolTip(QStringLiteral("Open the agent's final report in a Markdown window"));
+    m_sessionsButton = new QPushButton(QStringLiteral("Sessions..."), page);
+    m_sessionsButton->setObjectName(QStringLiteral("agentSessionsButton"));
+    m_sessionsButton->setToolTip(QStringLiteral("Browse, inspect, resume, or delete saved agent sessions for this project"));
     buttonRow->addWidget(m_startButton);
     buttonRow->addWidget(m_resumeButton);
     buttonRow->addWidget(m_cancelButton);
     buttonRow->addWidget(m_openResultButton);
+    buttonRow->addWidget(m_sessionsButton);
     buttonRow->addStretch();
     layout->addLayout(buttonRow);
 
@@ -84,6 +88,10 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
         if (m_running || !m_resultAvailable) return;
         emit openResultRequested();
     });
+    connect(m_sessionsButton, &QPushButton::clicked, this, [this]() {
+        if (!m_projectAvailable) return;
+        emit sessionsRequested();
+    });
     updateButtons();
 }
 
@@ -93,6 +101,9 @@ void AgentDock::updateButtons() {
     m_cancelButton->setEnabled(m_running);
     if (m_openResultButton) {
         m_openResultButton->setEnabled(!m_running && m_resultAvailable);
+    }
+    if (m_sessionsButton) {
+        m_sessionsButton->setEnabled(m_projectAvailable);
     }
     if (m_running) m_statusLabel->setText(QStringLiteral("Agent is running. Patch proposals require diff approval."));
     else if (!m_projectAvailable) m_statusLabel->setText(QStringLiteral("Open a project to start an agent session."));

@@ -1,3 +1,4 @@
+// src/agent/AgentTaskTemplates.h
 #pragma once
 #include <QString>
 #include <QStringList>
@@ -6,7 +7,8 @@
 enum class AgentTaskAccessMode {
     ReadOnly = 0,
     PlanOnly = 1,
-    EditWithDiffApproval = 2
+    EditWithDiffApproval = 2,
+    EditTargetFile = 3
 };
 
 struct AgentTaskRequest {
@@ -17,6 +19,7 @@ struct AgentTaskRequest {
     QString acceptanceCriteria;
     QString constraints;
     QString scope;
+    QString targetFile;
     QString activeFileRel;
     QStringList selectedSkills;
     AgentTaskAccessMode accessMode = AgentTaskAccessMode::ReadOnly;
@@ -41,4 +44,8 @@ public:
     static QString promptKeyForTaskType(const QString& taskType);
     static QString buildGoal(const AgentTaskRequest& request);
     static QString accessModeName(AgentTaskAccessMode mode);
+    static bool isEditMode(AgentTaskAccessMode mode) {
+        return mode == AgentTaskAccessMode::EditWithDiffApproval ||
+               mode == AgentTaskAccessMode::EditTargetFile;
+    }
 };

@@ -108,6 +108,15 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
         "QPushButton:hover { background-color: #69ff94; }");
     m_continueGenBtn->hide();
 
+    m_newAgentTaskBtn = new QPushButton("New Agent Task...", m_topBarWidget);
+    m_newAgentTaskBtn->setObjectName(QStringLiteral("newAgentTaskButton"));
+    m_newAgentTaskBtn->setToolTip("Open Agent Task Wizard with this result prefilled as the agent's goal");
+    m_newAgentTaskBtn->setStyleSheet(
+        "QPushButton { background-color: #50fa7b; color: #191a24; border: none; border-radius: 4px; padding: 4px 10px; font-weight: bold; }"
+        "QPushButton:hover { background-color: #69ff94; }"
+        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    m_newAgentTaskBtn->hide();
+
     const QString modeBtnStyle =
         "QPushButton { background-color: #282a36; color: #f8f8f2; border: 1px solid #44475a; "
         "border-radius: 4px; padding: 4px 8px; font-size: 11px; font-weight: bold; }"
@@ -137,6 +146,7 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
     topBar->addWidget(m_statusLabel);
     topBar->addWidget(m_cancelBtn);
     topBar->addWidget(m_continueGenBtn);
+    topBar->addWidget(m_newAgentTaskBtn);
     topBar->addStretch();
     topBar->addWidget(m_rawModeBtn);
     topBar->addWidget(m_renderedModeBtn);
@@ -300,6 +310,7 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
     mainLay->addWidget(m_followUpBox);
 
     connect(m_continueGenBtn, &QPushButton::clicked, this, &ProjectPromptResultDialog::onContinueCutOffClicked);
+    connect(m_newAgentTaskBtn, &QPushButton::clicked, this, &ProjectPromptResultDialog::onNewAgentTaskClicked);
     connect(m_sendFollowUpBtn, &QPushButton::clicked, this, &ProjectPromptResultDialog::onSendFollowUpClicked);
 
     m_replaceInEditorBtn->setEnabled(false);
@@ -329,6 +340,7 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
         if (m_leftStack->currentWidget() == m_rawView && !m_isStreaming && !m_updatingRenderedView) {
             m_markdownText = m_rawView->toPlainText();
             parseCodeSnippetsFromMarkdown();
+            updateAgentFollowUpButtonState();
         }
     });
 
@@ -359,6 +371,24 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
             m_streamRenderTimer.start(50);
         }
     });
+
+    updateAgentFollowUpButtonState();
+}
+
+void ProjectPromptResultDialog::setAgentFollowUpEnabled(bool enabled) {
+    m_agentFollowUpEnabled = enabled;
+    updateAgentFollowUpButtonState();
+}
+
+void ProjectPromptResultDialog::updateAgentFollowUpButtonState() {
+    if (!m_newAgentTaskBtn) return;
+    const bool showBtn = m_agentFollowUpEnabled &&
+                         m_viewerMode == MarkdownViewerMode::ProjectPromptResult;
+    m_newAgentTaskBtn->setVisible(showBtn);
+    const QString currentText = (m_leftStack && m_leftStack->currentWidget() == m_rawView)
+                                    ? m_rawView->toPlainText()
+                                    : m_markdownText;
+    m_newAgentTaskBtn->setEnabled(showBtn && !m_isStreaming && !currentText.trimmed().isEmpty());
 }
 
 void ProjectPromptResultDialog::setDisplaySubMode(MarkdownDisplaySubMode subMode) {
@@ -400,6 +430,7 @@ void ProjectPromptResultDialog::setDocumentContent(const QString& markdownText, 
     m_streamRenderTimer.stop();
     m_markdownText = markdownText;
     setDisplaySubMode(m_subMode);
+    updateAgentFollowUpButtonState();
 }
 
 void ProjectPromptResultDialog::refreshProjectFilesIndex() {
@@ -488,6 +519,7 @@ void ProjectPromptResultDialog::beginFollowUpStream(const QString& newTaskId,
     m_sendFollowUpBtn->setEnabled(false);
     m_statusLabel->setStyleSheet("color: #8be9fd; font-weight: bold;");
     m_statusLabel->setText("AI: Continuing Markdown response...");
+    updateAgentFollowUpButtonState();
     renderMarkdownView(true);
 }
 
@@ -527,6 +559,7 @@ void ProjectPromptResultDialog::finalizeResponse(const QString& fullMarkdownText
     m_followUpBox->setVisible(m_allowFollowUp);
     renderMarkdownView(false);
     parseCodeSnippetsFromMarkdown();
+    updateAgentFollowUpButtonState();
 
     m_statusLabel->setStyleSheet("color: #50fa7b; font-weight: bold;");
     m_statusLabel->setText(QString("Completed: %1 chars | Extracted %2 code block(s)")
@@ -555,6 +588,7 @@ void ProjectPromptResultDialog::markFailedOrCancelled(const QString& message) {
     m_statusLabel->setText(message);
     renderMarkdownView(false);
     parseCodeSnippetsFromMarkdown();
+    updateAgentFollowUpButtonState();
 }
 
 void ProjectPromptResultDialog::renderMarkdownView(bool scrollToBottom) {
@@ -620,6 +654,15 @@ void ProjectPromptResultDialog::onSaveFullMarkdown() {
 
 void ProjectPromptResultDialog::onOpenFullMarkdownInEditor() {
     emit openContentInEditorRequested("project_ai_response.md", m_markdownText, "markdown");
+}
+
+void ProjectPromptResultDialog::onNewAgentTaskClicked() {
+    if (m_isStreaming) return;
+    const QString rawMarkdown = (m_leftStack && m_leftStack->currentWidget() == m_rawView)
+                                    ? m_rawView->toPlainText().trimmed()
+                                    : m_markdownText.trimmed();
+    if (rawMarkdown.isEmpty()) return;
+    emit startAgentTaskRequested(rawMarkdown);
 }
 
 void ProjectPromptResultDialog::onContinueCutOffClicked() {
@@ -848,7 +891,7 @@ QVector<ExtractedCodeSnippet> ProjectPromptResultDialog::extractSnippets(const Q
 
                 QString detectedPath = fenceHintPath;
                 if (detectedPath.isEmpty()) {
-                    static const QRegularExpression rxHr(R"(^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$)");
+                    static const QRegularExpression rxHr(R"(^(?:-\s*){3,}$|^(?:\*\s*){3,}$\vert{}^(?:_\s*){3,}$)");
                     static const QRegularExpression rxLabelLine(
                         R"(^(?:[#]+|\*{1,2}|[-+]\s+\*{0,2})?\s*(?:File(?:\s*name)?|Path|Файл)\s*[:\-])",
                         QRegularExpression::CaseInsensitiveOption);

@@ -209,7 +209,9 @@ QJsonObject ConfigManager::defaultPromptTemplates() {
         {"AgentDocumentEdit",
          "Work on the document as prose, not source code. Preserve facts, established terminology and authorial voice. In edit mode propose only focused changes to the existing document through diff approval."},
         {"AgentSummaryCrawler",
-         "Search the entire project to gather all information relevant to the given topic. Summarize the findings into a structured overview, including references to the source files, and save the final result to the single specified output file."},
+         "Search the project within the stated scope to gather all information relevant to the given topic. "
+         "Inspect the existing target file first, synthesize the findings into a structured overview with project-relative source references, "
+         "and update only that single existing target file through approved patches."},
         {"ExplainText",
          "Explain the meaning, structure, central ideas or events, and notable details of the following text clearly and concisely. "
          "Do not rewrite the source text; provide the explanation in Markdown:"},
@@ -305,6 +307,7 @@ void ConfigManager::setPromptHistory(const QVector<PromptHistoryItem>& items) {
     for (auto it : items) {
         it.text = it.text.trimmed();
         if (it.text.isEmpty()) continue;
+        it.advanced = it.advanced.trimmed();
         it.sha256 = computePromptHash(it.text);
         if (seenHashes.contains(it.sha256)) continue;
         seenHashes.insert(it.sha256);
@@ -318,11 +321,18 @@ void ConfigManager::setPromptHistory(const QVector<PromptHistoryItem>& items) {
 }
 
 void ConfigManager::addPromptToHistory(const QString& promptText) {
-    QString clean = promptText.trimmed();
+    addPromptToHistory(promptText, {}, false);
+}
+
+void ConfigManager::addPromptToHistory(const QString& promptText,
+                                       const PromptHistoryAdvancedFields& advanced,
+                                       bool overwriteWhenEmpty) {
+    const QString clean = promptText.trimmed();
     if (clean.isEmpty()) return;
 
-    QString hash = computePromptHash(clean);
-    QDateTime now = QDateTime::currentDateTimeUtc();
+    const PromptHistoryAdvancedFields cleanAdv = advanced.trimmed();
+    const QString hash = computePromptHash(clean);
+    const QDateTime now = QDateTime::currentDateTimeUtc();
 
     int existingIdx = -1;
     for (int i = 0; i < m_promptHistory.size(); ++i) {
@@ -341,6 +351,9 @@ void ConfigManager::addPromptToHistory(const QString& promptText) {
         PromptHistoryItem item = m_promptHistory.takeAt(existingIdx);
         item.text = clean;
         item.updatedAt = now;
+        if (!cleanAdv.isEmpty() || overwriteWhenEmpty) {
+            item.advanced = cleanAdv;
+        }
         if (item.pinned) {
             m_promptHistory.prepend(item);
         } else {
@@ -356,6 +369,7 @@ void ConfigManager::addPromptToHistory(const QString& promptText) {
         item.sha256 = hash;
         item.pinned = false;
         item.updatedAt = now;
+        item.advanced = cleanAdv;
         m_promptHistory.insert(firstUnpinnedIdx, item);
     }
 
@@ -556,6 +570,13 @@ void ConfigManager::loadConfig() {
                 item.pinned = po["pinned"].toBool(false);
                 item.updatedAt = QDateTime::fromString(po["updatedAt"].toString(), Qt::ISODate);
                 if (!item.updatedAt.isValid()) item.updatedAt = QDateTime::currentDateTimeUtc();
+                if (po.contains("advanced") && po["advanced"].isObject()) {
+                    const QJsonObject advObj = po["advanced"].toObject();
+                    item.advanced.expectedResult = advObj["expectedResult"].toString().trimmed();
+                    item.advanced.actualResult = advObj["actualResult"].toString().trimmed();
+                    item.advanced.acceptanceCriteria = advObj["acceptanceCriteria"].toString().trimmed();
+                    item.advanced.constraints = advObj["constraints"].toString().trimmed();
+                }
                 m_promptHistory.append(item);
             }
             enforcePromptHistoryLimit();
@@ -817,12 +838,22 @@ void ConfigManager::saveConfig() {
 
     QJsonArray historyArr;
     for (const auto& item : m_promptHistory) {
-        historyArr.append(QJsonObject{
+        QJsonObject entryObj{
             {"text", item.text},
             {"sha256", item.sha256},
             {"pinned", item.pinned},
             {"updatedAt", item.updatedAt.toString(Qt::ISODate)}
-        });
+        };
+        const PromptHistoryAdvancedFields adv = item.advanced.trimmed();
+        if (!adv.isEmpty()) {
+            QJsonObject advObj;
+            if (!adv.expectedResult.isEmpty()) advObj["expectedResult"] = adv.expectedResult;
+            if (!adv.actualResult.isEmpty()) advObj["actualResult"] = adv.actualResult;
+            if (!adv.acceptanceCriteria.isEmpty()) advObj["acceptanceCriteria"] = adv.acceptanceCriteria;
+            if (!adv.constraints.isEmpty()) advObj["constraints"] = adv.constraints;
+            entryObj["advanced"] = advObj;
+        }
+        historyArr.append(entryObj);
     }
 
     QJsonArray recentArr;

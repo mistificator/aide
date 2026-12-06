@@ -15,6 +15,32 @@ class ProjectManager;
 class WorkspaceTools;
 struct WorkspaceToolResult;
 
+struct AgentSessionSummary {
+    QString sessionId;
+    QString filePath;
+    QString taskType;
+    QString goal;
+    QString goalPreview;
+    QString status;
+    QString scope;
+    QString targetFile;
+    AgentTaskAccessMode accessMode = AgentTaskAccessMode::ReadOnly;
+    int step = 0;
+    int maxSteps = 0;
+    int changedFilesCount = 0;
+    bool hasFinalAnswer = false;
+    bool isResumable = false;
+    QDateTime createdAt;
+    QDateTime updatedAt;
+};
+
+struct AgentSessionDetails {
+    AgentSessionSummary summary;
+    QString finalAnswer;
+    QString displayState;
+    QStringList changedFiles;
+};
+
 class AgentSession : public QObject {
     Q_OBJECT
 public:
@@ -28,9 +54,17 @@ public:
 
     void start(const AgentTaskRequest& request, const QString& skillsContext = {});
     bool resumeLatest();
+    bool resumeSession(const QString& filePath);
+    bool loadSessionForInspection(const QString& filePath);
+    bool deleteSession(const QString& filePath);
     void cancel();
     int pruneOldSessions(int maxSessions = kDefaultMaxStoredSessionsPerProject,
                          int maxAgeDays = kDefaultMaxStoredSessionAgeDays);
+
+    QVector<AgentSessionSummary> listProjectSessions() const;
+    bool readSessionDetails(const QString& filePath, AgentSessionDetails* outDetails) const;
+    QString sessionsDirectoryPath() const { return sessionDirectory(); }
+
     bool isRunning() const { return m_running; }
     bool hasResumableSession() const;
     QString displayState() const;
@@ -38,12 +72,18 @@ public:
     QString sessionId() const { return m_sessionId; }
     QString taskType() const { return m_taskType; }
     QString goal() const { return m_goal; }
+    QString scope() const { return m_scope; }
+    QString targetFile() const { return m_targetFile; }
+    QString activeFileRel() const { return m_activeFileRel; }
     QString status() const { return m_status; }
     QString finalAnswer() const { return m_finalAnswer; }
     int changedFilesCount() const { return m_changedFiles.size(); }
+    QStringList changedFilePaths() const;
     int currentStep() const { return m_step; }
     int maxSteps() const { return m_maxSteps; }
     AgentTaskAccessMode accessMode() const { return m_accessMode; }
+    QDateTime createdAt() const { return m_createdAt; }
+    QDateTime updatedAt() const { return m_updatedAt; }
 
 signals:
     void traceAppended(const QString& line);
@@ -82,6 +122,7 @@ private:
                                const QString& detail,
                                const QString& fatalReason,
                                const QString& thought = {});
+    bool validateTargetFile(const QString& relativePath, QString* error = nullptr) const;
     QString buildSystemPrompt(const QString& skillsContext) const;
     QString buildWorkspaceFilesSection() const;
     QString progressReport(const QString& reason) const;
@@ -99,6 +140,7 @@ private:
     bool detectHypothesisStagnation() const;
     void recordSuccessfulReadCoverage(const QString& toolResult, int step);
     void rebuildTrackingFromEvents();
+    void resetIdleState();
     QString sessionDirectory() const;
     QString latestSessionFile() const;
     bool saveSession();
@@ -136,6 +178,7 @@ private:
     QString m_activeFileRel;
     QString m_taskType = QStringLiteral("explore");
     QString m_scope;
+    QString m_targetFile;
     AgentTaskAccessMode m_accessMode = AgentTaskAccessMode::ReadOnly;
     int m_maxChangedFiles = 0;
     QString m_systemPrompt;

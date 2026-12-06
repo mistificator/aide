@@ -4,6 +4,7 @@
 #include "AiPreferencesDialog.h"
 #include "RecursiveSummaryDialog.h"
 #include "AgentDock.h"
+#include "AgentSessionBrowserDialog.h"
 #include "AgentTaskWizard.h"
 #include "GitReviewDialog.h"
 #include "ProjectPromptResultDialog.h"
@@ -40,6 +41,7 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStatusBar>
+#include <QTimer>
 #include <QTreeView>
 #include <QVBoxLayout>
 
@@ -894,9 +896,9 @@ void MainWindow::showAgentResultWindow(const QString& message) {
     auto* resultWindow = presentProjectPromptResult(
         taskTemplate.displayName,
         QStringLiteral("agent:") + m_agentSession->sessionId(),
-        {}, m_agentSession->goal(), false, false);
+        {}, m_agentSession->goal(), false, false, true, m_agentSession->scope());
     QString title = QStringLiteral("AI Agent Result — %1").arg(taskTemplate.displayName);
-    if (m_agentSession->accessMode() == AgentTaskAccessMode::EditWithDiffApproval &&
+    if (AgentTaskTemplates::isEditMode(m_agentSession->accessMode()) &&
         m_agentSession->changedFilesCount() == 0 &&
         m_agentSession->status() == QStringLiteral("completed")) {
         title += QStringLiteral(" (No Patches Applied)");
@@ -905,10 +907,83 @@ void MainWindow::showAgentResultWindow(const QString& message) {
     resultWindow->finalizeResponse(message);
 }
 
+void MainWindow::showAgentResultWindowForFile(const QString& sessionFilePath) {
+    if (!m_agentSession || !m_projectMgr || sessionFilePath.isEmpty()) return;
+    AgentSessionDetails details;
+    if (!m_agentSession->readSessionDetails(sessionFilePath, &details) ||
+        details.finalAnswer.trimmed().isEmpty()) {
+        QMessageBox::information(this, QStringLiteral("AI Agent Result"),
+                                 QStringLiteral("No final report is recorded for the selected session."));
+        return;
+    }
+
+    const AgentTaskTemplate taskTemplate = AgentTaskTemplates::byId(details.summary.taskType);
+    auto* resultWindow = presentProjectPromptResult(
+        taskTemplate.displayName,
+        QStringLiteral("agent:") + details.summary.sessionId,
+        {}, details.summary.goal, false, false, true, details.summary.scope);
+    QString title = QStringLiteral("AI Agent Result — %1").arg(taskTemplate.displayName);
+    if (AgentTaskTemplates::isEditMode(details.summary.accessMode) &&
+        details.summary.changedFilesCount == 0 &&
+        details.summary.status == QStringLiteral("completed")) {
+        title += QStringLiteral(" (No Patches Applied)");
+    }
+    resultWindow->setWindowTitle(title);
+    resultWindow->finalizeResponse(details.finalAnswer);
+}
+
 void MainWindow::onAgentOpenResult() {
     if (!m_agentSession || m_agentSession->isRunning()) return;
     if (!hasSubstantiveAgentAnswer(m_agentSession->finalAnswer(), m_agentSession->status())) return;
     showAgentResultWindow(m_agentSession->finalAnswer());
+}
+
+void MainWindow::onAgentBrowseSessions() {
+    if (!m_projectMgr || !m_projectMgr->hasOpenProject() || !m_agentSession) {
+        QMessageBox::information(this, QStringLiteral("Project Agent Sessions"),
+                                 QStringLiteral("Please open a project folder first."));
+        return;
+    }
+
+    AgentSessionBrowserDialog dlg(m_agentSession, this);
+    connect(&dlg, &AgentSessionBrowserDialog::openResultRequested,
+            this, &MainWindow::showAgentResultWindowForFile);
+    connect(&dlg, &AgentSessionBrowserDialog::newTaskFromResultRequested,
+            this, [this](const QString& sessionFilePath) {
+                AgentSessionDetails details;
+                if (!m_agentSession->readSessionDetails(sessionFilePath, &details) ||
+                    details.finalAnswer.trimmed().isEmpty()) {
+                    return;
+                }
+                const QString answer = details.finalAnswer;
+                const QString scope = details.summary.scope;
+                QTimer::singleShot(0, this, [this, answer, scope]() {
+                    onAgentStart(answer, {}, {}, scope, {});
+                });
+            });
+    connect(&dlg, &AgentSessionBrowserDialog::loadInDockRequested,
+            this, [this](const QString& sessionFilePath) {
+                if (m_agentSession->isRunning()) return;
+                if (m_agentSession->loadSessionForInspection(sessionFilePath)) {
+                    m_agentDock->show();
+                    m_agentDock->raise();
+                    m_agentDock->showStateTab();
+                    refreshAgentSessionUi();
+                    statusBar()->showMessage(
+                        QStringLiteral("Loaded agent session %1 in AI Agent dock.")
+                            .arg(m_agentSession->sessionId()),
+                        4000);
+                }
+            });
+    connect(&dlg, &AgentSessionBrowserDialog::resumeSessionRequested,
+            this, [this](const QString& sessionFilePath) {
+                QTimer::singleShot(0, this, [this, sessionFilePath]() {
+                    resumeAgentSessionFile(sessionFilePath);
+                });
+            });
+
+    dlg.exec();
+    refreshAgentSessionUi();
 }
 
 void MainWindow::onAgentFinished(bool success, const QString& message) {
@@ -921,7 +996,7 @@ void MainWindow::onAgentFinished(bool success, const QString& message) {
 
     const bool shouldAutoOpenResult =
         success && hasResult &&
-        (m_agentSession->accessMode() != AgentTaskAccessMode::EditWithDiffApproval ||
+        (!AgentTaskTemplates::isEditMode(m_agentSession->accessMode()) ||
          m_agentSession->changedFilesCount() == 0);
     if (shouldAutoOpenResult) {
         showAgentResultWindow(message);
@@ -932,7 +1007,11 @@ void MainWindow::onAgentFinished(bool success, const QString& message) {
                              8000);
 }
 
-void MainWindow::onAgentStart(const QString& goal, const QStringList& selectedSkills) {
+void MainWindow::onAgentStart(const QString& goal,
+                              const QStringList& selectedSkills,
+                              const PromptHistoryAdvancedFields& advanced,
+                              const QString& initialScope,
+                              const QString& initialTargetFile) {
     if (!m_projectMgr->hasOpenProject() || m_agentSession->isRunning()) return;
     m_agentDock->show();
     m_agentDock->raise();
@@ -946,6 +1025,20 @@ void MainWindow::onAgentStart(const QString& goal, const QStringList& selectedSk
     }
 
     AgentTaskWizard wizard(goal, activeFileRel, selectedSkills, m_skillRegistry->skills(), this);
+    wizard.setProjectRootPath(m_projectMgr->projectRootPath());
+    wizard.setProjectFiles(m_projectMgr->allProjectFileRelPaths());
+
+    AgentTaskRequest initialReq;
+    initialReq.goal = goal;
+    initialReq.expectedResult = advanced.expectedResult;
+    initialReq.actualResult = advanced.actualResult;
+    initialReq.acceptanceCriteria = advanced.acceptanceCriteria;
+    initialReq.constraints = advanced.constraints;
+    initialReq.scope = initialScope;
+    initialReq.targetFile = initialTargetFile;
+    initialReq.selectedSkills = selectedSkills;
+    wizard.setInitialRequest(initialReq, false);
+
     if (wizard.exec() != QDialog::Accepted) return;
     AgentTaskRequest request = wizard.request();
     if (!request.scope.isEmpty()) {
@@ -961,8 +1054,22 @@ void MainWindow::onAgentStart(const QString& goal, const QStringList& selectedSk
             return;
         }
     }
+    if (request.accessMode == AgentTaskAccessMode::EditTargetFile) {
+        if (!isValidProjectRelativePath(request.targetFile)) {
+            QMessageBox::warning(this, QStringLiteral("Agent Task Wizard"),
+                                 QStringLiteral("Target file must be an existing project-relative file: %1").arg(request.targetFile));
+            return;
+        }
+        const QFileInfo targetInfo(m_projectMgr->toAbsolutePath(request.targetFile));
+        if (!targetInfo.exists() || !targetInfo.isFile()) {
+            QMessageBox::warning(this, QStringLiteral("Agent Task Wizard"),
+                                 QStringLiteral("The designated target file does not exist: %1").arg(request.targetFile));
+            return;
+        }
+    }
 
     ConfigManager::instance().setLastCustomPrompt(wizard.goalText());
+    ConfigManager::instance().addPromptToHistory(wizard.goalText(), wizard.advancedFields(), true);
     m_agentDock->clearSessionView();
     m_agentSession->start(request, m_skillRegistry->buildContext(request.selectedSkills));
 
@@ -976,13 +1083,20 @@ void MainWindow::onAgentStart(const QString& goal, const QStringList& selectedSk
     }
 }
 
-void MainWindow::onAgentResume() {
+void MainWindow::resumeAgentSessionFile(const QString& filePath) {
     if (!m_projectMgr->hasOpenProject() || m_agentSession->isRunning()) return;
     m_agentDock->show();
     m_agentDock->raise();
     m_agentDock->clearSessionView();
-    if (!m_agentSession->resumeLatest()) {
-        QMessageBox::information(this, "Resume Agent Session", "No valid unfinished session was found for this project.");
+
+    const bool resumed = filePath.isEmpty()
+                             ? m_agentSession->resumeLatest()
+                             : m_agentSession->resumeSession(filePath);
+    if (!resumed) {
+        QMessageBox::information(this, QStringLiteral("Resume Agent Session"),
+                                 filePath.isEmpty()
+                                     ? QStringLiteral("No valid unfinished session was found for this project.")
+                                     : QStringLiteral("Could not resume the selected session. It may already be completed or its target file may no longer exist."));
         refreshAgentSessionUi();
         return;
     }
@@ -994,6 +1108,10 @@ void MainWindow::onAgentResume() {
             "LLM is not connected yet. Testing connection; resumed step will start automatically once the LLM status turns green."));
         statusBar()->showMessage(QStringLiteral("Agent resumed — waiting for LLM connection..."), 5000);
     }
+}
+
+void MainWindow::onAgentResume() {
+    resumeAgentSessionFile({});
 }
 
 void MainWindow::refreshGitAvailability() {
@@ -1386,12 +1504,31 @@ ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString&
                                                                   const QString& systemPrompt,
                                                                   const QString& userPrompt,
                                                                   bool appendProjectPromptTemplate,
-                                                                  bool allowFollowUp) {
+                                                                  bool allowFollowUp,
+                                                                  bool allowAgentFollowUp,
+                                                                  const QString& agentScope) {
     auto* resWin = new ProjectPromptResultDialog(
         promptTitle, m_projectMgr->projectRootPath(), taskId, systemPrompt, userPrompt, this, allowFollowUp);
+    resWin->setAgentFollowUpEnabled(allowAgentFollowUp && m_projectMgr && m_projectMgr->hasOpenProject());
     if (allowFollowUp) m_projectPromptWindows.insert(taskId, resWin);
 
     connect(resWin, &ProjectPromptResultDialog::cancelTaskRequested, m_taskQueue, &AiTaskQueue::cancelTaskById);
+    connect(resWin, &ProjectPromptResultDialog::startAgentTaskRequested, this,
+            [this, agentScope](const QString& rawMarkdown) {
+                if (!m_projectMgr || !m_projectMgr->hasOpenProject()) {
+                    QMessageBox::information(this, QStringLiteral("AI Agent"),
+                                             QStringLiteral("Please open a project folder first to start an agent task."));
+                    return;
+                }
+                if (m_agentSession && m_agentSession->isRunning()) {
+                    QMessageBox::information(this, QStringLiteral("AI Agent"),
+                                             QStringLiteral("An agent session is already running. Wait for it to finish or cancel it before starting a new task."));
+                    return;
+                }
+                raise();
+                activateWindow();
+                onAgentStart(rawMarkdown, {}, {}, agentScope, {});
+            });
     connect(resWin, &ProjectPromptResultDialog::continueRequestTriggered, this,
             [this, appendProjectPromptTemplate](ProjectPromptResultDialog* dlgPtr,
                                                 const QString& sysP,

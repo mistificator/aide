@@ -330,6 +330,9 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
     lines.append(QString("Session: %1").arg(state.sessionId));
     lines.append(QString("Goal and constraints (pinned, never compacted): %1").arg(state.goal));
     if (!state.activeFileRel.isEmpty()) lines.append(QString("Initially active file: %1").arg(state.activeFileRel));
+    if (!state.targetFileRel.isEmpty()) {
+        lines.append(QString("Target file to patch (ONLY file allowed for apply_patch): %1").arg(state.targetFileRel));
+    }
     lines.append(QString("Current step: %1 of %2").arg(state.step).arg(state.maxSteps));
     lines.append(QString("Changed unsaved files: %1")
                      .arg(state.changedFiles.isEmpty()
@@ -342,7 +345,12 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
 
     lines.append(QStringLiteral("=== COMPACT EVENT STATE (FULL RESULTS REMAIN IN THE DISK JOURNAL) ==="));
     if (state.events.isEmpty()) {
-        lines.append(QStringLiteral("No actions yet. Start with a targeted search_text/outline_file for relevant symbols or inspect the active file."));
+        if (!state.targetFileRel.isEmpty()) {
+            lines.append(QString("No actions yet. Inspect the target file (%1) first with read_file to see its current structure and SHA-256, then gather data across the authorized scope.")
+                             .arg(state.targetFileRel));
+        } else {
+            lines.append(QStringLiteral("No actions yet. Start with a targeted search_text/outline_file for relevant symbols or inspect the active file."));
+        }
     }
     if (oldCount > 0) {
         QMap<QString, int> actionCounts;
@@ -395,15 +403,18 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
                                   ? QStringLiteral("Graceful finalization triggered.")
                                   : state.forceFinalReason));
     } else if (state.forcePatchOrFinalStep) {
+        const QString patchInstruction = state.targetFileRel.isEmpty()
+        ? QStringLiteral("Call apply_patch now with the minimal fix (using the exact sha256 from KNOWN FILES)")
+        : QString("Call apply_patch on %1 now with the gathered updates (using its exact sha256 from KNOWN FILES)").arg(state.targetFileRel);
         lines.append(QStringLiteral(
                          "=== NEXT ACTION ===\n"
                          "PATCH OR FINAL STEP (SEARCH/READ DISABLED): %1 You already inspected source files listed in KNOWN FILES. "
-                         "Call apply_patch now with the minimal fix (using the exact sha256 from KNOWN FILES), "
-                         "or return {\"action\":\"final\",\"answer\":\"...\"} explaining the concrete blocker or recommended changes. "
+                         "%2, or return {\"action\":\"final\",\"answer\":\"...\"} explaining the concrete blocker or recommended changes. "
                          "Do not call search_files, search_text, outline_file, or read_file.")
                          .arg(state.forcePatchOrFinalReason.isEmpty()
                                   ? QStringLiteral("Repeated search/read loop detected.")
-                                  : state.forcePatchOrFinalReason));
+                                  : state.forcePatchOrFinalReason,
+                              patchInstruction));
     } else {
         lines.append(QStringLiteral(
             "=== NEXT ACTION ===\nReturn exactly one valid JSON action now. Keep \"thought\" to one short sentence and always include \"action\". "
@@ -418,11 +429,20 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
                 "FINAL STEP: return {\"action\":\"final\",\"answer\":\"...\"} now with a useful result. Summarize verified findings, approved unsaved edits and any remaining work. Do not call another tool."));
         } else if (state.editMode && state.changedFiles.isEmpty() && state.step >= 3 &&
                    (stepsRemaining <= 6 || state.step * 2 >= state.maxSteps)) {
-            lines.append(QStringLiteral(
-                             "EDIT BUDGET REMINDER: %1 step(s) remain before FINAL STEP (when tools are disabled) and no patches have been applied yet. "
-                             "If you have verified the root cause in exact source lines, call apply_patch now with the minimal fix. "
-                             "If the root cause cannot be proven from the code alone, finish early with final and state the exact missing evidence (e.g., exception type or stack trace) instead of re-reading files.")
-                             .arg(stepsRemaining));
+            if (!state.targetFileRel.isEmpty()) {
+                lines.append(QString(
+                                 "EDIT BUDGET REMINDER: %1 step(s) remain before FINAL STEP (when tools are disabled) and target file %2 has not been patched yet. "
+                                 "Synthesize the findings you already collected and call apply_patch on %2 now (ensure you have read %2 first so you have its current SHA-256). "
+                                 "If %2 does not exist or cannot be updated, finish with final and explain why.")
+                                 .arg(stepsRemaining)
+                                 .arg(state.targetFileRel));
+            } else {
+                lines.append(QStringLiteral(
+                                 "EDIT BUDGET REMINDER: %1 step(s) remain before FINAL STEP (when tools are disabled) and no patches have been applied yet. "
+                                 "If you have verified the root cause in exact source lines, call apply_patch now with the minimal fix. "
+                                 "If the root cause cannot be proven from the code alone, finish early with final and state the exact missing evidence (e.g., exception type or stack trace) instead of re-reading files.")
+                                 .arg(stepsRemaining));
+            }
         }
     }
     return lines.join('\n');

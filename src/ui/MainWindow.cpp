@@ -635,6 +635,12 @@ void MainWindow::setupMenus() {
         [this]() { onAgentStart({}, {}); });
     m_actAgentSession->setToolTip("Task Wizard with guided workflows, scoped project tools, session memory and diff-approved patches");
 
+    m_actAgentSessions = projectAiMenu->addAction(
+        "Browse Agent Sessions...",
+        this,
+        &MainWindow::onAgentBrowseSessions);
+    m_actAgentSessions->setToolTip("Browse, inspect, resume, or delete saved AI Agent sessions for this project");
+
     m_actProjCustomPrompt = projectAiMenu->addAction(
         AppIcon::actionIcon(AppIcon::ActionIcon::ProjectCustomPrompt),
         "Custom Prompt...",
@@ -745,10 +751,10 @@ void MainWindow::setupConnections() {
     connect(m_agentDock, &AgentDock::resumeRequested, this, &MainWindow::onAgentResume);
     connect(m_agentDock, &AgentDock::cancelRequested, m_agentSession, &AgentSession::cancel);
     connect(m_agentDock, &AgentDock::openResultRequested, this, &MainWindow::onAgentOpenResult);
+    connect(m_agentDock, &AgentDock::sessionsRequested, this, &MainWindow::onAgentBrowseSessions);
     connect(m_agentSession, &AgentSession::traceAppended, m_agentDock, &AgentDock::appendTrace);
     connect(m_agentSession, &AgentSession::stateChanged, this, [this]() {
-        m_agentDock->setStateText(m_agentSession->displayState());
-        m_agentDock->setStepProgress(m_agentSession->currentStep(), m_agentSession->maxSteps());
+        refreshAgentSessionUi();
     });
     connect(m_agentSession, &AgentSession::runningChanged, this, [this](bool running) {
         if (!running && ConfigManager::instance().aiBehavior().autoSummaryMode != AutoSummaryMode::None) {
@@ -924,14 +930,15 @@ void MainWindow::setupConnections() {
     connect(m_promptHistoryDock, &PromptHistoryDock::useProjectPromptRequested, this, [this](const QString& promptText) {
         onProjectCustomPrompt(promptText);
     });
-    connect(m_promptHistoryDock, &PromptHistoryDock::useAgentPromptRequested, this, [this](const QString& promptText) {
-        if (!m_projectMgr->hasOpenProject()) {
-            QMessageBox::information(this, QStringLiteral("AI Agent"),
-                                     QStringLiteral("Please open a project folder first to start an agent task."));
-            return;
-        }
-        onAgentStart(promptText, {});
-    });
+    connect(m_promptHistoryDock, &PromptHistoryDock::useAgentHistoryItemRequested, this,
+            [this](const PromptHistoryItem& item) {
+                if (!m_projectMgr->hasOpenProject()) {
+                    QMessageBox::information(this, QStringLiteral("AI Agent"),
+                                             QStringLiteral("Please open a project folder first to start an agent task."));
+                    return;
+                }
+                onAgentStart(item.text, {}, item.advanced);
+            });
 
     connect(m_projectFilterCombo, &QComboBox::currentIndexChanged, this, [this](int idx) {
         bool filterOnly = m_projectFilterCombo->itemData(idx).toBool();
@@ -1394,6 +1401,7 @@ void MainWindow::updateAiActionsState() {
                                    m_projectMgr->projectMode() == ProjectMode::Code);
     }
     if (m_actAgentSession)         m_actAgentSession->setEnabled(hasProj);
+    if (m_actAgentSessions)        m_actAgentSessions->setEnabled(hasProj);
     if (m_actProjSummaryRebuild)   m_actProjSummaryRebuild->setEnabled(hasProj);
     if (m_actProjRecursiveSummary) m_actProjRecursiveSummary->setEnabled(hasProj);
     if (m_actProjExportWiki)       m_actProjExportWiki->setEnabled(hasProj);

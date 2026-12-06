@@ -21,6 +21,7 @@ struct WorkspaceToolResult {
 
 struct WorkspaceAccessPolicy {
     QString scope;
+    QString targetFile;
     bool readOnly = true;
     int maxChangedFiles = 0;
 };
@@ -43,6 +44,9 @@ private:
     QString resolveExistingFile(const QString& path, QString* error = nullptr) const;
     QString searchScope(const QJsonObject& arguments, QString* error = nullptr) const;
     bool isPathInScope(const QString& relativePath) const;
+    bool isTargetFile(const QString& relativePath) const;
+    bool isPathAllowedForRead(const QString& relativePath) const;
+    bool isPathAllowedForWrite(const QString& relativePath) const;
     QString currentText(const QString& absolutePath, QString* error = nullptr) const;
     WorkspaceToolResult searchFiles(const QJsonObject& arguments) const;
     WorkspaceToolResult readFile(const QJsonObject& arguments);

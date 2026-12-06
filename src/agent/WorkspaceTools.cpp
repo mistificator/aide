@@ -184,6 +184,11 @@ void WorkspaceTools::setAccessPolicy(const WorkspaceAccessPolicy& policy, const 
     m_accessPolicy = policy;
     m_accessPolicy.scope = QDir::cleanPath(policy.scope.trimmed()).replace('\\', '/');
     if (m_accessPolicy.scope == QStringLiteral(".")) m_accessPolicy.scope.clear();
+    m_accessPolicy.targetFile = QDir::cleanPath(policy.targetFile.trimmed()).replace('\\', '/');
+    if (m_accessPolicy.targetFile == QStringLiteral(".")) m_accessPolicy.targetFile.clear();
+    if (!m_accessPolicy.targetFile.isEmpty() && !m_accessPolicy.readOnly) {
+        m_accessPolicy.maxChangedFiles = 1;
+    }
     m_changedPaths.clear();
     for (const QString& path : alreadyChangedFiles) {
         const QString key = normalizedRelKey(path);
@@ -209,6 +214,23 @@ bool WorkspaceTools::isPathInScope(const QString& relativePath) const {
     return rel.startsWith(m_accessPolicy.scope + '/', Qt::CaseInsensitive);
 }
 
+bool WorkspaceTools::isTargetFile(const QString& relativePath) const {
+    if (m_accessPolicy.targetFile.isEmpty()) return false;
+    const QString rel = QDir::cleanPath(relativePath).replace('\\', '/');
+    return rel.compare(m_accessPolicy.targetFile, Qt::CaseInsensitive) == 0;
+}
+
+bool WorkspaceTools::isPathAllowedForRead(const QString& relativePath) const {
+    return isPathInScope(relativePath) || isTargetFile(relativePath);
+}
+
+bool WorkspaceTools::isPathAllowedForWrite(const QString& relativePath) const {
+    if (!m_accessPolicy.targetFile.isEmpty()) {
+        return isTargetFile(relativePath);
+    }
+    return isPathInScope(relativePath);
+}
+
 QString WorkspaceTools::searchScope(const QJsonObject& arguments, QString* error) const {
     QString requested = arguments["path"].toString().trimmed();
     if (requested.isEmpty()) requested = m_accessPolicy.scope;
@@ -217,7 +239,7 @@ QString WorkspaceTools::searchScope(const QJsonObject& arguments, QString* error
         if (error) *error = QStringLiteral("Search path must stay inside the project and use no '..'.");
         return {};
     }
-    if (!isPathInScope(clean)) {
+    if (!isPathAllowedForRead(clean)) {
         if (error) *error = QStringLiteral("Search path is outside the task-authorized scope: %1").arg(m_accessPolicy.scope);
         return {};
     }
@@ -241,9 +263,14 @@ QString WorkspaceTools::resolveExistingFile(const QString& path, QString* error)
     }
     const QString cleanRelative = QDir::cleanPath(path.trimmed()).replace('\\', '/');
     if (QDir::isAbsolutePath(path) || cleanRelative == QStringLiteral("..") ||
-        cleanRelative.startsWith(QStringLiteral("../")) || !isPathInScope(cleanRelative)) {
-        if (error) *error = QStringLiteral("Path is outside the task-authorized project scope: %1")
-                         .arg(m_accessPolicy.scope.isEmpty() ? QStringLiteral("project root") : m_accessPolicy.scope);
+        cleanRelative.startsWith(QStringLiteral("../")) || !isPathAllowedForRead(cleanRelative)) {
+        if (error) {
+            QString scopeDesc = m_accessPolicy.scope.isEmpty() ? QStringLiteral("project root") : m_accessPolicy.scope;
+            if (!m_accessPolicy.targetFile.isEmpty()) {
+                scopeDesc += QStringLiteral(" (target file: %1)").arg(m_accessPolicy.targetFile);
+            }
+            *error = QStringLiteral("Path is outside the task-authorized project scope: %1").arg(scopeDesc);
+        }
         return {};
     }
     const QString root = QDir::cleanPath(m_projectManager->projectRootPath());
@@ -259,7 +286,7 @@ QString WorkspaceTools::resolveExistingFile(const QString& path, QString* error)
             const QString fileName = QFileInfo(cleanRelative).fileName();
             QStringList suggestions;
             for (const QString& rel : m_projectManager->allProjectFileRelPaths()) {
-                if (isPathInScope(rel) && QFileInfo(rel).fileName().compare(fileName, Qt::CaseInsensitive) == 0) {
+                if (isPathAllowedForRead(rel) && QFileInfo(rel).fileName().compare(fileName, Qt::CaseInsensitive) == 0) {
                     suggestions.append(rel);
                     if (suggestions.size() == 8) break;
                 }
@@ -276,7 +303,7 @@ QString WorkspaceTools::resolveExistingFile(const QString& path, QString* error)
         if (error) *error = QStringLiteral("Symbolic link resolves outside the project root.");
         return {};
     }
-    if (!canonicalFile.isEmpty() && !isPathInScope(m_projectManager->toRelativePath(canonicalFile))) {
+    if (!canonicalFile.isEmpty() && !isPathAllowedForRead(m_projectManager->toRelativePath(canonicalFile))) {
         if (error) *error = QStringLiteral("Symbolic link resolves outside the task-authorized scope.");
         return {};
     }
@@ -488,6 +515,16 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
     if (absolute.isEmpty()) return failure(error);
 
     const QString rel = m_projectManager->toRelativePath(absolute);
+    if (!isPathAllowedForWrite(rel)) {
+        return failure(QStringLiteral("This task is restricted to patching only the designated target file: %1.")
+                           .arg(m_accessPolicy.targetFile));
+    }
+    const QString canonicalFile = QFileInfo(absolute).canonicalFilePath();
+    if (!canonicalFile.isEmpty() && !isPathAllowedForWrite(m_projectManager->toRelativePath(canonicalFile))) {
+        return failure(QStringLiteral("Symbolic link resolves outside the designated target file: %1.")
+                           .arg(m_accessPolicy.targetFile));
+    }
+
     const QString patchKey = normalizedRelKey(rel);
     if (!m_changedPaths.contains(patchKey) && m_changedPaths.size() >= m_accessPolicy.maxChangedFiles) {
         return failure(QString("The task limit of %1 unique changed file(s) has been reached. Finish with the current changes or ask the user to start a broader task.")

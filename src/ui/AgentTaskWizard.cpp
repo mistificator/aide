@@ -1,11 +1,13 @@
 // src/ui/AgentTaskWizard.cpp
 #include "AgentTaskWizard.h"
 #include "SkillSelectionComboBox.h"
-#include "../core/ConfigManager.h"
 #include "../core/SkillRegistry.h"
 #include <QComboBox>
+#include <QCompleter>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QFormLayout>
 #include <QGroupBox>
 #include <QGuiApplication>
@@ -47,6 +49,14 @@ bool isValidRelativeScopeInput(const QString& rawInput, QString* outNormalized =
     if (outNormalized) *outNormalized = clean;
     return true;
 }
+
+bool pathInsideRoot(const QString& path, const QString& root) {
+    const QString cleanPath = QDir::cleanPath(path).replace('\\', '/');
+    const QString cleanRoot = QDir::cleanPath(root).replace('\\', '/');
+    if (cleanPath.isEmpty() || cleanRoot.isEmpty()) return false;
+    return cleanPath.compare(cleanRoot, Qt::CaseInsensitive) == 0 ||
+           cleanPath.startsWith(cleanRoot + QLatin1Char('/'), Qt::CaseInsensitive);
+}
 } // namespace
 
 AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
@@ -57,11 +67,11 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     : QDialog(parent), m_activeFileRel(activeFileRel) {
     setWindowTitle(QStringLiteral("Agent Task Wizard"));
 
-    QSize initialSize(780, 660);
+    QSize initialSize(780, 680);
     if (QScreen* targetScreen = parent && parent->screen() ? parent->screen() : QGuiApplication::primaryScreen()) {
         const QRect avail = targetScreen->availableGeometry();
         initialSize.setWidth(qBound(560, qMin(820, avail.width() * 85 / 100), avail.width() - 40));
-        initialSize.setHeight(qBound(500, qMin(740, avail.height() * 86 / 100), avail.height() - 40));
+        initialSize.setHeight(qBound(500, qMin(760, avail.height() * 86 / 100), avail.height() - 40));
     }
     resize(initialSize);
 
@@ -121,15 +131,19 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     auto* detailsForm = new QFormLayout(m_advancedContainer);
     detailsForm->setContentsMargins(14, 2, 0, 2);
     m_expectedEdit = new QPlainTextEdit(m_advancedContainer);
+    m_expectedEdit->setObjectName(QStringLiteral("expectedEdit"));
     m_expectedEdit->setPlaceholderText(QStringLiteral("Optional: expected behavior or definition of done"));
     m_expectedEdit->setMaximumHeight(65);
     m_actualEdit = new QPlainTextEdit(m_advancedContainer);
+    m_actualEdit->setObjectName(QStringLiteral("actualEdit"));
     m_actualEdit->setPlaceholderText(QStringLiteral("For bugs: observed behavior, error or symptom"));
     m_actualEdit->setMaximumHeight(65);
     m_acceptanceEdit = new QPlainTextEdit(m_advancedContainer);
+    m_acceptanceEdit->setObjectName(QStringLiteral("acceptanceEdit"));
     m_acceptanceEdit->setPlaceholderText(QStringLiteral("Optional: concrete criteria the final result must satisfy"));
     m_acceptanceEdit->setMaximumHeight(65);
     m_constraintsEdit = new QPlainTextEdit(m_advancedContainer);
+    m_constraintsEdit->setObjectName(QStringLiteral("constraintsEdit"));
     m_constraintsEdit->setPlaceholderText(QStringLiteral("Optional: compatibility, style, forbidden changes or other hard constraints"));
     m_constraintsEdit->setMaximumHeight(65);
     detailsForm->addRow(QStringLiteral("Expected:"), m_expectedEdit);
@@ -144,6 +158,7 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     auto* executionForm = new QFormLayout(executionGroup);
     auto* scopeRow = new QHBoxLayout();
     m_scopeEdit = new QLineEdit(executionGroup);
+    m_scopeEdit->setObjectName(QStringLiteral("scopeEdit"));
     m_scopeEdit->setPlaceholderText(QStringLiteral("Blank = whole project; examples: src/core or src/main.cpp"));
     auto* activeFileButton = new QPushButton(QStringLiteral("Use Active File"), executionGroup);
     activeFileButton->setEnabled(!activeFileRel.isEmpty());
@@ -155,17 +170,44 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     executionForm->addRow(QStringLiteral("Authorized scope:"), scopeRow);
 
     m_modeCombo = new QComboBox(executionGroup);
+    m_modeCombo->setObjectName(QStringLiteral("accessModeCombo"));
     m_modeCombo->addItem(QStringLiteral("Read only — inspect and answer"),
                          static_cast<int>(AgentTaskAccessMode::ReadOnly));
     m_modeCombo->addItem(QStringLiteral("Plan only — produce a plan or draft"),
                          static_cast<int>(AgentTaskAccessMode::PlanOnly));
     m_modeCombo->addItem(QStringLiteral("Edit with diff approval — unsaved buffers only"),
                          static_cast<int>(AgentTaskAccessMode::EditWithDiffApproval));
+    m_modeCombo->addItem(QStringLiteral("Collect & patch target file — read scope, patch 1 existing file"),
+                         static_cast<int>(AgentTaskAccessMode::EditTargetFile));
     executionForm->addRow(QStringLiteral("Access mode:"), m_modeCombo);
+
+    m_targetFileLabel = new QLabel(QStringLiteral("Target file to patch:"), executionGroup);
+    m_targetFileRowWidget = new QWidget(executionGroup);
+    m_targetFileRowWidget->setObjectName(QStringLiteral("targetFileRowWidget"));
+    auto* targetRow = new QHBoxLayout(m_targetFileRowWidget);
+    targetRow->setContentsMargins(0, 0, 0, 0);
+    targetRow->setSpacing(6);
+    m_targetFileEdit = new QLineEdit(m_targetFileRowWidget);
+    m_targetFileEdit->setObjectName(QStringLiteral("targetFileEdit"));
+    m_targetFileEdit->setPlaceholderText(QStringLiteral("Existing project-relative file to patch (e.g. docs/OVERVIEW.md)"));
+    m_targetUseActiveBtn = new QPushButton(QStringLiteral("Use Active File"), m_targetFileRowWidget);
+    m_targetUseActiveBtn->setObjectName(QStringLiteral("targetFileUseActiveButton"));
+    m_targetUseActiveBtn->setEnabled(!activeFileRel.isEmpty());
+    m_targetUseActiveBtn->setToolTip(activeFileRel.isEmpty() ? QStringLiteral("No project file is active") : activeFileRel);
+    m_targetBrowseBtn = new QPushButton(QStringLiteral("Browse..."), m_targetFileRowWidget);
+    m_targetBrowseBtn->setObjectName(QStringLiteral("targetFileBrowseButton"));
+    m_targetBrowseBtn->setEnabled(false);
+    m_targetBrowseBtn->setToolTip(QStringLiteral("Choose an existing file inside the project"));
+    targetRow->addWidget(m_targetFileEdit, 1);
+    targetRow->addWidget(m_targetUseActiveBtn);
+    targetRow->addWidget(m_targetBrowseBtn);
+    executionForm->addRow(m_targetFileLabel, m_targetFileRowWidget);
+
     m_maxStepsSpin = new QSpinBox(executionGroup);
     m_maxStepsSpin->setRange(4, 100);
     executionForm->addRow(QStringLiteral("Maximum model steps:"), m_maxStepsSpin);
     m_maxChangedFilesSpin = new QSpinBox(executionGroup);
+    m_maxChangedFilesSpin->setObjectName(QStringLiteral("maxChangedFilesSpin"));
     m_maxChangedFilesSpin->setRange(1, 20);
     executionForm->addRow(QStringLiteral("Maximum changed files:"), m_maxChangedFilesSpin);
     m_skillCombo = new SkillSelectionComboBox(executionGroup);
@@ -201,9 +243,9 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
         });
     }
     connect(m_scopeEdit, &QLineEdit::textChanged, this, &AgentTaskWizard::updatePreview);
+    connect(m_targetFileEdit, &QLineEdit::textChanged, this, &AgentTaskWizard::updatePreview);
     connect(m_modeCombo, &QComboBox::currentIndexChanged, this, [this](int) {
-        m_maxChangedFilesSpin->setEnabled(
-            m_modeCombo->currentData().toInt() == static_cast<int>(AgentTaskAccessMode::EditWithDiffApproval));
+        updateModeDependentUi();
         updatePreview();
     });
     connect(m_maxStepsSpin, &QSpinBox::valueChanged, this, &AgentTaskWizard::updatePreview);
@@ -211,6 +253,8 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     connect(m_skillCombo, &SkillSelectionComboBox::selectionChanged, this, &AgentTaskWizard::updatePreview);
     connect(activeFileButton, &QPushButton::clicked, this, [this]() { m_scopeEdit->setText(m_activeFileRel); });
     connect(rootButton, &QPushButton::clicked, this, [this]() { m_scopeEdit->clear(); });
+    connect(m_targetUseActiveBtn, &QPushButton::clicked, this, [this]() { m_targetFileEdit->setText(m_activeFileRel); });
+    connect(m_targetBrowseBtn, &QPushButton::clicked, this, &AgentTaskWizard::onBrowseTargetFileClicked);
     connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
         if (m_goalEdit->toPlainText().trimmed().isEmpty()) {
             QMessageBox::warning(this, QStringLiteral("Agent Task Wizard"),
@@ -222,6 +266,34 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
                                  QStringLiteral("Scope must be a project-relative file or directory without leading '/' or '..'."));
             return;
         }
+        const auto accessMode = static_cast<AgentTaskAccessMode>(m_modeCombo->currentData().toInt());
+        if (accessMode == AgentTaskAccessMode::EditTargetFile) {
+            QString normalizedTarget;
+            if (!isValidRelativeScopeInput(m_targetFileEdit->text(), &normalizedTarget) || normalizedTarget.isEmpty()) {
+                QMessageBox::warning(this, QStringLiteral("Agent Task Wizard"),
+                                     QStringLiteral("Specify an existing project-relative target file (without leading '/' or '..') to patch."));
+                m_targetFileEdit->setFocus();
+                return;
+            }
+            if (!m_projectRootPath.isEmpty()) {
+                const QString absTarget = QDir::cleanPath(QDir(m_projectRootPath).filePath(normalizedTarget));
+                const QFileInfo targetInfo(absTarget);
+                const QString canonicalRoot = QFileInfo(m_projectRootPath).canonicalFilePath();
+                const QString canonicalTarget = targetInfo.canonicalFilePath();
+                if (!pathInsideRoot(absTarget, m_projectRootPath) ||
+                    !targetInfo.exists() || !targetInfo.isFile() ||
+                    (!canonicalRoot.isEmpty() && !canonicalTarget.isEmpty() &&
+                     !pathInsideRoot(canonicalTarget, canonicalRoot))) {
+                    QMessageBox::warning(
+                        this,
+                        QStringLiteral("Agent Task Wizard"),
+                        QStringLiteral("Target file does not exist inside the current project:\n%1")
+                            .arg(normalizedTarget));
+                    m_targetFileEdit->setFocus();
+                    return;
+                }
+            }
+        }
         ConfigManager::instance().setLastAgentTaskType(m_templateCombo->currentData().toString());
         accept();
     });
@@ -231,6 +303,116 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     updateAdvancedToggleLabel();
     updatePreview();
     m_goalEdit->setFocus();
+}
+
+void AgentTaskWizard::setProjectRootPath(const QString& projectRootPath) {
+    m_projectRootPath = projectRootPath.trimmed().isEmpty()
+    ? QString()
+    : QDir::cleanPath(projectRootPath.trimmed());
+    if (m_targetBrowseBtn) {
+        m_targetBrowseBtn->setEnabled(!m_projectRootPath.isEmpty());
+    }
+}
+
+void AgentTaskWizard::setProjectFiles(const QStringList& projectFiles) {
+    if (m_targetCompleter) {
+        m_targetFileEdit->setCompleter(nullptr);
+        m_targetCompleter->deleteLater();
+        m_targetCompleter = nullptr;
+    }
+    if (projectFiles.isEmpty()) return;
+    m_targetCompleter = new QCompleter(projectFiles, this);
+    m_targetCompleter->setCaseSensitivity(Qt::CaseInsensitive);
+    m_targetCompleter->setFilterMode(Qt::MatchContains);
+    m_targetFileEdit->setCompleter(m_targetCompleter);
+}
+
+void AgentTaskWizard::setAdvancedFields(const PromptHistoryAdvancedFields& fields) {
+    const PromptHistoryAdvancedFields clean = fields.trimmed();
+    m_expectedEdit->setPlainText(clean.expectedResult);
+    m_actualEdit->setPlainText(clean.actualResult);
+    m_acceptanceEdit->setPlainText(clean.acceptanceCriteria);
+    m_constraintsEdit->setPlainText(clean.constraints);
+    updateAdvancedToggleLabel();
+    if (!clean.isEmpty()) {
+        m_advancedToggle->setChecked(true);
+    }
+    updatePreview();
+}
+
+void AgentTaskWizard::setInitialRequest(const AgentTaskRequest& req, bool applyTaskType) {
+    if (applyTaskType && !req.taskType.trimmed().isEmpty()) {
+        const int idx = m_templateCombo->findData(req.taskType.trimmed());
+        if (idx >= 0) {
+            m_templateCombo->setCurrentIndex(idx);
+        }
+    }
+    if (!req.goal.trimmed().isEmpty()) {
+        m_goalEdit->setPlainText(req.goal.trimmed());
+    }
+    setAdvancedFields({
+        req.expectedResult,
+        req.actualResult,
+        req.acceptanceCriteria,
+        req.constraints
+    });
+    if (!req.scope.trimmed().isEmpty()) {
+        m_scopeEdit->setText(req.scope.trimmed());
+    }
+    if (!req.targetFile.trimmed().isEmpty()) {
+        m_targetFileEdit->setText(req.targetFile.trimmed());
+    }
+    if (applyTaskType) {
+        const int modeIdx = m_modeCombo->findData(static_cast<int>(req.accessMode));
+        if (modeIdx >= 0) {
+            m_modeCombo->setCurrentIndex(modeIdx);
+        }
+        if (req.maxSteps >= m_maxStepsSpin->minimum() && req.maxSteps <= m_maxStepsSpin->maximum()) {
+            m_maxStepsSpin->setValue(req.maxSteps);
+        }
+        if (req.accessMode == AgentTaskAccessMode::EditWithDiffApproval &&
+            req.maxChangedFiles >= m_maxChangedFilesSpin->minimum() &&
+            req.maxChangedFiles <= m_maxChangedFilesSpin->maximum()) {
+            m_maxChangedFilesSpin->setValue(req.maxChangedFiles);
+        }
+    }
+    if (!req.selectedSkills.isEmpty()) {
+        m_skillCombo->setSelectedSkillNames(req.selectedSkills);
+    }
+    updateModeDependentUi();
+    updatePreview();
+}
+
+void AgentTaskWizard::onBrowseTargetFileClicked() {
+    if (m_projectRootPath.isEmpty()) return;
+    QString startDir = m_projectRootPath;
+    QString currentNormalized;
+    if (isValidRelativeScopeInput(m_targetFileEdit->text(), &currentNormalized) && !currentNormalized.isEmpty()) {
+        const QFileInfo currentFi(QDir(m_projectRootPath).filePath(currentNormalized));
+        if (currentFi.exists()) {
+            startDir = currentFi.absoluteFilePath();
+        }
+    }
+    const QString selected = QFileDialog::getOpenFileName(
+        this, QStringLiteral("Select Existing Target File to Patch"), startDir);
+    if (selected.isEmpty()) return;
+
+    const QString cleanSelected = QDir::cleanPath(selected);
+    const QString canonicalRoot = QFileInfo(m_projectRootPath).canonicalFilePath();
+    const QString canonicalSelected = QFileInfo(cleanSelected).canonicalFilePath();
+    if (!pathInsideRoot(cleanSelected, m_projectRootPath) ||
+        (!canonicalRoot.isEmpty() && !canonicalSelected.isEmpty() &&
+         !pathInsideRoot(canonicalSelected, canonicalRoot))) {
+        QMessageBox::warning(
+            this,
+            QStringLiteral("Agent Task Wizard"),
+            QStringLiteral("The target file must be an existing file inside the current project root."));
+        return;
+    }
+
+    QString rel = QDir(m_projectRootPath).relativeFilePath(cleanSelected);
+    rel.replace('\\', '/');
+    m_targetFileEdit->setText(rel);
 }
 
 void AgentTaskWizard::updateAdvancedToggleLabel() {
@@ -245,6 +427,31 @@ void AgentTaskWizard::updateAdvancedToggleLabel() {
         m_advancedToggle->setText(
             QStringLiteral("Advanced task details (Expected, Actual, Acceptance, Constraints)"));
     }
+}
+
+void AgentTaskWizard::updateModeDependentUi() {
+    const auto mode = static_cast<AgentTaskAccessMode>(m_modeCombo->currentData().toInt());
+    const bool isTargetMode = (mode == AgentTaskAccessMode::EditTargetFile);
+    const bool isMultiFileEdit = (mode == AgentTaskAccessMode::EditWithDiffApproval);
+
+    if (m_targetFileLabel) m_targetFileLabel->setVisible(isTargetMode);
+    if (m_targetFileRowWidget) m_targetFileRowWidget->setVisible(isTargetMode);
+    if (isTargetMode) {
+        if (m_targetFileEdit->text().trimmed().isEmpty() && !m_activeFileRel.isEmpty()) {
+            m_targetFileEdit->setText(m_activeFileRel);
+        }
+        m_maxChangedFilesSpin->setValue(1);
+    }
+    m_maxChangedFilesSpin->setEnabled(isMultiFileEdit);
+}
+
+PromptHistoryAdvancedFields AgentTaskWizard::advancedFields() const {
+    return {
+        m_expectedEdit->toPlainText().trimmed(),
+        m_actualEdit->toPlainText().trimmed(),
+        m_acceptanceEdit->toPlainText().trimmed(),
+        m_constraintsEdit->toPlainText().trimmed()
+    };
 }
 
 AgentTaskRequest AgentTaskWizard::buildRequest() const {
@@ -263,10 +470,20 @@ AgentTaskRequest AgentTaskWizard::buildRequest() const {
     value.activeFileRel = m_activeFileRel;
     value.selectedSkills = m_skillCombo->selectedSkillNames();
     value.accessMode = static_cast<AgentTaskAccessMode>(m_modeCombo->currentData().toInt());
+    if (value.accessMode == AgentTaskAccessMode::EditTargetFile) {
+        QString normalizedTarget;
+        if (isValidRelativeScopeInput(m_targetFileEdit->text(), &normalizedTarget)) {
+            value.targetFile = normalizedTarget;
+        }
+    }
     value.maxSteps = m_maxStepsSpin->value();
-    value.maxChangedFiles = value.accessMode == AgentTaskAccessMode::EditWithDiffApproval
-                                ? m_maxChangedFilesSpin->value()
-                                : 0;
+    if (value.accessMode == AgentTaskAccessMode::EditTargetFile) {
+        value.maxChangedFiles = 1;
+    } else if (value.accessMode == AgentTaskAccessMode::EditWithDiffApproval) {
+        value.maxChangedFiles = m_maxChangedFilesSpin->value();
+    } else {
+        value.maxChangedFiles = 0;
+    }
     return value;
 }
 
@@ -289,7 +506,7 @@ void AgentTaskWizard::applyTemplateDefaults() {
     if (modeIndex >= 0) m_modeCombo->setCurrentIndex(modeIndex);
     m_maxStepsSpin->setValue(taskTemplate.defaultMaxSteps);
     m_maxChangedFilesSpin->setValue(qMax(1, taskTemplate.defaultMaxChangedFiles));
-    m_maxChangedFilesSpin->setEnabled(taskTemplate.defaultMode == AgentTaskAccessMode::EditWithDiffApproval);
+    updateModeDependentUi();
     m_updatingDefaults = false;
 }
 
@@ -304,11 +521,20 @@ void AgentTaskWizard::updatePreview() {
     QStringList policyLines{
         QStringLiteral("[Execution Policy — enforced by system prompt & workspace tools]"),
         QStringLiteral("Access mode: %1").arg(AgentTaskTemplates::accessModeName(req.accessMode)),
-        QStringLiteral("Authorized scope: %1").arg(scopeLabel),
-        QStringLiteral("Max steps: %1 | Max changed files: %2")
-            .arg(req.maxSteps)
-            .arg(req.maxChangedFiles)
+        QStringLiteral("Authorized read scope: %1").arg(scopeLabel)
     };
+    if (req.accessMode == AgentTaskAccessMode::EditTargetFile) {
+        QString normalizedTarget;
+        const bool validTarget = isValidRelativeScopeInput(m_targetFileEdit->text(), &normalizedTarget) &&
+                                 !normalizedTarget.isEmpty();
+        const QString targetLabel = validTarget
+                                        ? normalizedTarget
+                                        : QStringLiteral("REQUIRED (specify an existing project-relative file)");
+        policyLines.append(QStringLiteral("Target file to patch: %1").arg(targetLabel));
+    }
+    policyLines.append(QStringLiteral("Max steps: %1 | Max changed files: %2")
+                           .arg(req.maxSteps)
+                           .arg(req.maxChangedFiles));
     if (!req.selectedSkills.isEmpty()) {
         policyLines.append(QStringLiteral("Selected skills: %1").arg(req.selectedSkills.join(QStringLiteral(", "))));
     }

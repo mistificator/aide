@@ -57,6 +57,10 @@ public:
     QString taskId() const { return m_taskId; }
     void setTaskId(const QString& id) { m_taskId = id; }
 
+    void setAgentFollowUpEnabled(bool enabled);
+    bool isAgentFollowUpEnabled() const { return m_agentFollowUpEnabled; }
+    QString markdownText() const { return m_markdownText; }
+
     void setDocumentContent(const QString& markdownText, const QString& projectRootPath);
     void setDisplaySubMode(MarkdownDisplaySubMode subMode);
     MarkdownDisplaySubMode displaySubMode() const { return m_subMode; }
@@ -73,6 +77,7 @@ signals:
                                   const QVector<AiChatMessage>& history,
                                   const QString& followUpUserPrompt,
                                   bool seamlessAppend);
+    void startAgentTaskRequested(const QString& rawMarkdown);
     void openContentInEditorRequested(const QString& suggestedPath, const QString& code, const QString& langId);
     void replaceFileInEditorRequested(const QString& existingFilePath, const QString& newCode, const QString& langId);
     void fileSavedToDisk(const QString& filePath);
@@ -82,6 +87,7 @@ private slots:
     void onCopyFullMarkdown();
     void onSaveFullMarkdown();
     void onOpenFullMarkdownInEditor();
+    void onNewAgentTaskClicked();
     void onContinueCutOffClicked();
     void onSendFollowUpClicked();
     void onSnippetSelectionChanged();
@@ -100,6 +106,7 @@ private:
     QString resolveExistingProjectFile(const QString& suggestedPath) const;
     void renderMarkdownView(bool scrollToBottom = false);
     void parseCodeSnippetsFromMarkdown();
+    void updateAgentFollowUpButtonState();
 
     static QVector<ExtractedCodeSnippet> extractSnippets(const QString& markdown);
     static QString detectFilePathFromLine(const QString& line);
@@ -119,6 +126,7 @@ private:
 
     QString m_markdownText;
     bool m_allowFollowUp = true;
+    bool m_agentFollowUpEnabled = false;
     bool m_isStreaming = true;
     bool m_updatingRenderedView = false;
     bool m_followStreamScroll = true;
@@ -129,6 +137,7 @@ private:
     QLabel* m_statusLabel = nullptr;
     QPushButton* m_cancelBtn = nullptr;
     QPushButton* m_continueGenBtn = nullptr;
+    QPushButton* m_newAgentTaskBtn = nullptr;
     QPushButton* m_rawModeBtn = nullptr;
     QPushButton* m_renderedModeBtn = nullptr;
     QPushButton* m_extendedModeBtn = nullptr;

@@ -68,7 +68,7 @@ constexpr PromptActionMeta kPromptActions[] = {
     {"AgentDocumentation",  "Agent: Documentation",                     "Workflow inserted into the agent goal for the Documentation template."},
     {"AgentDraftTests",     "Agent: Draft Tests",                       "Workflow inserted into the agent goal for the Draft Tests template."},
     {"AgentDocumentEdit",   "Agent: Document Edit",                     "Workflow inserted into the agent goal for the Document Edit template."},
-    {"AgentSummaryCrawler", "Agent: Summary Crawler",                   "Workflow inserted into the agent goal for the Summary Crawler template."},
+    {"AgentSummaryCrawler", "Agent: Summary Crawler",                   "Workflow inserted into the agent goal for the Summary Crawler template (collects data across scope and patches a single existing target file)."},
     {"ExplainText",         "Documents: Explain Text",                  "Used instead of Explain Code for document projects. Output is rendered as Markdown in a dialog."},
     {"ImproveWriting",      "Documents: Edit & Improve Text",           "Used instead of Refactor & Clean Up. Replaces the selected text or full document."},
     {"CheckTextConsistency", "Documents: Check Consistency & Gaps",     "Checks and corrects contradictions, continuity, unresolved references, and missing transitions."},

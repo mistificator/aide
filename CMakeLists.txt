@@ -144,6 +144,8 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/agent/AgentSession.cpp
     src/ui/AgentDock.h
     src/ui/AgentDock.cpp
+    src/ui/AgentSessionBrowserDialog.h
+    src/ui/AgentSessionBrowserDialog.cpp
     src/ui/AgentTaskWizard.h
     src/ui/AgentTaskWizard.cpp
     src/ui/GitReviewDialog.h

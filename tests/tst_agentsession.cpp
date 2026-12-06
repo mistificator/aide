@@ -7,6 +7,7 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QSet>
 #include <QTemporaryDir>
 #include <QTimer>
 #include "agent/AgentSession.h"
@@ -43,6 +44,8 @@ private slots:
     void prunesOldSessionsRespectingLimitsAgeAndProtection();
     void latestSessionFilePicksNewestUnfinishedWithTimeOrdering();
     void supportsRegexAndWildcardsInSearchTools();
+    void collectAndPatchTargetFileModeEnforcesScopeAndResumes();
+    void sessionBrowserApiListsInspectsResumesAndDeletes();
 
 private:
     static void configure(FakeLlmServer& server);
@@ -1436,7 +1439,7 @@ void TestAgentSession::supportsRegexAndWildcardsInSearchTools() {
     ProjectManager project;
     QVERIFY(project.openProjectFolder(temp.path()));
     WorkspaceTools tools(&project, nullptr);
-    tools.setAccessPolicy({QStringLiteral("src"), true, 0});
+    tools.setAccessPolicy({QStringLiteral("src"), {}, true, 0});
 
     auto runTool = [&](const QString& name, const QJsonObject& args) -> WorkspaceToolResult {
         bool done = false;
@@ -1542,6 +1545,300 @@ void TestAgentSession::supportsRegexAndWildcardsInSearchTools() {
     QCOMPARE(filesWildcard.data.value(QStringLiteral("count")).toInt(), 1);
     QVERIFY(filesWildcard.content.contains(QStringLiteral("src/theme_manager.cpp")));
     QVERIFY(!filesWildcard.content.contains(QStringLiteral("src/theme_manager.h")));
+}
+
+void TestAgentSession::collectAndPatchTargetFileModeEnforcesScopeAndResumes() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QByteArray aBefore("int alpha() { return 1; }\n");
+    const QByteArray overviewBefore("# Project Overview\n\nTODO\n");
+    const QString overviewPath = temp.filePath("docs/OVERVIEW.md");
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/a.cpp"), aBefore));
+    QVERIFY(TestUtils::writeFile(temp.filePath("other/secret.txt"), "top secret\n"));
+    QVERIFY(TestUtils::writeFile(overviewPath, overviewBefore));
+
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    AgentSession session(&project, &queue, &tools);
+    queue.setLlmConnected(true);
+
+    // 1. Non-existent target file must be rejected immediately before calling the LLM
+    {
+        QSignalSpy failedStart(&session, &AgentSession::finished);
+        AgentTaskRequest missingTarget;
+        missingTarget.taskType = QStringLiteral("summary");
+        missingTarget.goal = QStringLiteral("Collect info");
+        missingTarget.scope = QStringLiteral("src");
+        missingTarget.targetFile = QStringLiteral("docs/DOES_NOT_EXIST.md");
+        missingTarget.accessMode = AgentTaskAccessMode::EditTargetFile;
+        missingTarget.maxSteps = 4;
+        missingTarget.maxChangedFiles = 1;
+        session.start(missingTarget);
+        QCOMPARE(failedStart.size(), 1);
+        QVERIFY(!failedStart.first().at(0).toBool());
+        QVERIFY(failedStart.first().at(1).toString().contains(QStringLiteral("does not exist")));
+        QVERIFY(!session.isRunning());
+        QCOMPARE(server.requestCount(), 0);
+    }
+
+    // 2. Valid EditTargetFile session:
+    //    - can read targetFile outside scope (docs/OVERVIEW.md)
+    //    - cannot read unrelated file outside scope (other/secret.txt)
+    //    - can search inside scope (src)
+    //    - cannot patch another file inside scope (src/a.cpp)
+    //    - pauses at step 4 and persists target_file in journal
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("read_file")},
+                              {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("docs/OVERVIEW.md")}}}
+                          });
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("read_file")},
+                              {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("other/secret.txt")}}}
+                          });
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("search_text")},
+                              {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("query"), QStringLiteral("alpha")}}}
+                          });
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("apply_patch")},
+                              {QStringLiteral("arguments"), QJsonObject{
+                                                                        {QStringLiteral("path"), QStringLiteral("src/a.cpp")},
+                                                                        {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(aBefore)},
+                                                                        {QStringLiteral("old_text"), QStringLiteral("return 1")},
+                                                                        {QStringLiteral("new_text"), QStringLiteral("return 2")}}}
+                          });
+
+    AgentTaskRequest targetReq;
+    targetReq.taskType = QStringLiteral("summary");
+    targetReq.goal = QStringLiteral("Collect functions from src into docs/OVERVIEW.md");
+    targetReq.scope = QStringLiteral("src");
+    targetReq.targetFile = QStringLiteral("docs/OVERVIEW.md");
+    targetReq.accessMode = AgentTaskAccessMode::EditTargetFile;
+    targetReq.maxSteps = 4;
+    targetReq.maxChangedFiles = 5; // Must be clamped to 1 by EditTargetFile
+
+    QSignalSpy pausedSpy(&session, &AgentSession::finished);
+    session.start(targetReq);
+    QVERIFY(pausedSpy.wait(15000));
+    QVERIFY(!pausedSpy.first().at(0).toBool());
+    QCOMPARE(session.status(), QStringLiteral("paused"));
+    QCOMPARE(session.scope(), QStringLiteral("src"));
+    QCOMPARE(session.targetFile(), QStringLiteral("docs/OVERVIEW.md"));
+    QCOMPARE(session.accessMode(), AgentTaskAccessMode::EditTargetFile);
+    QCOMPARE(session.changedFilesCount(), 0);
+
+    const QString systemPrompt = QJsonDocument::fromJson(server.requests().at(0).body).object()
+                                     .value(QStringLiteral("system")).toString();
+    QVERIFY(systemPrompt.contains(QStringLiteral("EDIT ACTION (TARGET FILE ONLY)")));
+    QVERIFY(systemPrompt.contains(QStringLiteral("DESIGNATED TARGET FILE TO PATCH")));
+    QVERIFY(systemPrompt.contains(QStringLiteral("docs/OVERVIEW.md")));
+
+    const QString pausedJournalPath = session.sessionFilePath();
+    const QJsonObject pausedJournal = QJsonDocument::fromJson(TestUtils::readFile(pausedJournalPath)).object();
+    QCOMPARE(pausedJournal.value(QStringLiteral("target_file")).toString(), QStringLiteral("docs/OVERVIEW.md"));
+    QCOMPARE(pausedJournal.value(QStringLiteral("access_mode")).toInt(),
+             static_cast<int>(AgentTaskAccessMode::EditTargetFile));
+    QCOMPARE(pausedJournal.value(QStringLiteral("max_changed_files")).toInt(), 1);
+
+    const QJsonArray pausedEvents = pausedJournal.value(QStringLiteral("events")).toArray();
+    QCOMPARE(pausedEvents.size(), 4);
+    QVERIFY(pausedEvents.at(0).toObject().value(QStringLiteral("success")).toBool());
+    QVERIFY(pausedEvents.at(0).toObject().value(QStringLiteral("result")).toString().contains(QStringLiteral("TODO")));
+    QVERIFY(!pausedEvents.at(1).toObject().value(QStringLiteral("success")).toBool());
+    QVERIFY(pausedEvents.at(1).toObject().value(QStringLiteral("result")).toString().contains(QStringLiteral("outside the task-authorized project scope")));
+    QVERIFY(pausedEvents.at(2).toObject().value(QStringLiteral("success")).toBool());
+    QVERIFY(pausedEvents.at(2).toObject().value(QStringLiteral("result")).toString().contains(QStringLiteral("src/a.cpp:1")));
+    QVERIFY(!pausedEvents.at(3).toObject().value(QStringLiteral("success")).toBool());
+    QVERIFY(pausedEvents.at(3).toObject().value(QStringLiteral("result")).toString().contains(QStringLiteral("restricted to patching only the designated target file: docs/OVERVIEW.md")));
+
+    // 3. Resume the session and patch docs/OVERVIEW.md (omitting path also tests EditTargetFile fallback)
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("apply_patch")},
+                              {QStringLiteral("arguments"), QJsonObject{
+                                                                        {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(overviewBefore)},
+                                                                        {QStringLiteral("old_text"), QStringLiteral("TODO")},
+                                                                        {QStringLiteral("new_text"), QStringLiteral("- `alpha()` in `src/a.cpp:1`")}}}
+                          });
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("final")},
+                              {QStringLiteral("answer"), QStringLiteral("Updated docs/OVERVIEW.md with findings from src.")}
+                          });
+
+    AgentSession resumed(&project, &queue, &tools);
+    QSignalSpy resumedSpy(&resumed, &AgentSession::finished);
+    QTimer dialogTimer;
+    dialogTimer.setInterval(50);
+    connect(&dialogTimer, &QTimer::timeout, &resumed, [] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
+    });
+    dialogTimer.start();
+    QVERIFY(resumed.resumeSession(pausedJournalPath));
+    QVERIFY(resumedSpy.wait(15000));
+    dialogTimer.stop();
+
+    QVERIFY(resumedSpy.first().at(0).toBool());
+    QCOMPARE(resumed.status(), QStringLiteral("completed"));
+    QCOMPARE(resumed.targetFile(), QStringLiteral("docs/OVERVIEW.md"));
+    QCOMPARE(resumed.changedFilesCount(), 1);
+    QCOMPARE(resumed.changedFilePaths(), QStringList{QStringLiteral("docs/OVERVIEW.md")});
+
+    CodeEditor* overviewEditor = tabs.findEditorByPath(overviewPath);
+    QVERIFY(overviewEditor);
+    QVERIFY(overviewEditor->toPlainText().contains(QStringLiteral("- `alpha()` in `src/a.cpp:1`")));
+    QCOMPARE(TestUtils::readFile(overviewPath), overviewBefore);
+
+    // 4. Resuming a paused EditTargetFile session whose targetFile no longer exists must fail cleanly
+    const QString brokenJournalPath = QDir(resumed.sessionsDirectoryPath()).filePath(QStringLiteral("broken_target.json"));
+    const QJsonObject brokenRoot{
+        {QStringLiteral("version"), 1},
+        {QStringLiteral("session_id"), QStringLiteral("broken-target-sess")},
+        {QStringLiteral("project_root"), QDir::cleanPath(project.projectRootPath())},
+        {QStringLiteral("goal"), QStringLiteral("Update missing target")},
+        {QStringLiteral("task_type"), QStringLiteral("summary")},
+        {QStringLiteral("scope"), QStringLiteral("src")},
+        {QStringLiteral("target_file"), QStringLiteral("docs/REMOVED.md")},
+        {QStringLiteral("access_mode"), static_cast<int>(AgentTaskAccessMode::EditTargetFile)},
+        {QStringLiteral("max_changed_files"), 1},
+        {QStringLiteral("status"), QStringLiteral("paused")},
+        {QStringLiteral("step"), 1},
+        {QStringLiteral("max_steps"), 10},
+        {QStringLiteral("created_at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+        {QStringLiteral("updated_at"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+        {QStringLiteral("changed_files"), QJsonArray{}},
+        {QStringLiteral("events"), QJsonArray{}}
+    };
+    QVERIFY(TestUtils::writeFile(brokenJournalPath, QJsonDocument(brokenRoot).toJson(QJsonDocument::Indented)));
+    QVERIFY(!resumed.resumeSession(brokenJournalPath));
+    QVERIFY(!resumed.isRunning());
+}
+
+void TestAgentSession::sessionBrowserApiListsInspectsResumesAndDeletes() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), "int main() { return 0; }\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession session(&project, &queue, &tools);
+    queue.setLlmConnected(true);
+
+    // Session 1: completed
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Completed session 1 report")}});
+    QSignalSpy finished(&session, &AgentSession::finished);
+    session.start(request());
+    QVERIFY(finished.wait(15000));
+    QVERIFY(finished.first().at(0).toBool());
+    const QString s1Id = session.sessionId();
+    const QString s1Path = session.sessionFilePath();
+
+    // Session 2: paused at 1-step limit
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_file")},
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}}});
+    finished.clear();
+    AgentTaskRequest pausedReq = request();
+    pausedReq.maxSteps = 1;
+    session.start(pausedReq);
+    QVERIFY(finished.wait(15000));
+    QVERIFY(!finished.first().at(0).toBool());
+    QCOMPARE(session.status(), QStringLiteral("paused"));
+    const QString s2Id = session.sessionId();
+    const QString s2Path = session.sessionFilePath();
+
+    // Session 3: older synthetic cancelled session + unrelated/foreign files that must be ignored
+    const QDir dir(session.sessionsDirectoryPath());
+    QDateTime now = QDateTime::currentDateTimeUtc();
+    now = now.addMSecs(-now.time().msec());
+    const QString s3Path = dir.filePath(QStringLiteral("older_cancelled.json"));
+    QVERIFY(writeSyntheticJournal(s3Path, QStringLiteral("older-cancelled"), project.projectRootPath(),
+                                  QStringLiteral("cancelled"), now.addSecs(-600), now.addSecs(-600)));
+    QVERIFY(writeSyntheticJournal(dir.filePath(QStringLiteral("other_proj.json")), QStringLiteral("other-proj"),
+                                  temp.path() + QStringLiteral("/other"), QStringLiteral("paused"),
+                                  now.addSecs(-300), now.addSecs(-300)));
+    QVERIFY(TestUtils::writeFile(dir.filePath(QStringLiteral("not_a_journal.json")), R"({"hello":"world"})"));
+
+    // 1. listProjectSessions returns only the 3 valid project sessions, oldest synthetic session last
+    const QVector<AgentSessionSummary> listed = session.listProjectSessions();
+    QCOMPARE(listed.size(), 3);
+    QCOMPARE(listed.last().sessionId, QStringLiteral("older-cancelled"));
+    QVERIFY(listed.last().isResumable);
+    QSet<QString> ids;
+    for (const auto& s : listed) ids.insert(s.sessionId);
+    QCOMPARE(ids, (QSet<QString>{s1Id, s2Id, QStringLiteral("older-cancelled")}));
+
+    // 2. readSessionDetails reads session 1 without mutating active session 2
+    AgentSessionDetails details;
+    QVERIFY(session.readSessionDetails(s1Path, &details));
+    QCOMPARE(details.summary.sessionId, s1Id);
+    QCOMPARE(details.finalAnswer, QStringLiteral("Completed session 1 report"));
+    QVERIFY(details.displayState.contains(QStringLiteral("RESULT\nCompleted session 1 report")));
+    QCOMPARE(session.sessionId(), s2Id);
+
+    // 3. loadSessionForInspection switches inspected state without running
+    QSignalSpy stateSpy(&session, &AgentSession::stateChanged);
+    QVERIFY(session.loadSessionForInspection(s1Path));
+    QVERIFY(!session.isRunning());
+    QCOMPARE(session.sessionId(), s1Id);
+    QCOMPARE(session.finalAnswer(), QStringLiteral("Completed session 1 report"));
+    QVERIFY(stateSpy.size() >= 1);
+
+    // 4. Cannot resume a completed session, but CAN resume a specific older unfinished session (s3)
+    QVERIFY(!session.resumeSession(s1Path));
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Finished older cancelled session")}});
+    finished.clear();
+    QVERIFY(session.resumeSession(s3Path));
+    QVERIFY(finished.wait(15000));
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(session.sessionId(), QStringLiteral("older-cancelled"));
+    QCOMPARE(session.finalAnswer(), QStringLiteral("Finished older cancelled session"));
+
+    // 5. While a session is running, active session cannot be deleted or inspected, but readSessionDetails still works
+    FakeHttpResponse delayed;
+    delayed.delayMs = 2000;
+    delayed.contentType = "application/x-ndjson";
+    delayed.body = R"({"response":"too late"})" "\n";
+    server.enqueueResponse(delayed);
+    finished.clear();
+    session.start(request());
+    QVERIFY(TestUtils::waitUntil([&] { return queue.isProcessing(); }));
+    const QString runningPath = session.sessionFilePath();
+    QVERIFY(!session.deleteSession(runningPath));
+    QVERIFY(!session.loadSessionForInspection(s1Path));
+    AgentSessionDetails duringRunDetails;
+    QVERIFY(session.readSessionDetails(s1Path, &duringRunDetails));
+    QCOMPARE(duringRunDetails.finalAnswer, QStringLiteral("Completed session 1 report"));
+    session.cancel();
+    QVERIFY(!session.isRunning());
+
+    // 6. deleteSession rejects files outside sessionsDirectoryPath, resets state if deleting loaded idle session
+    QVERIFY(!session.deleteSession(temp.filePath("src/main.cpp")));
+    QVERIFY(session.loadSessionForInspection(s1Path));
+    QCOMPARE(session.sessionId(), s1Id);
+    QVERIFY(session.deleteSession(s1Path));
+    QVERIFY(!QFileInfo::exists(s1Path));
+    QVERIFY(session.sessionId().isEmpty());
+    QCOMPARE(session.status(), QStringLiteral("idle"));
+
+    QVERIFY(session.deleteSession(s2Path));
+    QVERIFY(!QFileInfo::exists(s2Path));
+    QVERIFY(session.deleteSession(runningPath));
+    QCOMPARE(session.listProjectSessions().size(), 1);
+    QCOMPARE(session.listProjectSessions().first().sessionId, QStringLiteral("older-cancelled"));
 }
 
 QTEST_MAIN(TestAgentSession)

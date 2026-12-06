@@ -80,11 +80,48 @@ struct AiBehaviorConfig {
     bool autoStartLocalExecutable = false;
 };
 
+struct PromptHistoryAdvancedFields {
+    QString expectedResult;
+    QString actualResult;
+    QString acceptanceCriteria;
+    QString constraints;
+
+    bool isEmpty() const {
+        return expectedResult.trimmed().isEmpty()
+        && actualResult.trimmed().isEmpty()
+            && acceptanceCriteria.trimmed().isEmpty()
+            && constraints.trimmed().isEmpty();
+    }
+
+    PromptHistoryAdvancedFields trimmed() const {
+        return {
+            expectedResult.trimmed(),
+            actualResult.trimmed(),
+            acceptanceCriteria.trimmed(),
+            constraints.trimmed()
+        };
+    }
+
+    bool operator==(const PromptHistoryAdvancedFields& other) const {
+        return expectedResult == other.expectedResult
+               && actualResult == other.actualResult
+               && acceptanceCriteria == other.acceptanceCriteria
+               && constraints == other.constraints;
+    }
+
+    bool operator!=(const PromptHistoryAdvancedFields& other) const {
+        return !(*this == other);
+    }
+};
+
 struct PromptHistoryItem {
     QString text;
     QString sha256;
     bool pinned = false;
     QDateTime updatedAt;
+    PromptHistoryAdvancedFields advanced;
+
+    bool hasAdvancedFields() const { return !advanced.isEmpty(); }
 };
 
 struct FileTypeRule {
@@ -133,6 +170,9 @@ public:
     QVector<PromptHistoryItem> promptHistory() const { return m_promptHistory; }
     void setPromptHistory(const QVector<PromptHistoryItem>& items);
     void addPromptToHistory(const QString& promptText);
+    void addPromptToHistory(const QString& promptText,
+                            const PromptHistoryAdvancedFields& advanced,
+                            bool overwriteWhenEmpty = false);
     int promptHistoryLimit() const { return m_aiBehavior.promptHistoryLimit; }
     void setPromptHistoryLimit(int limit);
     static QString computePromptHash(const QString& promptText);

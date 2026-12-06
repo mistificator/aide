@@ -166,6 +166,7 @@ aide_add_qt_test(tst_uihelpers
     tst_uihelpers.cpp
     "${CMAKE_SOURCE_DIR}/src/ui/AppIcon.cpp"
     "${CMAKE_SOURCE_DIR}/src/ui/AgentDock.cpp"
+    "${CMAKE_SOURCE_DIR}/src/ui/AgentSessionBrowserDialog.cpp"
     "${CMAKE_SOURCE_DIR}/src/ui/PromptHistoryDock.cpp"
 )
 target_link_libraries(tst_uihelpers PRIVATE aide_test_support)
