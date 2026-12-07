@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QPointer>
 #include <QRegularExpression>
@@ -67,10 +68,105 @@ QString normalizedAbsKey(const QString& path) {
 }
 
 bool pathInsideRoot(const QString& path, const QString& root) {
+    if (path.isEmpty() || root.isEmpty()) return false;
     const QString cleanPath = QDir::cleanPath(path).replace('\\', '/');
     const QString cleanRoot = QDir::cleanPath(root).replace('\\', '/');
-    return cleanPath.compare(cleanRoot, Qt::CaseInsensitive) == 0 ||
-           cleanPath.startsWith(cleanRoot + '/', Qt::CaseInsensitive);
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    constexpr Qt::CaseSensitivity cs = Qt::CaseInsensitive;
+#else
+    constexpr Qt::CaseSensitivity cs = Qt::CaseSensitive;
+#endif
+    if (cleanPath.compare(cleanRoot, cs) == 0) return true;
+    const QString prefix = cleanRoot.endsWith(QLatin1Char('/'))
+                               ? cleanRoot
+                               : (cleanRoot + QLatin1Char('/'));
+    return cleanPath.startsWith(prefix, cs);
+}
+
+bool isAllowedProjectFile(const QFileInfo& fi, const QString& canonicalRoot) {
+    if (!fi.exists() || !fi.isFile()) return false;
+    if (!fi.isSymLink()) return true;
+    const QString canonicalTarget = fi.canonicalFilePath();
+    if (canonicalTarget.isEmpty()) return false;
+    return !pathInsideRoot(canonicalTarget, canonicalRoot);
+}
+
+bool isAllowedProjectSubdir(const QFileInfo& fi,
+                            const QString& canonicalRoot,
+                            const QString& currentCanonicalDir,
+                            const QSet<QString>& visitedCanonicalDirs,
+                            QString* outCanonicalTarget = nullptr) {
+    if (!fi.exists() || !fi.isDir()) return false;
+    const QString canonicalTarget = fi.canonicalFilePath();
+    if (canonicalTarget.isEmpty()) return false;
+
+    if (fi.isSymLink()) {
+        if (pathInsideRoot(canonicalTarget, canonicalRoot) ||
+            pathInsideRoot(canonicalRoot, canonicalTarget) ||
+            pathInsideRoot(currentCanonicalDir, canonicalTarget)) {
+            return false;
+        }
+    }
+
+    if (visitedCanonicalDirs.contains(normalizedAbsKey(canonicalTarget))) {
+        return false;
+    }
+
+    if (outCanonicalTarget) {
+        *outCanonicalTarget = canonicalTarget;
+    }
+    return true;
+}
+
+bool isAllowedProjectRelDir(const QString& rootPath,
+                            const QString& canonicalRoot,
+                            const QString& relDir) {
+    if (rootPath.isEmpty()) return false;
+    QString cleanRel = QDir::cleanPath(relDir).replace('\\', '/');
+    while (cleanRel.startsWith(QStringLiteral("./"))) cleanRel.remove(0, 2);
+    if (cleanRel.isEmpty() || cleanRel == QStringLiteral(".")) return QDir(rootPath).exists();
+    if (cleanRel == QStringLiteral("..") || cleanRel.startsWith(QStringLiteral("../")) ||
+        QDir::isAbsolutePath(cleanRel) || cleanRel.startsWith(QLatin1Char('/'))) {
+        return false;
+    }
+
+    const QStringList parts = cleanRel.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    QString curPath = QDir::cleanPath(rootPath);
+    QString curCanonical = canonicalRoot;
+    QSet<QString> visitedCanonicalDirs;
+    if (!curCanonical.isEmpty()) {
+        visitedCanonicalDirs.insert(normalizedAbsKey(curCanonical));
+    }
+
+    for (const QString& part : parts) {
+        curPath = QDir(curPath).filePath(part);
+        QString nextCanonical;
+        if (!isAllowedProjectSubdir(QFileInfo(curPath), canonicalRoot, curCanonical, visitedCanonicalDirs, &nextCanonical)) {
+            return false;
+        }
+        visitedCanonicalDirs.insert(normalizedAbsKey(nextCanonical));
+        curCanonical = nextCanonical;
+    }
+    return true;
+}
+
+bool isAllowedProjectRelPath(const QString& rootPath,
+                             const QString& canonicalRoot,
+                             const QString& relPath) {
+    if (rootPath.isEmpty() || relPath.isEmpty()) return false;
+    QString cleanRel = QDir::cleanPath(relPath).replace('\\', '/');
+    while (cleanRel.startsWith(QStringLiteral("./"))) cleanRel.remove(0, 2);
+    if (cleanRel.isEmpty() || cleanRel == QStringLiteral(".") ||
+        cleanRel == QStringLiteral("..") || cleanRel.startsWith(QStringLiteral("../")) ||
+        QDir::isAbsolutePath(cleanRel) || cleanRel.startsWith(QLatin1Char('/'))) {
+        return false;
+    }
+
+    const int slashIdx = cleanRel.lastIndexOf(QLatin1Char('/'));
+    if (slashIdx > 0 && !isAllowedProjectRelDir(rootPath, canonicalRoot, cleanRel.left(slashIdx))) {
+        return false;
+    }
+    return isAllowedProjectFile(QFileInfo(QDir(rootPath).filePath(cleanRel)), canonicalRoot);
 }
 
 QString normalizeLineEndings(QString text) {
@@ -791,14 +887,10 @@ QString WorkspaceTools::resolveExistingFile(const QString& path, QString* error)
         return {};
     }
     const QString canonicalRoot = QFileInfo(root).canonicalFilePath();
-    const QString canonicalFile = info.canonicalFilePath();
-    if (!canonicalRoot.isEmpty() && !canonicalFile.isEmpty() &&
-        !pathInsideRoot(canonicalFile, canonicalRoot)) {
-        if (error) *error = QStringLiteral("Symbolic link resolves outside the project root.");
-        return {};
-    }
-    if (!canonicalFile.isEmpty() && !isPathAllowedForRead(m_projectManager->toRelativePath(canonicalFile))) {
-        if (error) *error = QStringLiteral("Symbolic link resolves outside the task-authorized scope.");
+    if (!isAllowedProjectRelPath(root, canonicalRoot, cleanRelative)) {
+        if (error) {
+            *error = QStringLiteral("Symbolic link is not allowed (resolves inside the project root or creates a directory cycle).");
+        }
         return {};
     }
     return absolute;
@@ -1011,11 +1103,6 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
     const QString rel = m_projectManager->toRelativePath(absolute);
     if (!isPathAllowedForWrite(rel)) {
         return failure(QStringLiteral("This task is restricted to patching only the designated target file: %1.")
-                           .arg(m_accessPolicy.targetFile));
-    }
-    const QString canonicalFile = QFileInfo(absolute).canonicalFilePath();
-    if (!canonicalFile.isEmpty() && !isPathAllowedForWrite(m_projectManager->toRelativePath(canonicalFile))) {
-        return failure(QStringLiteral("Symbolic link resolves outside the designated target file: %1.")
                            .arg(m_accessPolicy.targetFile));
     }
 
@@ -1370,24 +1457,39 @@ void WorkspaceTools::startTextSearch(const QString& requestId, const QJsonObject
 
     const QStringList files = m_projectManager->allProjectFileRelPaths();
     QMap<QString, QString> buffers;
+    QMap<QString, QString> canonicalBuffers;
     if (m_tabs) {
         for (int i = 0; i < m_tabs->count(); ++i) {
             if (auto* editor = m_tabs->editorAt(i); editor && !editor->filePath().isEmpty()) {
-                buffers.insert(normalizedAbsKey(editor->filePath()), normalizeLineEndings(editor->toPlainText()));
+                const QString text = normalizeLineEndings(editor->toPlainText());
+                buffers.insert(normalizedAbsKey(editor->filePath()), text);
+                const QString canonical = QFileInfo(editor->filePath()).canonicalFilePath();
+                if (!canonical.isEmpty()) {
+                    canonicalBuffers.insert(normalizedAbsKey(canonical), text);
+                }
             }
         }
     }
 
     const QString canonicalRoot = QFileInfo(root).canonicalFilePath();
-    const QString canonicalScope = scope.isEmpty()
-                                       ? canonicalRoot
-                                       : QFileInfo(QDir(root).filePath(scope)).canonicalFilePath();
     const quint64 policyGen = m_policyGeneration;
     QPointer<WorkspaceTools> self(this);
-    QThreadPool::globalInstance()->start([self, policyGen, requestId, root, canonicalRoot, canonicalScope, scope,
+    QThreadPool::globalInstance()->start([self, policyGen, requestId, root, canonicalRoot, scope,
                                           query, caseSensitive, limit, hasExplicitRegex, explicitRegex, rxOptions,
-                                          initialMode, initialRx, regexParseError, files, buffers]() {
+                                          initialMode, initialRx, regexParseError, files, buffers, canonicalBuffers]() {
         const Qt::CaseSensitivity sensitivity = caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
+        QHash<QString, bool> allowedDirCache;
+
+        auto isDirRelAllowedCached = [&](const QString& relPath) -> bool {
+            const int slashIdx = relPath.lastIndexOf(QLatin1Char('/'));
+            if (slashIdx <= 0) return true;
+            const QString dirRel = relPath.left(slashIdx);
+            auto it = allowedDirCache.constFind(dirRel);
+            if (it != allowedDirCache.constEnd()) return it.value();
+            const bool allowed = isAllowedProjectRelDir(root, canonicalRoot, dirRel);
+            allowedDirCache.insert(dirRel, allowed);
+            return allowed;
+        };
 
         auto runScan = [&](TextSearchMode mode, const QRegularExpression& rx, QStringList& outMatches, bool& outTruncated) {
             outMatches.clear();
@@ -1403,29 +1505,32 @@ void WorkspaceTools::startTextSearch(const QString& requestId, const QJsonObject
                     rel.compare(scope, Qt::CaseInsensitive) != 0) {
                     continue;
                 }
+                if (!isDirRelAllowedCached(rel)) continue;
                 const QString absolute = QDir::cleanPath(QDir(root).filePath(rel));
                 if (!pathInsideRoot(absolute, root)) continue;
                 QFileInfo info(absolute);
-                if (!info.isFile()) continue;
-                if (!canonicalRoot.isEmpty() && !info.canonicalFilePath().isEmpty() &&
-                    (!pathInsideRoot(info.canonicalFilePath(), canonicalRoot) ||
-                     (!canonicalScope.isEmpty() && !pathInsideRoot(info.canonicalFilePath(), canonicalScope)))) {
-                    continue;
-                }
+                if (!isAllowedProjectFile(info, canonicalRoot)) continue;
+
                 QString text;
                 const QString absKey = normalizedAbsKey(absolute);
                 if (buffers.contains(absKey)) {
                     text = buffers.value(absKey);
                     scannedBytes += text.toUtf8().size();
                 } else {
-                    if (info.size() > kMaxSearchFileBytes) continue;
-                    QFile file(absolute);
-                    if (!file.open(QIODevice::ReadOnly)) continue;
-                    const QByteArray raw = file.readAll();
-                    scannedBytes += raw.size();
-                    bool binary = false;
-                    text = normalizedText(raw, &binary);
-                    if (binary) continue;
+                    const QString canonKey = normalizedAbsKey(info.canonicalFilePath());
+                    if (!canonKey.isEmpty() && canonicalBuffers.contains(canonKey)) {
+                        text = canonicalBuffers.value(canonKey);
+                        scannedBytes += text.toUtf8().size();
+                    } else {
+                        if (info.size() > kMaxSearchFileBytes) continue;
+                        QFile file(absolute);
+                        if (!file.open(QIODevice::ReadOnly)) continue;
+                        const QByteArray raw = file.readAll();
+                        scannedBytes += raw.size();
+                        bool binary = false;
+                        text = normalizedText(raw, &binary);
+                        if (binary) continue;
+                    }
                 }
                 const QStringList lines = text.split('\n');
                 for (int i = 0; i < lines.size(); ++i) {

@@ -24,12 +24,99 @@ QString normalizedWatchKey(const QString& path) {
     return clean;
 }
 
-bool isCanonicalPathInsideRoot(const QString& canonicalPath, const QString& canonicalRoot) {
-    if (canonicalRoot.isEmpty() || canonicalPath.isEmpty()) return true;
+bool isCanonicalPathInsideDir(const QString& canonicalPath, const QString& canonicalDir) {
+    if (canonicalPath.isEmpty() || canonicalDir.isEmpty()) return false;
     const QString cleanPath = QDir::cleanPath(canonicalPath).replace('\\', '/');
-    const QString cleanRoot = QDir::cleanPath(canonicalRoot).replace('\\', '/');
-    return cleanPath.compare(cleanRoot, Qt::CaseInsensitive) == 0 ||
-           cleanPath.startsWith(cleanRoot + '/', Qt::CaseInsensitive);
+    const QString cleanDir = QDir::cleanPath(canonicalDir).replace('\\', '/');
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    constexpr Qt::CaseSensitivity cs = Qt::CaseInsensitive;
+#else
+    constexpr Qt::CaseSensitivity cs = Qt::CaseSensitive;
+#endif
+    if (cleanPath.compare(cleanDir, cs) == 0) return true;
+    const QString prefix = cleanDir.endsWith('/') ? cleanDir : (cleanDir + '/');
+    return cleanPath.startsWith(prefix, cs);
+}
+
+bool isAllowedProjectFile(const QFileInfo& fi, const QString& canonicalRoot) {
+    if (!fi.exists() || !fi.isFile()) return false;
+    if (!fi.isSymLink()) return true;
+    const QString canonicalTarget = fi.canonicalFilePath();
+    if (canonicalTarget.isEmpty()) return false;
+    return !isCanonicalPathInsideDir(canonicalTarget, canonicalRoot);
+}
+
+bool isAllowedProjectSubdir(const QFileInfo& fi,
+                            const QString& canonicalRoot,
+                            const QString& currentCanonicalDir,
+                            const QSet<QString>& visitedCanonicalDirs,
+                            QString* outCanonicalTarget = nullptr) {
+    if (!fi.exists() || !fi.isDir()) return false;
+    const QString canonicalTarget = fi.canonicalFilePath();
+    if (canonicalTarget.isEmpty()) return false;
+
+    if (fi.isSymLink()) {
+        if (isCanonicalPathInsideDir(canonicalTarget, canonicalRoot) ||
+            isCanonicalPathInsideDir(canonicalRoot, canonicalTarget) ||
+            isCanonicalPathInsideDir(currentCanonicalDir, canonicalTarget)) {
+            return false;
+        }
+    }
+
+    if (visitedCanonicalDirs.contains(normalizedWatchKey(canonicalTarget))) {
+        return false;
+    }
+
+    if (outCanonicalTarget) {
+        *outCanonicalTarget = canonicalTarget;
+    }
+    return true;
+}
+
+bool isAllowedProjectRelDir(const QString& rootPath,
+                            const QString& canonicalRoot,
+                            const QString& relDir) {
+    if (rootPath.isEmpty()) return false;
+    QString cleanRel = QDir::cleanPath(relDir).replace('\\', '/');
+    while (cleanRel.startsWith("./")) cleanRel.remove(0, 2);
+    if (cleanRel.isEmpty() || cleanRel == ".") return QDir(rootPath).exists();
+    if (cleanRel.startsWith("..")) return false;
+
+    const QStringList parts = cleanRel.split('/', Qt::SkipEmptyParts);
+    QString curPath = QDir::cleanPath(rootPath);
+    QString curCanonical = canonicalRoot;
+    QSet<QString> visitedCanonicalDirs;
+    if (!curCanonical.isEmpty()) {
+        visitedCanonicalDirs.insert(normalizedWatchKey(curCanonical));
+    }
+
+    for (const QString& part : parts) {
+        curPath = QDir(curPath).filePath(part);
+        const QFileInfo dirFi(curPath);
+        QString nextCanonical;
+        if (!isAllowedProjectSubdir(dirFi, canonicalRoot, curCanonical, visitedCanonicalDirs, &nextCanonical)) {
+            return false;
+        }
+        visitedCanonicalDirs.insert(normalizedWatchKey(nextCanonical));
+        curCanonical = nextCanonical;
+    }
+    return true;
+}
+
+bool isAllowedProjectRelPath(const QString& rootPath,
+                             const QString& canonicalRoot,
+                             const QString& relPath) {
+    if (rootPath.isEmpty() || relPath.isEmpty()) return false;
+    QString cleanRel = QDir::cleanPath(relPath).replace('\\', '/');
+    while (cleanRel.startsWith("./")) cleanRel.remove(0, 2);
+    if (cleanRel.isEmpty() || cleanRel == "." || cleanRel.startsWith("..")) return false;
+
+    const int slashIdx = cleanRel.lastIndexOf('/');
+    if (slashIdx > 0 && !isAllowedProjectRelDir(rootPath, canonicalRoot, cleanRel.left(slashIdx))) {
+        return false;
+    }
+    const QFileInfo fileFi(QDir(rootPath).filePath(cleanRel));
+    return isAllowedProjectFile(fileFi, canonicalRoot);
 }
 
 struct FastIgnoreMatcher {
@@ -741,23 +828,39 @@ void ProjectManager::rebuildWatcherPaths() {
     QStringList dirsToWatch;
     QStringList filesToWatch;
     const FastIgnoreMatcher matcher = FastIgnoreMatcher::fromConfig();
-    auto collectDirs = [&](auto& self, const QString& absDirPath) -> void {
+    const QString canonicalRoot = QFileInfo(m_rootPath).canonicalFilePath();
+    QSet<QString> visitedCanonicalDirs;
+
+    auto collectDirs = [&](auto& self, const QString& absDirPath, const QString& canonicalDirPath) -> void {
         QDir dir(absDirPath);
         if (!dir.exists()) return;
+        const QString visitKey = normalizedWatchKey(canonicalDirPath);
+        if (!visitKey.isEmpty()) {
+            if (visitedCanonicalDirs.contains(visitKey)) return;
+            visitedCanonicalDirs.insert(visitKey);
+        }
+
         dirsToWatch.append(QDir::cleanPath(absDirPath));
         const QString agentsPath = dir.filePath(QStringLiteral("AGENTS.md"));
-        if (QFileInfo::exists(agentsPath)) filesToWatch.append(QDir::cleanPath(agentsPath));
+        if (isAllowedProjectFile(QFileInfo(agentsPath), canonicalRoot)) {
+            filesToWatch.append(QDir::cleanPath(agentsPath));
+        }
 
         const QFileInfoList subDirs = dir.entryInfoList(
             QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden,
             QDir::NoSort);
         for (const QFileInfo& subDir : subDirs) {
-            if (subDir.isSymLink() || matcher.isDirIgnored(subDir.fileName())) continue;
-            self(self, subDir.absoluteFilePath());
+            if (matcher.isDirIgnored(subDir.fileName())) continue;
+            QString subCanonical;
+            if (!isAllowedProjectSubdir(subDir, canonicalRoot, canonicalDirPath, visitedCanonicalDirs, &subCanonical)) {
+                continue;
+            }
+            self(self, subDir.absoluteFilePath(), subCanonical);
         }
     };
-    collectDirs(collectDirs, m_rootPath);
+    collectDirs(collectDirs, m_rootPath, canonicalRoot);
     for (auto it = m_files.constBegin(); it != m_files.constEnd(); ++it) {
+        if (!isAllowedProjectRelPath(m_rootPath, canonicalRoot, it.key())) continue;
         const QString sourcePath = QDir::cleanPath(toAbsolutePath(it.key()));
         if (QFileInfo::exists(sourcePath)) filesToWatch.append(sourcePath);
     }
@@ -825,8 +928,23 @@ bool ProjectManager::openProjectFolder(const QString& folderPath,
     int foundFilesCount = 0;
     bool cancelled = false;
 
-    auto scanSubprojects = [&](auto& self, const QString& absDirPath, const QString& relPrefix) -> bool {
+    struct PendingSubdir {
+        QString absPath;
+        QString relPath;
+        QString canonicalPath;
+    };
+    QSet<QString> visitedCanonicalDirs;
+
+    auto scanSubprojects = [&](auto& self,
+                               const QString& absDirPath,
+                               const QString& relPrefix,
+                               const QString& canonicalDirPath) -> bool {
         if (cancelled) return false;
+        const QString visitKey = normalizedWatchKey(canonicalDirPath);
+        if (!visitKey.isEmpty()) {
+            if (visitedCanonicalDirs.contains(visitKey)) return false;
+            visitedCanonicalDirs.insert(visitKey);
+        }
         ++processedDirs;
 
         if (progressCb && (processedDirs == 1 || (processedDirs % 16) == 0)) {
@@ -843,21 +961,23 @@ bool ProjectManager::openProjectFolder(const QString& folderPath,
 
         QString foundAideInDir;
         bool hasAnyRelevantFile = false;
-        QFileInfoList subDirs;
+        QVector<PendingSubdir> subDirs;
         subDirs.reserve(entries.size());
 
         for (const QFileInfo& fi : entries) {
             if (fi.isDir()) {
-                if (fi.isSymLink()) continue;
-                if (!matcher.isDirIgnored(fi.fileName())) {
-                    subDirs.append(fi);
+                if (matcher.isDirIgnored(fi.fileName())) continue;
+                QString subCanonical;
+                if (!isAllowedProjectSubdir(fi, canonicalRoot, canonicalDirPath, visitedCanonicalDirs, &subCanonical)) {
+                    continue;
                 }
+                const QString childRel = relPrefix.isEmpty()
+                                             ? fi.fileName()
+                                             : (relPrefix + '/' + fi.fileName());
+                subDirs.append({fi.absoluteFilePath(), childRel, subCanonical});
             } else {
-                if (fi.isSymLink()) {
-                    if (!fi.exists() || !fi.isFile() ||
-                        !isCanonicalPathInsideRoot(fi.canonicalFilePath(), canonicalRoot)) {
-                        continue;
-                    }
+                if (!isAllowedProjectFile(fi, canonicalRoot)) {
+                    continue;
                 }
                 const QString suffix = fi.suffix();
                 if (suffix.compare(QStringLiteral("aide"), Qt::CaseInsensitive) == 0) {
@@ -880,12 +1000,9 @@ bool ProjectManager::openProjectFolder(const QString& folderPath,
         }
 
         bool anyChildHasContent = false;
-        for (const QFileInfo& subFi : subDirs) {
+        for (const PendingSubdir& sub : subDirs) {
             if (cancelled) return false;
-            const QString childRel = relPrefix.isEmpty()
-                                         ? subFi.fileName()
-                                         : (relPrefix + '/' + subFi.fileName());
-            if (self(self, subFi.absoluteFilePath(), childRel)) {
+            if (self(self, sub.absPath, sub.relPath, sub.canonicalPath)) {
                 anyChildHasContent = true;
             }
         }
@@ -893,7 +1010,7 @@ bool ProjectManager::openProjectFolder(const QString& folderPath,
         return hasAnyRelevantFile || anyChildHasContent || !foundAideInDir.isEmpty();
     };
 
-    scanSubprojects(scanSubprojects, cleanRoot, QString());
+    scanSubprojects(scanSubprojects, cleanRoot, QString(), canonicalRoot);
 
     if (cancelled) {
         restorePreviousProject();
@@ -917,15 +1034,14 @@ bool ProjectManager::openProjectFolder(const QString& folderPath,
     for (auto it = loadedVirtualNodes.constBegin(); it != loadedVirtualNodes.constEnd(); ++it) {
         const QString& vrel = it.key();
         if (m_nodes.contains(vrel)) continue;
-        if (QDir(projectDirPathForRel(vrel)).exists()) {
+        if (isAllowedProjectRelDir(cleanRoot, canonicalRoot, vrel)) {
             ensureVirtualSubprojectChain(vrel);
             m_nodes.insert(vrel, it.value());
         }
     }
 
     for (auto it = loadedFiles.begin(); it != loadedFiles.end(); ++it) {
-        const QString absFile = toAbsolutePath(it.key());
-        if (QFileInfo::exists(absFile)) {
+        if (isAllowedProjectRelPath(cleanRoot, canonicalRoot, it.key())) {
             m_files.insert(it.key(), it.value());
         } else {
             const QString owner = owningProjectRelPathForFile(it.key());
@@ -968,8 +1084,7 @@ void ProjectManager::reconcileProjectStructure(const ProgressCallback& progressC
             ++it;
             continue;
         }
-        const QString absDir = projectDirPathForRel(subRel);
-        if (!QDir(absDir).exists()) {
+        if (!isAllowedProjectRelDir(m_rootPath, canonicalRoot, subRel)) {
             it = m_nodes.erase(it);
             subsModified = true;
             continue;
@@ -986,9 +1101,18 @@ void ProjectManager::reconcileProjectStructure(const ProgressCallback& progressC
         int foundFiles = 0;
         QMap<QString, ProjectNodeData> extraVirtual;
         QStringList scannedFiles;
+        QSet<QString> visitedCanonicalDirs;
         bool cancelled = false;
-        auto scanDirs = [&](auto& self, const QString& absDir, const QString& relPrefix) -> void {
+        auto scanDirs = [&](auto& self,
+                            const QString& absDir,
+                            const QString& relPrefix,
+                            const QString& canonicalDirPath) -> void {
             if (cancelled) return;
+            const QString visitKey = normalizedWatchKey(canonicalDirPath);
+            if (!visitKey.isEmpty()) {
+                if (visitedCanonicalDirs.contains(visitKey)) return;
+                visitedCanonicalDirs.insert(visitKey);
+            }
             ++processedDirs;
             if (progressCb && (processedDirs == 1 || (processedDirs % 20) == 0)) {
                 if (!progressCb(processedDirs, foundFiles, relPrefix)) {
@@ -1010,15 +1134,16 @@ void ProjectManager::reconcileProjectStructure(const ProgressCallback& progressC
             for (const QFileInfo& efi : entries) {
                 if (cancelled) return;
                 if (efi.isDir()) {
-                    if (efi.isSymLink() || matcher.isDirIgnored(efi.fileName())) continue;
+                    if (matcher.isDirIgnored(efi.fileName())) continue;
+                    QString subCanonical;
+                    if (!isAllowedProjectSubdir(efi, canonicalRoot, canonicalDirPath, visitedCanonicalDirs, &subCanonical)) {
+                        continue;
+                    }
                     const QString childRel = relPrefix.isEmpty() ? efi.fileName() : (relPrefix + '/' + efi.fileName());
-                    self(self, efi.absoluteFilePath(), childRel);
+                    self(self, efi.absoluteFilePath(), childRel, subCanonical);
                 } else {
-                    if (efi.isSymLink()) {
-                        if (!efi.exists() || !efi.isFile() ||
-                            !isCanonicalPathInsideRoot(efi.canonicalFilePath(), canonicalRoot)) {
-                            continue;
-                        }
+                    if (!isAllowedProjectFile(efi, canonicalRoot)) {
+                        continue;
                     }
                     if (efi.suffix().compare(QStringLiteral("aide"), Qt::CaseInsensitive) != 0) {
                         const QString fileRel = relPrefix.isEmpty() ? efi.fileName() : (relPrefix + '/' + efi.fileName());
@@ -1028,7 +1153,7 @@ void ProjectManager::reconcileProjectStructure(const ProgressCallback& progressC
                 }
             }
         };
-        scanDirs(scanDirs, m_rootPath, QString());
+        scanDirs(scanDirs, m_rootPath, QString(), canonicalRoot);
         if (cancelled) {
             restorePreviousState();
             return;
@@ -1041,8 +1166,7 @@ void ProjectManager::reconcileProjectStructure(const ProgressCallback& progressC
 
     QStringList removedRels;
     for (auto it = m_files.begin(); it != m_files.end();) {
-        const QString absPath = toAbsolutePath(it.key());
-        if (!QFileInfo::exists(absPath)) {
+        if (!isAllowedProjectRelPath(m_rootPath, canonicalRoot, it.key())) {
             removedRels.append(it.key());
             const QString owner = it.value().subprojectRelPath;
             markProjectSummaryDirty(owner, true);
@@ -1344,8 +1468,24 @@ QStringList ProjectManager::unindexedAllowedFilePaths(const QString& subprojectR
     if (startAbsDir.isEmpty() || !QDir(startAbsDir).exists()) return missingAbsPaths;
 
     const FastIgnoreMatcher matcher = FastIgnoreMatcher::fromConfig();
+    const QString canonicalRoot = QFileInfo(m_rootPath).canonicalFilePath();
+    if (!norm.isEmpty() && !isAllowedProjectRelDir(m_rootPath, canonicalRoot, norm)) {
+        return missingAbsPaths;
+    }
 
-    auto scanDir = [&](auto& self, const QString& absDir, const QString& relDir) -> void {
+    const QString startCanonicalDir = QFileInfo(startAbsDir).canonicalFilePath();
+    QSet<QString> visitedCanonicalDirs;
+
+    auto scanDir = [&](auto& self,
+                       const QString& absDir,
+                       const QString& relDir,
+                       const QString& canonicalDirPath) -> void {
+        const QString visitKey = normalizedWatchKey(canonicalDirPath);
+        if (!visitKey.isEmpty()) {
+            if (visitedCanonicalDirs.contains(visitKey)) return;
+            visitedCanonicalDirs.insert(visitKey);
+        }
+
         QDir d(absDir);
         if (includeNestedSubprojects) {
             const QFileInfoList subDirs = d.entryInfoList(
@@ -1353,9 +1493,13 @@ QStringList ProjectManager::unindexedAllowedFilePaths(const QString& subprojectR
                 QDir::Name | QDir::IgnoreCase);
 
             for (const QFileInfo& sfi : subDirs) {
-                if (sfi.isSymLink() || matcher.isDirIgnored(sfi.fileName())) continue;
+                if (matcher.isDirIgnored(sfi.fileName())) continue;
+                QString subCanonical;
+                if (!isAllowedProjectSubdir(sfi, canonicalRoot, canonicalDirPath, visitedCanonicalDirs, &subCanonical)) {
+                    continue;
+                }
                 const QString childRel = relDir.isEmpty() ? sfi.fileName() : (relDir + '/' + sfi.fileName());
-                self(self, sfi.absoluteFilePath(), childRel);
+                self(self, sfi.absoluteFilePath(), childRel, subCanonical);
             }
         }
 
@@ -1364,6 +1508,7 @@ QStringList ProjectManager::unindexedAllowedFilePaths(const QString& subprojectR
             QDir::Name | QDir::IgnoreCase);
 
         for (const QFileInfo& ffi : files) {
+            if (!isAllowedProjectFile(ffi, canonicalRoot)) continue;
             const QString suffix = ffi.suffix();
             if (suffix.compare(QStringLiteral("aide"), Qt::CaseInsensitive) == 0) continue;
             const QString fileName = ffi.fileName();
@@ -1378,7 +1523,7 @@ QStringList ProjectManager::unindexedAllowedFilePaths(const QString& subprojectR
         }
     };
 
-    scanDir(scanDir, startAbsDir, norm);
+    scanDir(scanDir, startAbsDir, norm, startCanonicalDir);
     return missingAbsPaths;
 }
 

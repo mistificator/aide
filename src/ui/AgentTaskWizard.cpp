@@ -2,6 +2,7 @@
 #include "AgentTaskWizard.h"
 #include "SkillSelectionComboBox.h"
 #include "../core/SkillRegistry.h"
+#include <QAbstractItemModel>
 #include <QComboBox>
 #include <QCompleter>
 #include <QDialogButtonBox>
@@ -19,11 +20,20 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
+#include <QSet>
 #include <QSpinBox>
 #include <QToolButton>
 #include <QVBoxLayout>
 
 namespace {
+QString normalizedFsKey(const QString& path) {
+    QString clean = QDir::cleanPath(path).replace('\\', '/');
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    clean = clean.toLower();
+#endif
+    return clean;
+}
+
 bool isValidRelativeScopeInput(const QString& rawInput, QString* outNormalized = nullptr) {
     const QString trimmed = rawInput.trimmed();
     if (trimmed.isEmpty()) {
@@ -51,11 +61,209 @@ bool isValidRelativeScopeInput(const QString& rawInput, QString* outNormalized =
 }
 
 bool pathInsideRoot(const QString& path, const QString& root) {
+    if (path.isEmpty() || root.isEmpty()) return false;
     const QString cleanPath = QDir::cleanPath(path).replace('\\', '/');
     const QString cleanRoot = QDir::cleanPath(root).replace('\\', '/');
-    if (cleanPath.isEmpty() || cleanRoot.isEmpty()) return false;
-    return cleanPath.compare(cleanRoot, Qt::CaseInsensitive) == 0 ||
-           cleanPath.startsWith(cleanRoot + QLatin1Char('/'), Qt::CaseInsensitive);
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    constexpr Qt::CaseSensitivity cs = Qt::CaseInsensitive;
+#else
+    constexpr Qt::CaseSensitivity cs = Qt::CaseSensitive;
+#endif
+    if (cleanPath.compare(cleanRoot, cs) == 0) return true;
+    const QString prefix = cleanRoot.endsWith(QLatin1Char('/'))
+                               ? cleanRoot
+                               : (cleanRoot + QLatin1Char('/'));
+    return cleanPath.startsWith(prefix, cs);
+}
+
+bool isAllowedProjectFile(const QFileInfo& fi, const QString& canonicalRoot) {
+    if (!fi.exists() || !fi.isFile()) return false;
+    if (!fi.isSymLink()) return true;
+    const QString canonicalTarget = fi.canonicalFilePath();
+    if (canonicalTarget.isEmpty()) return false;
+    return !pathInsideRoot(canonicalTarget, canonicalRoot);
+}
+
+bool isAllowedProjectSubdir(const QFileInfo& fi,
+                            const QString& canonicalRoot,
+                            const QString& currentCanonicalDir,
+                            const QSet<QString>& visitedCanonicalDirs,
+                            QString* outCanonicalTarget = nullptr) {
+    if (!fi.exists() || !fi.isDir()) return false;
+    const QString canonicalTarget = fi.canonicalFilePath();
+    if (canonicalTarget.isEmpty()) return false;
+
+    if (fi.isSymLink()) {
+        if (pathInsideRoot(canonicalTarget, canonicalRoot) ||
+            pathInsideRoot(canonicalRoot, canonicalTarget) ||
+            pathInsideRoot(currentCanonicalDir, canonicalTarget)) {
+            return false;
+        }
+    }
+
+    if (visitedCanonicalDirs.contains(normalizedFsKey(canonicalTarget))) {
+        return false;
+    }
+
+    if (outCanonicalTarget) {
+        *outCanonicalTarget = canonicalTarget;
+    }
+    return true;
+}
+
+bool isAllowedProjectRelDir(const QString& rootPath,
+                            const QString& canonicalRoot,
+                            const QString& relDir) {
+    if (rootPath.isEmpty()) return false;
+    QString cleanRel;
+    if (!isValidRelativeScopeInput(relDir, &cleanRel)) return false;
+    if (cleanRel.isEmpty()) return QDir(rootPath).exists();
+
+    const QStringList parts = cleanRel.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    QString curPath = QDir::cleanPath(rootPath);
+    QString curCanonical = canonicalRoot;
+    QSet<QString> visitedCanonicalDirs;
+    if (!curCanonical.isEmpty()) {
+        visitedCanonicalDirs.insert(normalizedFsKey(curCanonical));
+    }
+
+    for (const QString& part : parts) {
+        curPath = QDir(curPath).filePath(part);
+        QString nextCanonical;
+        if (!isAllowedProjectSubdir(QFileInfo(curPath), canonicalRoot, curCanonical, visitedCanonicalDirs, &nextCanonical)) {
+            return false;
+        }
+        visitedCanonicalDirs.insert(normalizedFsKey(nextCanonical));
+        curCanonical = nextCanonical;
+    }
+    return true;
+}
+
+bool isAllowedProjectRelPath(const QString& rootPath,
+                             const QString& canonicalRoot,
+                             const QString& relPath) {
+    if (rootPath.isEmpty()) return false;
+    QString cleanRel;
+    if (!isValidRelativeScopeInput(relPath, &cleanRel) || cleanRel.isEmpty()) return false;
+
+    const int slashIdx = cleanRel.lastIndexOf(QLatin1Char('/'));
+    if (slashIdx > 0 && !isAllowedProjectRelDir(rootPath, canonicalRoot, cleanRel.left(slashIdx))) {
+        return false;
+    }
+    return isAllowedProjectFile(QFileInfo(QDir(rootPath).filePath(cleanRel)), canonicalRoot);
+}
+
+QString resolveSelectedTargetToProjectRel(const QString& selectedPath,
+                                          const QString& projectRootPath,
+                                          const QString& canonicalRoot,
+                                          const QStringList& knownProjectFiles,
+                                          const QString& activeFileRel) {
+    const QString cleanSelected = QDir::cleanPath(selectedPath);
+    if (cleanSelected.isEmpty() || projectRootPath.isEmpty()) return {};
+
+    // 1. Выбранный путь лексически находится внутри корня проекта (включая внешние симлинки)
+    if (pathInsideRoot(cleanSelected, projectRootPath)) {
+        QString rel = QDir(projectRootPath).relativeFilePath(cleanSelected);
+        rel.replace('\\', '/');
+        QString norm;
+        if (isValidRelativeScopeInput(rel, &norm) && !norm.isEmpty() &&
+            isAllowedProjectRelPath(projectRootPath, canonicalRoot, norm)) {
+            return norm;
+        }
+        return {};
+    }
+
+    // 2. Корень проекта сам открыт через симлинк, а нативный диалог вернул канонический путь
+    if (!canonicalRoot.isEmpty() && pathInsideRoot(cleanSelected, canonicalRoot)) {
+        QString rel = QDir(canonicalRoot).relativeFilePath(cleanSelected);
+        rel.replace('\\', '/');
+        QString norm;
+        if (isValidRelativeScopeInput(rel, &norm) && !norm.isEmpty() &&
+            isAllowedProjectRelPath(projectRootPath, canonicalRoot, norm)) {
+            return norm;
+        }
+        return {};
+    }
+
+    // 3. Нативный диалог проигнорировал DontResolveSymlinks и развернул внешний симлинк внутри проекта
+    const QString canonicalSelected = QFileInfo(cleanSelected).canonicalFilePath();
+    if (canonicalSelected.isEmpty()) return {};
+    const QString selectedCanonicalKey = normalizedFsKey(canonicalSelected);
+    const QString selectedFileName = QFileInfo(cleanSelected).fileName();
+
+    auto matchesTargetRel = [&](const QString& candidateRel) -> bool {
+        QString norm;
+        if (!isValidRelativeScopeInput(candidateRel, &norm) || norm.isEmpty()) return false;
+        if (!isAllowedProjectRelPath(projectRootPath, canonicalRoot, norm)) return false;
+        const QString candCanonical = QFileInfo(QDir(projectRootPath).filePath(norm)).canonicalFilePath();
+        return !candCanonical.isEmpty() && normalizedFsKey(candCanonical) == selectedCanonicalKey;
+    };
+
+    if (!activeFileRel.isEmpty() && matchesTargetRel(activeFileRel)) {
+        QString norm;
+        isValidRelativeScopeInput(activeFileRel, &norm);
+        return norm;
+    }
+
+    // 3a. Быстрый поиск по совпадающему имени файла среди известных файлов проекта
+    for (const QString& rel : knownProjectFiles) {
+        if (QFileInfo(rel).fileName().compare(selectedFileName, Qt::CaseInsensitive) == 0 &&
+            matchesTargetRel(rel)) {
+            QString norm;
+            isValidRelativeScopeInput(rel, &norm);
+            return norm;
+        }
+    }
+
+    // 3b. Поиск среди симлинк-каталогов проекта (покрывает и новые файлы, ещё не попавшие в knownProjectFiles)
+    QSet<QString> candidateDirs;
+    for (const QString& rel : knownProjectFiles) {
+        QString cur = rel;
+        int slash = cur.lastIndexOf(QLatin1Char('/'));
+        while (slash > 0) {
+            cur = cur.left(slash);
+            if (candidateDirs.contains(cur)) break;
+            candidateDirs.insert(cur);
+            slash = cur.lastIndexOf(QLatin1Char('/'));
+        }
+    }
+    const QFileInfoList topDirs = QDir(projectRootPath).entryInfoList(
+        QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden, QDir::NoSort);
+    for (const QFileInfo& dirFi : topDirs) {
+        if (dirFi.isSymLink()) {
+            candidateDirs.insert(dirFi.fileName());
+        }
+    }
+
+    for (const QString& dirRel : candidateDirs) {
+        const QFileInfo dirFi(QDir(projectRootPath).filePath(dirRel));
+        if (!dirFi.isSymLink() || !dirFi.exists() || !dirFi.isDir()) continue;
+        const QString dirCanonical = dirFi.canonicalFilePath();
+        if (dirCanonical.isEmpty() || !pathInsideRoot(canonicalSelected, dirCanonical)) continue;
+        QString tail = QDir(dirCanonical).relativeFilePath(canonicalSelected);
+        tail.replace('\\', '/');
+        const QString candidateRel = dirRel + QLatin1Char('/') + tail;
+        if (matchesTargetRel(candidateRel)) {
+            QString norm;
+            isValidRelativeScopeInput(candidateRel, &norm);
+            return norm;
+        }
+    }
+
+    // 3c. Файл-симлинк с именем, отличным от имени целевого файла (например, link.md -> target.md)
+    const int maxScan = qMin(knownProjectFiles.size(), 5000);
+    for (int i = 0; i < maxScan; ++i) {
+        const QString& rel = knownProjectFiles[i];
+        const QFileInfo fi(QDir(projectRootPath).filePath(rel));
+        if (!fi.isSymLink()) continue;
+        if (matchesTargetRel(rel)) {
+            QString norm;
+            isValidRelativeScopeInput(rel, &norm);
+            return norm;
+        }
+    }
+
+    return {};
 }
 } // namespace
 
@@ -291,18 +499,12 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
                 return;
             }
             if (!m_projectRootPath.isEmpty()) {
-                const QString absTarget = QDir::cleanPath(QDir(m_projectRootPath).filePath(normalizedTarget));
-                const QFileInfo targetInfo(absTarget);
                 const QString canonicalRoot = QFileInfo(m_projectRootPath).canonicalFilePath();
-                const QString canonicalTarget = targetInfo.canonicalFilePath();
-                if (!pathInsideRoot(absTarget, m_projectRootPath) ||
-                    !targetInfo.exists() || !targetInfo.isFile() ||
-                    (!canonicalRoot.isEmpty() && !canonicalTarget.isEmpty() &&
-                     !pathInsideRoot(canonicalTarget, canonicalRoot))) {
+                if (!isAllowedProjectRelPath(m_projectRootPath, canonicalRoot, normalizedTarget)) {
                     QMessageBox::warning(
                         this,
                         QStringLiteral("Agent Task Wizard"),
-                        QStringLiteral("Target file does not exist inside the current project:\n%1")
+                        QStringLiteral("Target file does not exist inside the current project or is a disallowed symlink:\n%1")
                             .arg(normalizedTarget));
                     m_targetFileEdit->setFocus();
                     return;
@@ -427,24 +629,35 @@ void AgentTaskWizard::onBrowseTargetFileClicked() {
         }
     }
     const QString selected = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Select Existing Target File to Patch"), startDir);
+        this,
+        QStringLiteral("Select Existing Target File to Patch"),
+        startDir,
+        QString(),
+        nullptr,
+        QFileDialog::DontResolveSymlinks);
     if (selected.isEmpty()) return;
 
-    const QString cleanSelected = QDir::cleanPath(selected);
+    QStringList knownProjectFiles;
+    if (m_targetCompleter && m_targetCompleter->model()) {
+        const QAbstractItemModel* model = m_targetCompleter->model();
+        const int rows = model->rowCount();
+        knownProjectFiles.reserve(rows);
+        for (int r = 0; r < rows; ++r) {
+            knownProjectFiles.append(model->index(r, 0).data(Qt::DisplayRole).toString());
+        }
+    }
+
     const QString canonicalRoot = QFileInfo(m_projectRootPath).canonicalFilePath();
-    const QString canonicalSelected = QFileInfo(cleanSelected).canonicalFilePath();
-    if (!pathInsideRoot(cleanSelected, m_projectRootPath) ||
-        (!canonicalRoot.isEmpty() && !canonicalSelected.isEmpty() &&
-         !pathInsideRoot(canonicalSelected, canonicalRoot))) {
+    const QString rel = resolveSelectedTargetToProjectRel(
+        selected, m_projectRootPath, canonicalRoot, knownProjectFiles, m_activeFileRel);
+    if (rel.isEmpty()) {
         QMessageBox::warning(
             this,
             QStringLiteral("Agent Task Wizard"),
-            QStringLiteral("The target file must be an existing file inside the current project root."));
+            QStringLiteral("The target file must be an existing file inside the current project root (external symlinks inside the project are allowed)."));
         return;
     }
 
-    QString rel = QDir(m_projectRootPath).relativeFilePath(cleanSelected);
-    rel.replace('\\', '/');
     m_targetFileEdit->setText(rel);
 }
 
