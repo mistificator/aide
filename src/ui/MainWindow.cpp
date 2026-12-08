@@ -75,7 +75,9 @@ public:
              role == Qt::BackgroundRole || role == Qt::FontRole || role == Qt::ToolTipRole)) {
 
             const bool hasSearchMatch = !m_highlightQuery.isEmpty() &&
-                                        fileName(index).contains(m_highlightQuery, Qt::CaseInsensitive);
+                                        QFileSystemModel::data(index, QFileSystemModel::FileNameRole)
+                                            .toString()
+                                            .contains(m_highlightQuery, Qt::CaseInsensitive);
 
             if (role == Qt::BackgroundRole && hasSearchMatch) {
                 return QColor(241, 250, 140, 65);
@@ -332,7 +334,8 @@ private:
             for (int row = 0; row < rows; ++row) {
                 const QModelIndex child = m_model->index(row, 0, curIdx);
                 if (!child.isValid()) continue;
-                if (fileNameMatches(m_model->fileName(child), seg)) {
+                const QString childName = m_model->data(child, QFileSystemModel::FileNameRole).toString();
+                if (fileNameMatches(childName, seg)) {
                     matchedChild = child;
                     break;
                 }
