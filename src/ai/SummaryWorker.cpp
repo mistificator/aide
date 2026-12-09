@@ -104,6 +104,18 @@ QString SummaryWorker::promptTemplate(const QString& actionKey) const {
     return ConfigManager::instance().promptTemplate(actionKey, mode);
 }
 
+QString SummaryWorker::fileSummaryPromptTemplate(const QString& filePath) const {
+    const ProjectMode mode = m_projectMgr ? m_projectMgr->projectMode() : ProjectMode::Code;
+    return ConfigManager::instance().fileSummaryPromptTemplate(filePath, mode);
+}
+
+bool SummaryWorker::isTextLikeSummaryTarget(const QString& filePath) const {
+    if (m_projectMgr && m_projectMgr->projectMode() == ProjectMode::Documents) {
+        return true;
+    }
+    return ConfigManager::isTextDocumentFile(filePath);
+}
+
 void SummaryWorker::updateTimerInterval() {
     int mins = qMax(1, ConfigManager::instance().aiConfig().projectSummaryIntervalMin);
     m_projectRebuildTimer.start(mins * 60 * 1000);
@@ -205,8 +217,9 @@ void SummaryWorker::startChunkedSummary(const QString& key,
                                         int contextWindow) {
     cancelSummaryJob(key);
     const QString systemPrompt = buildSystemPromptForNode(ownerSubRel);
-    const QString summaryTemplate = promptTemplate(projectSummary ? QStringLiteral("ProjectSummary")
-                                                                  : QStringLiteral("FileSummary"));
+    const QString summaryTemplate = projectSummary
+                                        ? promptTemplate(QStringLiteral("ProjectSummary"))
+                                        : fileSummaryPromptTemplate(key);
     const int promptOverhead = ContextBroker::estimateMessagesTokens(systemPrompt, {}, summaryTemplate) + 160;
 
     SummaryJob job;
@@ -235,8 +248,10 @@ void SummaryWorker::enqueueNextSummaryChunk(const QString& key) {
     const int part = job.nextChunk + 1;
     const bool multiple = job.chunks.size() > 1;
     const bool documentMode = m_projectMgr->projectMode() == ProjectMode::Documents;
-    QString prompt = promptTemplate(job.projectSummary ? QStringLiteral("ProjectSummary")
-                                                       : QStringLiteral("FileSummary"));
+    const bool textLikeFile = !job.projectSummary && isTextLikeSummaryTarget(key);
+    QString prompt = job.projectSummary
+                         ? promptTemplate(QStringLiteral("ProjectSummary"))
+                         : fileSummaryPromptTemplate(key);
     if (!multiple) {
         prompt += job.projectSummary
                       ? QStringLiteral("\n\n") + job.chunks.first()
@@ -245,17 +260,20 @@ void SummaryWorker::enqueueNextSummaryChunk(const QString& key) {
         const QString subject = job.projectSummary
                                     ? (documentMode ? QStringLiteral("document collection digest")
                                                     : QStringLiteral("project digest"))
-                                    : (documentMode ? QString("document %1").arg(key)
+                                    : (textLikeFile ? QString("document %1").arg(key)
                                                     : QString("source file %1").arg(key));
         prompt += QStringLiteral(
-            "\n\nThis is part %1 of %2 of a large %3. Produce only the compact final summary, without part headers or commentary.")
+                      "\n\nThis is part %1 of %2 of a large %3. Produce only the compact final summary, without part headers or commentary.")
                       .arg(part)
                       .arg(job.chunks.size())
                       .arg(subject);
         if (!job.rollingSummary.trimmed().isEmpty()) {
-            prompt += QStringLiteral(
-                "\n\nMerge the existing compact summary with the new material. Preserve important purpose, ordered topics, API/signatures, dependencies and unresolved issues; remove duplicates and low-value detail. Do not mention the merging process.\n\nEXISTING COMPACT SUMMARY:\n%1")
-                          .arg(job.rollingSummary);
+            const QString mergeInstruction = (documentMode || textLikeFile)
+            ? QStringLiteral(
+                  "\n\nMerge the existing compact summary with the new material. Preserve important purpose, ordered sections and key points, key terms, requirements, decisions, references, and open questions; remove duplicates and low-value detail. Do not mention the merging process.\n\nEXISTING COMPACT SUMMARY:\n%1")
+            : QStringLiteral(
+                  "\n\nMerge the existing compact summary with the new material. Preserve important purpose, ordered topics, API/signatures, dependencies and unresolved issues; remove duplicates and low-value detail. Do not mention the merging process.\n\nEXISTING COMPACT SUMMARY:\n%1");
+            prompt += mergeInstruction.arg(job.rollingSummary);
         }
         prompt += QStringLiteral("\n\nNEW MATERIAL:\n") + job.chunks[job.nextChunk];
     }
@@ -282,6 +300,9 @@ void SummaryWorker::enqueueSummaryContinuation(const QString& key,
     if (it == m_summaryJobs.end() || partialSummary.trimmed().isEmpty()) return;
     SummaryJob& job = it.value();
 
+    const bool textLike = (m_projectMgr->projectMode() == ProjectMode::Documents) ||
+                          (!job.projectSummary && ConfigManager::isTextDocumentFile(key));
+
     AiTask task;
     task.priority = job.priority;
     task.targetType = previousTask.targetType;
@@ -294,7 +315,7 @@ void SummaryWorker::enqueueSummaryContinuation(const QString& key,
     task.conversationHistory = previousTask.conversationHistory;
     task.conversationHistory.append({QStringLiteral("user"), previousTask.userPrompt});
     task.conversationHistory.append({QStringLiteral("assistant"), partialSummary});
-    task.userPrompt = m_projectMgr->projectMode() == ProjectMode::Documents
+    task.userPrompt = textLike
                           ? QStringLiteral("The summary above stopped at the output limit. Continue from the exact stopping point and complete it. Output only the missing remainder; do not repeat or rewrite earlier text.")
                           : QStringLiteral("The technical summary above stopped at the output limit. Continue from the exact stopping point and complete it. Preserve important APIs, dependencies and unresolved issues. Output only the missing remainder; do not repeat or rewrite earlier text.");
     task.isContinuation = true;
@@ -387,7 +408,7 @@ void SummaryWorker::continueFileSummary(const QString& filePath,
     const QString llmModel = cfg.llmIdentifier();
     m_projectMgr->setFileSummaryPending(relPath, true, sha256, llmModel);
 
-    const QString initialUserPrompt = promptTemplate("FileSummary")
+    const QString initialUserPrompt = fileSummaryPromptTemplate(relPath)
                                       + QString("\n\nFile: %1\n\n%2").arg(relPath, QString::fromUtf8(content));
 
     AiTask task;
@@ -403,7 +424,7 @@ void SummaryWorker::continueFileSummary(const QString& filePath,
         {"user", initialUserPrompt},
         {"assistant", fc.aiSummary}
     };
-    const QString continueSummaryPrompt = m_projectMgr->projectMode() == ProjectMode::Documents
+    const QString continueSummaryPrompt = isTextLikeSummaryTarget(relPath)
                                               ? QStringLiteral("Continue and complete the document summary from the exact point where it stopped without repeating already written sections.")
                                               : QStringLiteral("Continue and complete the technical summary from the exact point where it stopped without repeating already written sections.");
     task.userPrompt = followUpInstruction.trimmed().isEmpty()
@@ -646,8 +667,8 @@ void SummaryWorker::onTaskCompleted(const AiTask& task, const QString& resultTex
         finishSummaryJob(jobKey, finalSummary);
     } else {
         const QString finalSummary = (task.appendToPreviousOutput && !task.previousOutput.isEmpty())
-                                         ? (task.previousOutput + "\n" + resultText)
-                                         : resultText;
+        ? (task.previousOutput + "\n" + resultText)
+        : resultText;
         if (task.targetType == TaskTargetType::FileSummary) {
             m_projectMgr->updateFileSummary(task.filePath, task.fileSha256, task.llmModel, finalSummary);
             emit summaryStreamingReset(task.filePath, false);

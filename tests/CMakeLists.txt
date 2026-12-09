@@ -49,6 +49,8 @@ add_library(aide_test_support STATIC
     ${CMAKE_SOURCE_DIR}/src/agent/AgentTaskTemplates.cpp
     ${CMAKE_SOURCE_DIR}/src/agent/AgentContextBuilder.cpp
     ${CMAKE_SOURCE_DIR}/src/agent/AgentSession.cpp
+    ${CMAKE_SOURCE_DIR}/src/agent/AgentSessionStorage.cpp
+    ${CMAKE_SOURCE_DIR}/src/agent/WorkspaceSearch.cpp
 )
 target_include_directories(aide_test_support PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(aide_test_support PUBLIC Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)

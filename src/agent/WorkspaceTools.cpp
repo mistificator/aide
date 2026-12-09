@@ -1,5 +1,6 @@
 // src/agent/WorkspaceTools.cpp
 #include "WorkspaceTools.h"
+#include "WorkspaceSearch.h"
 #include "../core/ConfigManager.h"
 #include "../core/ProjectManager.h"
 #include "../editor/EditorTabWidget.h"
@@ -15,20 +16,23 @@
 #include <QThreadPool>
 #include <QVector>
 #include <algorithm>
+#include <climits>
 
 namespace {
 constexpr qint64 kMaxReadFileBytes = 8 * 1024 * 1024;
-constexpr qint64 kMaxSearchFileBytes = 2 * 1024 * 1024;
-constexpr qint64 kMaxSearchBytesPerCall = 48 * 1024 * 1024;
 constexpr int kMaxReadLines = 500;
 constexpr int kMaxReadChars = 50000;
-constexpr int kMaxRegexPatternChars = 512;
-constexpr int kMaxRegexLineChars = 32768;
 
-enum class TextSearchMode {
-    Literal,
-    Regex,
-    Wildcard
+enum class LineMatchMode {
+    TrailingWhitespace,
+    IgnoreIndentation,
+    NormalizedWhitespace
+};
+
+enum class PatchInsertPosition {
+    None,
+    Start,
+    End
 };
 
 struct TextLineSpan {
@@ -57,14 +61,6 @@ QString normalizedRelKey(const QString& path) {
     QString clean = QDir::cleanPath(path.trimmed()).replace('\\', '/');
     if (clean == QStringLiteral(".")) return {};
     return clean.toLower();
-}
-
-QString normalizedAbsKey(const QString& path) {
-    QString clean = QDir::cleanPath(path).replace('\\', '/');
-#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
-    clean = clean.toLower();
-#endif
-    return clean;
 }
 
 bool pathInsideRoot(const QString& path, const QString& root) {
@@ -108,7 +104,7 @@ bool isAllowedProjectSubdir(const QFileInfo& fi,
         }
     }
 
-    if (visitedCanonicalDirs.contains(normalizedAbsKey(canonicalTarget))) {
+    if (visitedCanonicalDirs.contains(WorkspaceSearch::normalizedAbsKey(canonicalTarget))) {
         return false;
     }
 
@@ -135,7 +131,7 @@ bool isAllowedProjectRelDir(const QString& rootPath,
     QString curCanonical = canonicalRoot;
     QSet<QString> visitedCanonicalDirs;
     if (!curCanonical.isEmpty()) {
-        visitedCanonicalDirs.insert(normalizedAbsKey(curCanonical));
+        visitedCanonicalDirs.insert(WorkspaceSearch::normalizedAbsKey(curCanonical));
     }
 
     for (const QString& part : parts) {
@@ -144,7 +140,7 @@ bool isAllowedProjectRelDir(const QString& rootPath,
         if (!isAllowedProjectSubdir(QFileInfo(curPath), canonicalRoot, curCanonical, visitedCanonicalDirs, &nextCanonical)) {
             return false;
         }
-        visitedCanonicalDirs.insert(normalizedAbsKey(nextCanonical));
+        visitedCanonicalDirs.insert(WorkspaceSearch::normalizedAbsKey(nextCanonical));
         curCanonical = nextCanonical;
     }
     return true;
@@ -188,9 +184,15 @@ QString clippedLine(QString line, int maxChars = 260) {
     return line;
 }
 
+bool isHorizontalSpace(QChar ch) {
+    return ch == QLatin1Char(' ') || ch == QLatin1Char('\t') ||
+           ch == QChar(0x00A0) || ch == QChar(0x2007) ||
+           ch == QChar(0x202F) || ch == QChar(0x3000);
+}
+
 QString rtrimmed(const QString& line) {
-    int end = line.size();
-    while (end > 0 && (line[end - 1] == QLatin1Char(' ') || line[end - 1] == QLatin1Char('\t'))) {
+    int end = static_cast<int>(line.size());
+    while (end > 0 && isHorizontalSpace(line[end - 1])) {
         --end;
     }
     return line.left(end);
@@ -198,18 +200,95 @@ QString rtrimmed(const QString& line) {
 
 QString leadingWhitespace(const QString& line) {
     int pos = 0;
-    while (pos < line.size() && (line[pos] == QLatin1Char(' ') || line[pos] == QLatin1Char('\t'))) {
+    while (pos < line.size() && isHorizontalSpace(line[pos])) {
         ++pos;
     }
     return line.left(pos);
 }
 
-int visualIndentWidth(const QString& indent) {
+QString trimmedHorizontal(const QString& line) {
+    int start = 0;
+    int end = static_cast<int>(line.size());
+    while (start < end && isHorizontalSpace(line[start])) ++start;
+    while (end > start && isHorizontalSpace(line[end - 1])) --end;
+    return line.mid(start, end - start);
+}
+
+QString collapseHorizontalWhitespace(const QString& line) {
+    const QString t = trimmedHorizontal(line);
+    if (t.isEmpty()) return {};
+    QString out;
+    out.reserve(t.size());
+    bool inSpace = false;
+    for (const QChar ch : t) {
+        if (isHorizontalSpace(ch)) {
+            if (!inSpace) {
+                out.append(QLatin1Char(' '));
+                inSpace = true;
+            }
+        } else {
+            out.append(ch);
+            inSpace = false;
+        }
+    }
+    return out;
+}
+
+int visualIndentWidth(const QString& indent, int tabWidth = 4) {
+    const int safeTab = qMax(1, tabWidth);
     int width = 0;
     for (const QChar ch : indent) {
-        width += (ch == QLatin1Char('\t')) ? 4 : 1;
+        if (ch == QLatin1Char('\t')) {
+            width += safeTab - (width % safeTab);
+        } else {
+            ++width;
+        }
     }
     return width;
+}
+
+int detectIndentUnitFromSpans(const QVector<TextLineSpan>& spans, int centerIdx, int radius) {
+    int count2 = 0;
+    int count4 = 0;
+    const int from = qMax(0, centerIdx - radius);
+    const int to = qMin(static_cast<int>(spans.size()) - 1, centerIdx + radius);
+    int prevWidth = -1;
+    for (int i = from; i <= to; ++i) {
+        const QString& line = spans[i].text;
+        if (trimmedHorizontal(line).isEmpty()) continue;
+        const QString ind = leadingWhitespace(line);
+        if (ind.contains(QLatin1Char('\t'))) continue;
+        const int w = static_cast<int>(ind.size());
+        if (prevWidth >= 0 && w != prevWidth) {
+            const int diff = qAbs(w - prevWidth);
+            if (diff == 2) ++count2;
+            else if (diff == 4) ++count4;
+        }
+        if (w == 2) ++count2;
+        else if (w == 4) ++count4;
+        prevWidth = w;
+    }
+    if (count2 > count4 && count2 >= 2) return 2;
+    return 4;
+}
+
+int detectSpaceUnitFromLines(const QStringList& lines) {
+    int minPositive = INT_MAX;
+    int prevWidth = -1;
+    for (const QString& line : lines) {
+        if (trimmedHorizontal(line).isEmpty()) continue;
+        const QString ind = leadingWhitespace(line);
+        if (ind.contains(QLatin1Char('\t'))) continue;
+        const int w = static_cast<int>(ind.size());
+        if (w > 0 && w < minPositive) minPositive = w;
+        if (prevWidth >= 0 && w != prevWidth) {
+            const int diff = qAbs(w - prevWidth);
+            if (diff > 0 && diff < minPositive) minPositive = diff;
+        }
+        prevWidth = w;
+    }
+    if (minPositive >= 2 && minPositive <= 8) return minPositive;
+    return 4;
 }
 
 QVector<TextLineSpan> splitLinesWithOffsets(const QString& text) {
@@ -230,7 +309,7 @@ QVector<TextLineSpan> splitLinesWithOffsets(const QString& text) {
 int lineNumberForOffset(const QVector<TextLineSpan>& spans, int offset) {
     if (spans.isEmpty()) return 1;
     int lo = 0;
-    int hi = spans.size() - 1;
+    int hi = static_cast<int>(spans.size()) - 1;
     while (lo < hi) {
         const int mid = lo + (hi - lo + 1) / 2;
         if (spans[mid].startOffset <= offset) {
@@ -240,84 +319,6 @@ int lineNumberForOffset(const QVector<TextLineSpan>& spans, int offset) {
         }
     }
     return lo + 1;
-}
-
-bool hasUnspacedSinglePipeAlternation(const QString& query) {
-    for (int i = 1; i + 1 < query.size(); ++i) {
-        if (query[i] != QLatin1Char('|')) continue;
-        const QChar prev = query[i - 1];
-        const QChar next = query[i + 1];
-        if (prev == QLatin1Char('|') || next == QLatin1Char('|') || prev == QLatin1Char('\\')) continue;
-        if (!prev.isSpace() && !next.isSpace()) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool looksLikeRegexQuery(const QString& query) {
-    if (query.contains(QStringLiteral(".*")) ||
-        query.contains(QStringLiteral(".+")) ||
-        query.contains(QStringLiteral(".*?")) ||
-        query.contains(QStringLiteral(".+?")) ||
-        query.contains(QStringLiteral("\\s")) ||
-        query.contains(QStringLiteral("\\S")) ||
-        query.contains(QStringLiteral("\\w")) ||
-        query.contains(QStringLiteral("\\W")) ||
-        query.contains(QStringLiteral("\\d")) ||
-        query.contains(QStringLiteral("\\D")) ||
-        query.contains(QStringLiteral("\\b")) ||
-        query.contains(QStringLiteral("\\B")) ||
-        query.contains(QStringLiteral("(?:")) ||
-        query.contains(QStringLiteral("(?=")) ||
-        query.contains(QStringLiteral("(?!")) ||
-        hasUnspacedSinglePipeAlternation(query)) {
-        return true;
-    }
-    if (query.size() >= 3 && query.startsWith(QLatin1Char('^')) &&
-        !query[1].isSpace() && query[1] != QLatin1Char('=')) {
-        return true;
-    }
-    return false;
-}
-
-bool looksLikeWildcardQuery(const QString& query) {
-    if (query.contains(QStringLiteral("/*")) || query.contains(QStringLiteral("*/"))) {
-        return false;
-    }
-    bool hasWildcard = false;
-    int nonWildcardChars = 0;
-    for (int i = 0; i < query.size(); ++i) {
-        const QChar ch = query[i];
-        if (ch == QLatin1Char('*') || ch == QLatin1Char('?')) {
-            const bool spaceBefore = (i > 0 && query[i - 1].isSpace());
-            const bool spaceAfter = (i + 1 < query.size() && query[i + 1].isSpace());
-            if (spaceBefore && spaceAfter) continue;
-            if (ch == QLatin1Char('*') && i >= 2 &&
-                query[i - 2] == QLatin1Char('-') && query[i - 1] == QLatin1Char('>')) {
-                continue;
-            }
-            hasWildcard = true;
-        } else if (!ch.isSpace()) {
-            ++nonWildcardChars;
-        }
-    }
-    return hasWildcard && nonWildcardChars >= 2;
-}
-
-QString wildcardToRegexPattern(const QString& query) {
-    QString pattern;
-    pattern.reserve(query.size() * 2);
-    for (const QChar ch : query) {
-        if (ch == QLatin1Char('*')) {
-            pattern += QStringLiteral(".*");
-        } else if (ch == QLatin1Char('?')) {
-            pattern += QLatin1Char('.');
-        } else {
-            pattern += QRegularExpression::escape(QString(ch));
-        }
-    }
-    return pattern;
 }
 
 QString withoutReadFileLineNumbers(const QString& text, bool* outStripped = nullptr) {
@@ -345,7 +346,7 @@ QString withoutReadFileLineNumbers(const QString& text, bool* outStripped = null
             }
             prevLineNum = lineNum;
             prevPrefixedIdx = i;
-            prefixLengths[i] = match.capturedLength(0);
+            prefixLengths[i] = static_cast<int>(match.capturedLength(0));
             ++prefixedCount;
         }
     }
@@ -380,7 +381,7 @@ QVector<PatchMatchCandidate> findExactCandidates(const QString& before,
     while (true) {
         const int idx = before.indexOf(needle, pos);
         if (idx < 0) break;
-        const int endOffset = qMax(idx, idx + needle.size() - 1);
+        const int endOffset = qMax(idx, idx + static_cast<int>(needle.size()) - 1);
         matches.append({
             idx,
             static_cast<int>(needle.size()),
@@ -398,29 +399,38 @@ QVector<PatchMatchCandidate> findLineCandidates(const QString& before,
                                                 const QStringList& oldLines,
                                                 bool oldHadTrailingNewline,
                                                 bool consumeTrailingNewline,
-                                                bool ignoreIndentation) {
+                                                LineMatchMode mode) {
     QVector<PatchMatchCandidate> matches;
     if (oldLines.isEmpty() || spans.size() < oldLines.size()) return matches;
 
     bool hasNonEmptyLine = false;
     for (const QString& line : oldLines) {
-        if (!line.trimmed().isEmpty()) {
+        if (!trimmedHorizontal(line).isEmpty()) {
             hasNonEmptyLine = true;
             break;
         }
     }
     if (!hasNonEmptyLine) return matches;
 
-    const int n = oldLines.size();
-    const int lastStart = spans.size() - n;
+    const int n = static_cast<int>(oldLines.size());
+    const int lastStart = static_cast<int>(spans.size()) - n;
     for (int i = 0; i <= lastStart; ++i) {
         bool allEqual = true;
         for (int j = 0; j < n; ++j) {
             const QString& fileLine = spans[i + j].text;
             const QString& queryLine = oldLines[j];
-            const bool equal = ignoreIndentation
-                                   ? (fileLine.trimmed() == queryLine.trimmed())
-                                   : (rtrimmed(fileLine) == rtrimmed(queryLine));
+            bool equal = false;
+            switch (mode) {
+            case LineMatchMode::TrailingWhitespace:
+                equal = (rtrimmed(fileLine) == rtrimmed(queryLine));
+                break;
+            case LineMatchMode::IgnoreIndentation:
+                equal = (trimmedHorizontal(fileLine) == trimmedHorizontal(queryLine));
+                break;
+            case LineMatchMode::NormalizedWhitespace:
+                equal = (collapseHorizontalWhitespace(fileLine) == collapseHorizontalWhitespace(queryLine));
+                break;
+            }
             if (!equal) {
                 allEqual = false;
                 break;
@@ -436,6 +446,49 @@ QVector<PatchMatchCandidate> findLineCandidates(const QString& before,
         }
         matches.append({charStart, charEnd - charStart, i + 1, i + n});
         if (matches.size() >= 64) break;
+    }
+    return matches;
+}
+
+QVector<PatchMatchCandidate> findInlineWhitespaceCandidates(const QVector<TextLineSpan>& spans,
+                                                            const QString& needle) {
+    QVector<PatchMatchCandidate> matches;
+    if (needle.isEmpty() || needle.contains(QLatin1Char('\n'))) return matches;
+
+    QString pattern;
+    int nonWsChars = 0;
+    int wsRuns = 0;
+    int i = 0;
+    while (i < needle.size()) {
+        if (isHorizontalSpace(needle[i])) {
+            while (i < needle.size() && isHorizontalSpace(needle[i])) ++i;
+            pattern += QStringLiteral(R"([ \t\x{00A0}\x{2007}\x{202F}\x{3000}]+)");
+            ++wsRuns;
+        } else {
+            const int start = i;
+            while (i < needle.size() && !isHorizontalSpace(needle[i])) ++i;
+            nonWsChars += (i - start);
+            pattern += QRegularExpression::escape(needle.mid(start, i - start));
+        }
+    }
+    if (wsRuns == 0 || nonWsChars < 2) return matches;
+
+    const QRegularExpression rx(pattern, QRegularExpression::DontCaptureOption);
+    if (!rx.isValid()) return matches;
+
+    for (int lineIdx = 0; lineIdx < spans.size(); ++lineIdx) {
+        const TextLineSpan& span = spans[lineIdx];
+        QRegularExpressionMatchIterator it = rx.globalMatch(span.text);
+        while (it.hasNext()) {
+            const QRegularExpressionMatch m = it.next();
+            matches.append({
+                span.startOffset + static_cast<int>(m.capturedStart()),
+                static_cast<int>(m.capturedLength()),
+                lineIdx + 1,
+                lineIdx + 1
+            });
+            if (matches.size() >= 64) return matches;
+        }
     }
     return matches;
 }
@@ -470,17 +523,30 @@ QString adjustNewTextIndentation(const QVector<TextLineSpan>& spans,
                                  const QStringList& oldLines,
                                  const QStringList& newLines) {
     if (newLines.isEmpty() || oldLines.isEmpty()) return newLines.join('\n');
+    const int pairedCount = qMin(static_cast<int>(oldLines.size()),
+                                 static_cast<int>(spans.size()) - matchStartZeroBased);
+    if (pairedCount <= 0) return newLines.join('\n');
+
+    bool allIndentsIdentical = true;
+    for (int j = 0; j < pairedCount; ++j) {
+        if (trimmedHorizontal(oldLines[j]).isEmpty()) continue;
+        if (leadingWhitespace(oldLines[j]) != leadingWhitespace(spans[matchStartZeroBased + j].text)) {
+            allIndentsIdentical = false;
+            break;
+        }
+    }
+    if (allIndentsIdentical) return newLines.join('\n');
 
     // Special case: model omitted indentation ONLY on line 0 (very common after stripping "501: "),
     // while all subsequent non-empty lines already match the file's indentation.
-    if (oldLines.size() >= 2 && !oldLines[0].trimmed().isEmpty()) {
+    if (pairedCount >= 2 && !trimmedHorizontal(oldLines[0]).isEmpty()) {
         const QString fileIndent0 = leadingWhitespace(spans[matchStartZeroBased].text);
         const QString oldIndent0 = leadingWhitespace(oldLines[0]);
         if (oldIndent0.isEmpty() && !fileIndent0.isEmpty()) {
             bool restMatchedExactly = true;
             bool hasOtherNonEmpty = false;
-            for (int j = 1; j < oldLines.size(); ++j) {
-                if (oldLines[j].trimmed().isEmpty()) continue;
+            for (int j = 1; j < pairedCount; ++j) {
+                if (trimmedHorizontal(oldLines[j]).isEmpty()) continue;
                 hasOtherNonEmpty = true;
                 if (leadingWhitespace(spans[matchStartZeroBased + j].text) != leadingWhitespace(oldLines[j])) {
                     restMatchedExactly = false;
@@ -489,60 +555,188 @@ QString adjustNewTextIndentation(const QVector<TextLineSpan>& spans,
             }
             if (hasOtherNonEmpty && restMatchedExactly) {
                 QStringList adjusted = newLines;
-                if (!adjusted[0].trimmed().isEmpty() && leadingWhitespace(adjusted[0]).isEmpty()) {
-                    adjusted[0].prepend(fileIndent0);
+                const QString oldFirstNorm = collapseHorizontalWhitespace(oldLines[0]);
+                int anchorIdx = -1;
+                for (int k = 0; k < adjusted.size(); ++k) {
+                    if (collapseHorizontalWhitespace(adjusted[k]) == oldFirstNorm) {
+                        anchorIdx = k;
+                        break;
+                    }
+                }
+                const int fixLimit = (anchorIdx >= 0) ? anchorIdx : 0;
+                for (int k = 0; k <= fixLimit && k < adjusted.size(); ++k) {
+                    if (!trimmedHorizontal(adjusted[k]).isEmpty() && leadingWhitespace(adjusted[k]).isEmpty()) {
+                        adjusted[k].prepend(fileIndent0);
+                    }
                 }
                 return adjusted.join('\n');
             }
         }
     }
 
-    // General case: find the first non-empty line in oldLines with the smallest leading indent
-    int refIdx = -1;
-    int minIndentWidth = INT_MAX;
-    for (int j = 0; j < oldLines.size(); ++j) {
-        if (oldLines[j].trimmed().isEmpty()) continue;
-        const int w = visualIndentWidth(leadingWhitespace(oldLines[j]));
-        if (w < minIndentWidth) {
-            minIndentWidth = w;
-            refIdx = j;
+    // Detect file indentation style (tabs vs spaces) from matched lines, falling back to nearby lines
+    int fileTabLines = 0;
+    int fileSpaceLines = 0;
+    auto tallyFileIndent = [&](const QString& line) {
+        if (trimmedHorizontal(line).isEmpty()) return;
+        const QString ind = leadingWhitespace(line);
+        if (ind.isEmpty()) return;
+        if (ind.contains(QLatin1Char('\t'))) ++fileTabLines;
+        else ++fileSpaceLines;
+    };
+    for (int j = 0; j < pairedCount; ++j) {
+        tallyFileIndent(spans[matchStartZeroBased + j].text);
+    }
+    if (fileTabLines == 0 && fileSpaceLines == 0) {
+        const int from = qMax(0, matchStartZeroBased - 30);
+        const int to = qMin(static_cast<int>(spans.size()) - 1, matchStartZeroBased + pairedCount + 30);
+        for (int i = from; i <= to; ++i) {
+            tallyFileIndent(spans[i].text);
         }
     }
-    if (refIdx < 0) return newLines.join('\n');
 
-    const QString baseOldIndent = leadingWhitespace(oldLines[refIdx]);
-    const QString baseFileIndent = leadingWhitespace(spans[matchStartZeroBased + refIdx].text);
-    if (baseOldIndent == baseFileIndent) return newLines.join('\n');
+    const bool fileUsesTabs = (fileTabLines > 0 && fileTabLines >= fileSpaceLines);
+    int fileSpaceUnit = detectIndentUnitFromSpans(spans, matchStartZeroBased, 30);
+    QStringList allModelLines = oldLines;
+    allModelLines.append(newLines);
+    int modelSpaceUnit = detectSpaceUnitFromLines(allModelLines);
 
-    const int baseOldWidth = visualIndentWidth(baseOldIndent);
-    const int baseFileWidth = visualIndentWidth(baseFileIndent);
-    const int widthDelta = baseFileWidth - baseOldWidth;
-    const bool fileUsesTabs = baseFileIndent.contains(QLatin1Char('\t'));
+    // Build exact indent mapping from oldLines -> file lines and infer level scaling
+    struct IndentPair {
+        QString oldIndent;
+        QString fileIndent;
+    };
+    QVector<IndentPair> pairs;
+    QHash<QString, QString> indentMap;
+    QSet<QString> ambiguousIndents;
+
+    for (int j = 0; j < pairedCount; ++j) {
+        if (trimmedHorizontal(oldLines[j]).isEmpty()) continue;
+        const QString oldInd = leadingWhitespace(oldLines[j]);
+        const QString fileInd = leadingWhitespace(spans[matchStartZeroBased + j].text);
+        pairs.append({oldInd, fileInd});
+        if (!ambiguousIndents.contains(oldInd)) {
+            auto it = indentMap.constFind(oldInd);
+            if (it == indentMap.constEnd()) {
+                indentMap.insert(oldInd, fileInd);
+            } else if (it.value() != fileInd) {
+                indentMap.remove(oldInd);
+                ambiguousIndents.insert(oldInd);
+            }
+        }
+    }
+    if (pairs.isEmpty()) return newLines.join('\n');
+
+    int scaleNum = 1;
+    int scaleDen = 1;
+    if (fileUsesTabs) {
+        for (int a = 0; a < pairs.size(); ++a) {
+            for (int b = a + 1; b < pairs.size(); ++b) {
+                if (!pairs[a].oldIndent.contains(QLatin1Char('\t')) &&
+                    !pairs[b].oldIndent.contains(QLatin1Char('\t'))) {
+                    const int oldDiff = qAbs(static_cast<int>(pairs[a].oldIndent.size()) -
+                                             static_cast<int>(pairs[b].oldIndent.size()));
+                    const int fileTabsDiff = qAbs(static_cast<int>(pairs[a].fileIndent.count(QLatin1Char('\t'))) -
+                                                  static_cast<int>(pairs[b].fileIndent.count(QLatin1Char('\t'))));
+                    if (oldDiff > 0 && fileTabsDiff > 0 && (oldDiff % fileTabsDiff == 0)) {
+                        const int inferred = oldDiff / fileTabsDiff;
+                        if (inferred >= 2 && inferred <= 8) {
+                            modelSpaceUnit = inferred;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        bool scaleFound = false;
+        for (int a = 0; a < pairs.size() && !scaleFound; ++a) {
+            for (int b = a + 1; b < pairs.size() && !scaleFound; ++b) {
+                const int oldDiff = qAbs(visualIndentWidth(pairs[a].oldIndent, modelSpaceUnit) -
+                                         visualIndentWidth(pairs[b].oldIndent, modelSpaceUnit));
+                const int fileDiff = qAbs(visualIndentWidth(pairs[a].fileIndent, fileSpaceUnit) -
+                                          visualIndentWidth(pairs[b].fileIndent, fileSpaceUnit));
+                if (oldDiff > 0 && fileDiff > 0 && oldDiff != fileDiff) {
+                    scaleNum = fileDiff;
+                    scaleDen = oldDiff;
+                    scaleFound = true;
+                }
+            }
+        }
+        if (!scaleFound) {
+            for (const IndentPair& p : pairs) {
+                const int oldTabs = static_cast<int>(p.oldIndent.count(QLatin1Char('\t')));
+                if (oldTabs > 0 && oldTabs == p.oldIndent.size() &&
+                    !p.fileIndent.isEmpty() && !p.fileIndent.contains(QLatin1Char('\t')) &&
+                    (p.fileIndent.size() % oldTabs == 0)) {
+                    const int inferredFileUnit = static_cast<int>(p.fileIndent.size()) / oldTabs;
+                    if (inferredFileUnit >= 2 && inferredFileUnit <= 8) {
+                        fileSpaceUnit = inferredFileUnit;
+                        scaleNum = inferredFileUnit;
+                        scaleDen = modelSpaceUnit;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     QStringList adjusted;
     adjusted.reserve(newLines.size());
     for (const QString& line : newLines) {
-        if (line.trimmed().isEmpty()) {
+        if (trimmedHorizontal(line).isEmpty()) {
             adjusted.append(QString());
             continue;
         }
-        if (baseOldIndent.isEmpty()) {
-            adjusted.append(baseFileIndent + line);
-        } else if (line.startsWith(baseOldIndent)) {
-            adjusted.append(baseFileIndent + line.mid(baseOldIndent.size()));
-        } else {
-            const QString lineIndent = leadingWhitespace(line);
-            const QString content = line.mid(lineIndent.size());
-            const int targetWidth = qMax(0, visualIndentWidth(lineIndent) + widthDelta);
-            QString rebuiltIndent;
-            if (fileUsesTabs) {
-                rebuiltIndent = QString(targetWidth / 4, QLatin1Char('\t')) +
-                                QString(targetWidth % 4, QLatin1Char(' '));
-            } else {
-                rebuiltIndent = QString(targetWidth, QLatin1Char(' '));
-            }
-            adjusted.append(rebuiltIndent + content);
+        const QString lineIndent = leadingWhitespace(line);
+        const QString content = line.mid(lineIndent.size());
+
+        auto exactIt = indentMap.constFind(lineIndent);
+        if (exactIt != indentMap.constEnd()) {
+            adjusted.append(exactIt.value() + content);
+            continue;
         }
+
+        const int lineWidth = visualIndentWidth(lineIndent, modelSpaceUnit);
+        int bestPairIdx = 0;
+        int bestDist = INT_MAX;
+        int bestRefWidth = INT_MAX;
+        for (int p = 0; p < pairs.size(); ++p) {
+            const int refW = visualIndentWidth(pairs[p].oldIndent, modelSpaceUnit);
+            const int dist = qAbs(lineWidth - refW);
+            if (dist < bestDist || (dist == bestDist && refW < bestRefWidth)) {
+                bestDist = dist;
+                bestRefWidth = refW;
+                bestPairIdx = p;
+            }
+        }
+
+        const IndentPair& ref = pairs[bestPairIdx];
+        const int deltaCols = lineWidth - visualIndentWidth(ref.oldIndent, modelSpaceUnit);
+        if (deltaCols == 0) {
+            adjusted.append(ref.fileIndent + content);
+            continue;
+        }
+
+        QString rebuiltIndent;
+        if (fileUsesTabs) {
+            const int unit = qBound(2, modelSpaceUnit, 8);
+            if (deltaCols > 0) {
+                rebuiltIndent = ref.fileIndent +
+                                QString(deltaCols / unit, QLatin1Char('\t')) +
+                                QString(deltaCols % unit, QLatin1Char(' '));
+            } else {
+                const int targetWidth = qMax(0, visualIndentWidth(ref.fileIndent, unit) + deltaCols);
+                rebuiltIndent = QString(targetWidth / unit, QLatin1Char('\t')) +
+                                QString(targetWidth % unit, QLatin1Char(' '));
+            }
+        } else {
+            const int scaledDelta = (scaleDen > 0 && scaleNum != scaleDen)
+            ? ((deltaCols * scaleNum) / scaleDen)
+            : deltaCols;
+            const int targetWidth = qMax(0, visualIndentWidth(ref.fileIndent, fileSpaceUnit) + scaledDelta);
+            rebuiltIndent = QString(targetWidth, QLatin1Char(' '));
+        }
+        adjusted.append(rebuiltIndent + content);
     }
     return adjusted.join('\n');
 }
@@ -599,10 +793,10 @@ ClosestWindowResult findClosestPatchWindow(const QVector<TextLineSpan>& spans,
     if (nonEmptyOld.isEmpty()) return result;
 
     int scanStart = 0;
-    int scanEnd = spans.size() - 1;
+    int scanEnd = static_cast<int>(spans.size()) - 1;
     if (spans.size() > 15000 && hintStartLine > 0) {
         scanStart = qMax(0, hintStartLine - 2000);
-        scanEnd = qMin(spans.size() - 1, hintStartLine + 2000);
+        scanEnd = qMin(static_cast<int>(spans.size()) - 1, hintStartLine + 2000);
     }
 
     const int scanLen = scanEnd - scanStart + 1;
@@ -631,7 +825,7 @@ ClosestWindowResult findClosestPatchWindow(const QVector<TextLineSpan>& spans,
         }
     }
 
-    const int winLen = qBound(1, oldLines.size(), qMin(30, scanLen));
+    const int winLen = qBound(1, static_cast<int>(oldLines.size()), qMin(30, scanLen));
     double running = 0.0;
     for (int i = 0; i < winLen; ++i) running += lineHits[i];
 
@@ -648,7 +842,6 @@ ClosestWindowResult findClosestPatchWindow(const QVector<TextLineSpan>& spans,
         if (hintStartLine > 0 && qAbs((fileIdx + 1) - hintStartLine) <= 40) {
             rough += 0.5;
         }
-        // Keep top candidates that are not immediately overlapping an existing better candidate
         for (ScoredStart& existing : topCandidates) {
             if (qAbs(existing.fileIdx - fileIdx) <= qMax(2, winLen / 3)) {
                 if (rough > existing.roughScore) {
@@ -679,17 +872,16 @@ ClosestWindowResult findClosestPatchWindow(const QVector<TextLineSpan>& spans,
 
     if (topCandidates.isEmpty()) return result;
 
-    // Refined alignment around each candidate start
     double bestScore = 0.0;
     int bestStart = 0;
     int bestEnd = 0;
-    const int compareCount = qMin(oldLines.size(), 30);
+    const int compareCount = qMin(static_cast<int>(oldLines.size()), 30);
 
     for (const ScoredStart& cand : topCandidates) {
         const int shiftFrom = qMax(0, cand.fileIdx - 3);
-        const int shiftTo = qMin(spans.size() - 1, cand.fileIdx + 3);
+        const int shiftTo = qMin(static_cast<int>(spans.size()) - 1, cand.fileIdx + 3);
         for (int s = shiftFrom; s <= shiftTo; ++s) {
-            const int e = qMin(spans.size() - 1, s + compareCount - 1);
+            const int e = qMin(static_cast<int>(spans.size()) - 1, s + compareCount - 1);
             const int actualLen = e - s + 1;
             double matchedWeight = 0.0;
             double totalWeight = 0.0;
@@ -729,8 +921,7 @@ ClosestWindowResult findClosestPatchWindow(const QVector<TextLineSpan>& spans,
     result.endIdx = bestEnd;
     result.score = bestScore;
 
-    // Identify the first diverging line for a crystal-clear explanation
-    const int pairCount = qMin(oldLines.size(), bestEnd - bestStart + 1);
+    const int pairCount = qMin(static_cast<int>(oldLines.size()), bestEnd - bestStart + 1);
     for (int k = 0; k < pairCount; ++k) {
         const QString& qLine = oldLines[k];
         const QString& fLine = spans[bestStart + k].text;
@@ -754,6 +945,22 @@ ClosestWindowResult findClosestPatchWindow(const QVector<TextLineSpan>& spans,
     return result;
 }
 
+PatchInsertPosition parseInsertPosition(const QString& raw, bool* outValid) {
+    const QString pos = raw.trimmed().toLower();
+    if (outValid) *outValid = true;
+    if (pos.isEmpty()) return PatchInsertPosition::None;
+    if (pos == QStringLiteral("start") || pos == QStringLiteral("beginning") ||
+        pos == QStringLiteral("top") || pos == QStringLiteral("prepend")) {
+        return PatchInsertPosition::Start;
+    }
+    if (pos == QStringLiteral("end") || pos == QStringLiteral("bottom") ||
+        pos == QStringLiteral("eof") || pos == QStringLiteral("append")) {
+        return PatchInsertPosition::End;
+    }
+    if (outValid) *outValid = false;
+    return PatchInsertPosition::None;
+}
+
 WorkspaceToolResult failure(const QString& message, bool cancelled = false) {
     WorkspaceToolResult result;
     result.cancelled = cancelled;
@@ -766,9 +973,19 @@ WorkspaceTools::WorkspaceTools(ProjectManager* projectManager, EditorTabWidget* 
     : QObject(parent), m_projectManager(projectManager), m_tabs(tabs) {
 }
 
-WorkspaceTools::~WorkspaceTools() = default;
+WorkspaceTools::~WorkspaceTools() {
+    cancelActiveSearch();
+}
+
+void WorkspaceTools::cancelActiveSearch() {
+    if (m_activeSearchCancelFlag) {
+        m_activeSearchCancelFlag->store(true, std::memory_order_relaxed);
+        m_activeSearchCancelFlag.reset();
+    }
+}
 
 void WorkspaceTools::setAccessPolicy(const WorkspaceAccessPolicy& policy, const QStringList& alreadyChangedFiles) {
+    cancelActiveSearch();
     ++m_policyGeneration;
     m_activeRequestCancelled = false;
     m_accessPolicy = policy;
@@ -787,6 +1004,7 @@ void WorkspaceTools::setAccessPolicy(const WorkspaceAccessPolicy& policy, const 
 }
 
 void WorkspaceTools::cancelPending() {
+    cancelActiveSearch();
     m_activeRequestCancelled = true;
     ++m_policyGeneration;
     if (m_activeDiffDialog) {
@@ -928,7 +1146,9 @@ WorkspaceToolResult WorkspaceTools::searchFiles(const QJsonObject& arguments) co
     QString scopeError;
     const QString scope = searchScope(arguments, &scopeError);
     if (!scopeError.isEmpty()) return failure(scopeError);
-    const int limit = qBound(1, arguments["limit"].toInt(50), 100);
+
+    const bool dirsOnly = arguments.value(QStringLiteral("dirs_only")).toBool(false);
+    const int limit = qBound(1, arguments["limit"].toInt(dirsOnly ? 80 : 50), dirsOnly ? 200 : 100);
 
     const bool useWildcard = !query.isEmpty() &&
                              (query.contains(QLatin1Char('*')) || query.contains(QLatin1Char('?')));
@@ -936,8 +1156,84 @@ WorkspaceToolResult WorkspaceTools::searchFiles(const QJsonObject& arguments) co
     QRegularExpression wildcardRx;
     if (useWildcard) {
         wildcardRx = QRegularExpression(
-            QStringLiteral("^") + wildcardToRegexPattern(query) + QStringLiteral("$"),
+            QStringLiteral("^") + WorkspaceSearch::wildcardToRegexPattern(query) + QStringLiteral("$"),
             QRegularExpression::CaseInsensitiveOption | QRegularExpression::DontCaptureOption);
+    }
+
+    if (dirsOnly) {
+        const bool hasMaxDepth = arguments.contains(QStringLiteral("max_depth")) &&
+                                 arguments.value(QStringLiteral("max_depth")).toInt(0) > 0;
+        const int maxDepth = hasMaxDepth
+                                 ? qBound(1, arguments.value(QStringLiteral("max_depth")).toInt(), 12)
+                                 : (query.isEmpty() ? 2 : 12);
+
+        QMap<QString, int> dirFileCounts;
+        const QString scopePrefix = scope.isEmpty() ? QString() : (scope + QLatin1Char('/'));
+        int rootDirectFiles = 0;
+
+        for (const QString& rel : m_projectManager->allProjectFileRelPaths()) {
+            if (!scope.isEmpty() && scope != QStringLiteral(".") &&
+                !rel.startsWith(scopePrefix, Qt::CaseInsensitive) &&
+                rel.compare(scope, Qt::CaseInsensitive) != 0) {
+                continue;
+            }
+            const QString relToScope = scope.isEmpty()
+                                           ? rel
+                                           : (rel.startsWith(scopePrefix, Qt::CaseInsensitive)
+                                                  ? rel.mid(scopePrefix.size())
+                                                  : QString());
+            const int slashIdx = relToScope.lastIndexOf(QLatin1Char('/'));
+            if (slashIdx < 0) {
+                ++rootDirectFiles;
+                continue;
+            }
+
+            const QStringList parts = relToScope.left(slashIdx).split(QLatin1Char('/'), Qt::SkipEmptyParts);
+            QString accum = scope;
+            const int depthLimit = qMin(static_cast<int>(parts.size()), maxDepth);
+            for (int d = 0; d < depthLimit; ++d) {
+                accum = accum.isEmpty() ? parts[d] : (accum + QLatin1Char('/') + parts[d]);
+                dirFileCounts[accum] += 1;
+            }
+        }
+
+        QStringList matchedDirs;
+        bool truncated = false;
+        for (auto it = dirFileCounts.constBegin(); it != dirFileCounts.constEnd(); ++it) {
+            const QString& dirRel = it.key();
+            if (!query.isEmpty()) {
+                if (useWildcard && wildcardRx.isValid()) {
+                    const QString target = matchFullPath ? dirRel : QFileInfo(dirRel).fileName();
+                    if (!wildcardRx.match(target).hasMatch()) continue;
+                } else if (!dirRel.contains(query, Qt::CaseInsensitive)) {
+                    continue;
+                }
+            }
+            if (matchedDirs.size() >= limit) {
+                truncated = true;
+                break;
+            }
+            matchedDirs.append(QStringLiteral("%1/ (%2 %3)")
+                                   .arg(dirRel)
+                                   .arg(it.value())
+                                   .arg(it.value() == 1 ? QStringLiteral("file") : QStringLiteral("files")));
+        }
+
+        result.success = true;
+        QString header = QStringLiteral("DIRECTORY MATCHES: %1 (max_depth=%2%3)")
+                             .arg(matchedDirs.size())
+                             .arg(maxDepth)
+                             .arg(truncated ? QStringLiteral(", truncated; narrow path/query") : QString());
+        if (rootDirectFiles > 0 && query.isEmpty()) {
+            header += QStringLiteral("\n(Direct files in %1: %2)")
+            .arg(scope.isEmpty() ? QStringLiteral("project root") : scope)
+                .arg(rootDirectFiles);
+        }
+        result.content = matchedDirs.isEmpty() ? header : (header + QLatin1Char('\n') + matchedDirs.join(QLatin1Char('\n')));
+        result.data["count"] = matchedDirs.size();
+        result.data["truncated"] = truncated;
+        result.data["dirs_only"] = true;
+        return result;
     }
 
     QStringList matches;
@@ -965,7 +1261,7 @@ WorkspaceToolResult WorkspaceTools::searchFiles(const QJsonObject& arguments) co
     result.success = true;
     result.content = QString("PATH MATCHES: %1%2\n%3")
                          .arg(matches.size())
-                         .arg(truncated ? QStringLiteral(" (truncated; narrow the query/path)") : QString())
+                         .arg(truncated ? QStringLiteral(" (truncated; narrow the query/path or use dirs_only:true)") : QString())
                          .arg(matches.join('\n'));
     result.data["count"] = matches.size();
     result.data["truncated"] = truncated;
@@ -980,13 +1276,13 @@ WorkspaceToolResult WorkspaceTools::readFile(const QJsonObject& arguments) {
     if (!error.isEmpty()) return failure(error);
 
     const QStringList lines = text.split('\n');
-    const int start = qBound(1, arguments["start_line"].toInt(1), qMax(1, lines.size()));
+    const int start = qBound(1, arguments["start_line"].toInt(1), qMax(1, static_cast<int>(lines.size())));
     const bool hasExplicitEnd = arguments.contains(QStringLiteral("end_line")) &&
                                 arguments.value(QStringLiteral("end_line")).toInt(0) > 0;
     const int requestedEnd = hasExplicitEnd
                                  ? arguments.value(QStringLiteral("end_line")).toInt()
                                  : (start + 239);
-    const int cappedEnd = qMin(lines.size(), start + kMaxReadLines - 1);
+    const int cappedEnd = qMin(static_cast<int>(lines.size()), start + kMaxReadLines - 1);
     const int end = qBound(start, requestedEnd, cappedEnd);
 
     QStringList numbered;
@@ -1003,9 +1299,9 @@ WorkspaceToolResult WorkspaceTools::readFile(const QJsonObject& arguments) {
             break;
         }
         numbered.append(row);
-        chars += row.size() + 1;
+        chars += static_cast<int>(row.size()) + 1;
     }
-    const int actualEnd = numbered.isEmpty() ? start : (start + numbered.size() - 1);
+    const int actualEnd = numbered.isEmpty() ? start : (start + static_cast<int>(numbered.size()) - 1);
     const bool lineCapHit = actualEnd < lines.size() &&
                             ((requestedEnd > cappedEnd) || !hasExplicitEnd);
     const bool rangeLimited = charTruncated || lineCapHit;
@@ -1129,209 +1425,341 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
         return res;
     }
 
-    if (!arguments.contains(QStringLiteral("old_text")) || !arguments.value(QStringLiteral("old_text")).isString()) {
-        return failure(QStringLiteral("apply_patch requires a non-empty string old_text field."));
+    bool positionValid = true;
+    const PatchInsertPosition insertPos = parseInsertPosition(
+        arguments.value(QStringLiteral("position")).toString(), &positionValid);
+    if (!positionValid) {
+        return failure(QStringLiteral("Invalid position value in apply_patch. Supported values: \"start\", \"end\"."));
+    }
+
+    const bool hasOldTextField = arguments.contains(QStringLiteral("old_text"));
+    if (hasOldTextField && !arguments.value(QStringLiteral("old_text")).isString()) {
+        return failure(QStringLiteral("apply_patch field old_text must be a string."));
     }
     if (!arguments.contains(QStringLiteral("new_text")) || !arguments.value(QStringLiteral("new_text")).isString()) {
         return failure(QStringLiteral("apply_patch requires a string new_text field (pass \"\" explicitly to delete old_text)."));
     }
 
-    QString oldText = normalizeLineEndings(arguments.value(QStringLiteral("old_text")).toString());
+    const bool hasBom = before.startsWith(QChar(0xFEFF));
+    const QString bomPrefix = hasBom ? QString(QChar(0xFEFF)) : QString();
+    const QString workingBefore = hasBom ? before.mid(1) : before;
+
+    QString oldText = hasOldTextField ? normalizeLineEndings(arguments.value(QStringLiteral("old_text")).toString()) : QString();
     QString newText = normalizeLineEndings(arguments.value(QStringLiteral("new_text")).toString());
-    if (oldText.isEmpty()) return failure(QStringLiteral("old_text must be a non-empty exact source fragment."));
+    if (oldText.startsWith(QChar(0xFEFF))) oldText.remove(0, 1);
+    if (newText.startsWith(QChar(0xFEFF))) newText.remove(0, 1);
+
     if (oldText.size() > 200000 || newText.size() > 200000) {
         return failure(QStringLiteral("Patch fragments exceed the 200000-character safety limit."));
     }
 
-    const int hintStartLine = qMax(0, arguments.value(QStringLiteral("start_line")).toInt(0));
-    const QVector<TextLineSpan> spans = splitLinesWithOffsets(before);
-
+    const QVector<TextLineSpan> spans = splitLinesWithOffsets(workingBefore);
     QString matchMode = QStringLiteral("exact");
-    QString replacementText = newText;
-    QVector<PatchMatchCandidate> matches = findExactCandidates(before, spans, oldText);
+    QString workingAfter;
+    int resultStartLine = 1;
+    int resultEndLine = 1;
 
-    // Level 2: strip read_file '   10: ' line-number prefixes symmetrically
-    bool strippedPrefixes = false;
-    QString diagnosticOldText = oldText;
-    if (matches.isEmpty()) {
-        const QString strippedOld = withoutReadFileLineNumbers(oldText, &strippedPrefixes);
-        if (strippedPrefixes && !strippedOld.isEmpty() && strippedOld != oldText) {
-            diagnosticOldText = strippedOld;
-            bool newStripped = false;
-            const QString strippedNew = withoutReadFileLineNumbers(newText, &newStripped);
-            const QString candidateNew = newStripped ? strippedNew : newText;
+    // Direct insertion mode: empty file, or explicit position ("start" / "end") with empty old_text
+    if (oldText.isEmpty()) {
+        if (workingBefore.isEmpty()) {
+            if (newText.isEmpty()) {
+                return failure(QStringLiteral("old_text and new_text are both empty."));
+            }
+            workingAfter = newText;
+            matchMode = QStringLiteral("empty_file_insert");
+            resultStartLine = 1;
+            resultEndLine = 1;
+        } else if (insertPos == PatchInsertPosition::Start) {
+            if (newText.isEmpty()) {
+                return failure(QStringLiteral("new_text must be non-empty when inserting at position=\"start\"."));
+            }
+            const bool needSeparator = !newText.endsWith(QLatin1Char('\n')) &&
+                                       !workingBefore.startsWith(QLatin1Char('\n'));
+            workingAfter = newText + (needSeparator ? QStringLiteral("\n") : QString()) + workingBefore;
+            matchMode = QStringLiteral("insert_start");
+            resultStartLine = 1;
+            resultEndLine = 1;
+        } else if (insertPos == PatchInsertPosition::End) {
+            if (newText.isEmpty()) {
+                return failure(QStringLiteral("new_text must be non-empty when inserting at position=\"end\"."));
+            }
+            const bool beforeEndedWithNl = workingBefore.endsWith(QLatin1Char('\n'));
+            const bool needLeadingNl = !beforeEndedWithNl && !newText.startsWith(QLatin1Char('\n'));
+            QString suffix = newText;
+            if (beforeEndedWithNl && !suffix.endsWith(QLatin1Char('\n'))) {
+                suffix += QLatin1Char('\n');
+            }
+            workingAfter = workingBefore + (needLeadingNl ? QStringLiteral("\n") : QString()) + suffix;
+            matchMode = QStringLiteral("insert_end");
+            resultStartLine = static_cast<int>(spans.size());
+            resultEndLine = static_cast<int>(spans.size());
+        } else {
+            return failure(QStringLiteral(
+                "old_text must be a non-empty source fragment (or omit/empty old_text with position=\"start\" or position=\"end\" to prepend/append)."));
+        }
+    } else {
+        int hintStartLine = qMax(0, arguments.value(QStringLiteral("start_line")).toInt(0));
+        if (hintStartLine == 0) {
+            if (insertPos == PatchInsertPosition::Start) {
+                hintStartLine = 1;
+            } else if (insertPos == PatchInsertPosition::End) {
+                hintStartLine = static_cast<int>(spans.size());
+            }
+        }
 
-            matches = findExactCandidates(before, spans, strippedOld);
-            if (!matches.isEmpty()) {
+        QString replacementText = newText;
+        QVector<PatchMatchCandidate> matches = findExactCandidates(workingBefore, spans, oldText);
+
+        // Level 2: strip read_file '   10: ' line-number prefixes symmetrically
+        bool strippedPrefixes = false;
+        QString diagnosticOldText = oldText;
+        if (matches.isEmpty()) {
+            const QString strippedOld = withoutReadFileLineNumbers(oldText, &strippedPrefixes);
+            if (strippedPrefixes && !strippedOld.isEmpty() && strippedOld != oldText) {
+                diagnosticOldText = strippedOld;
+                bool newStripped = false;
+                const QString strippedNew = withoutReadFileLineNumbers(newText, &newStripped);
+                const QString candidateNew = newStripped ? strippedNew : newText;
+
+                matches = findExactCandidates(workingBefore, spans, strippedOld);
                 oldText = strippedOld;
                 newText = candidateNew;
                 replacementText = newText;
-                matchMode = QStringLiteral("stripped_line_numbers");
-            } else {
-                // Keep cleaned text for Levels 3 & 4 as well
-                oldText = strippedOld;
-                newText = candidateNew;
-                replacementText = newText;
-            }
-        }
-    }
-
-    // Prepare line slices for Levels 3 & 4 (trailing whitespace / indentation-insensitive matching)
-    const bool oldHadTrailingNl = oldText.endsWith(QLatin1Char('\n'));
-    const bool newHadTrailingNl = newText.endsWith(QLatin1Char('\n'));
-    QString oldForLines = oldHadTrailingNl ? oldText.left(oldText.size() - 1) : oldText;
-    QString newForLines = (oldHadTrailingNl && newHadTrailingNl) ? newText.left(newText.size() - 1) : newText;
-    const bool consumeTrailingNl = oldHadTrailingNl && newText.isEmpty();
-    const QStringList oldLines = oldForLines.split(QLatin1Char('\n'));
-    const QStringList newLines = newForLines.split(QLatin1Char('\n'));
-
-    // Level 3: line-by-line match ignoring trailing spaces/tabs
-    if (matches.isEmpty()) {
-        matches = findLineCandidates(before, spans, oldLines, oldHadTrailingNl, consumeTrailingNl,
-                                     /*ignoreIndentation=*/false);
-        if (!matches.isEmpty()) {
-            matchMode = QStringLiteral("trailing_whitespace");
-            replacementText = newForLines;
-        }
-    }
-
-    // Level 4: line-by-line match ignoring leading/trailing indentation, with automatic indent adjustment
-    if (matches.isEmpty()) {
-        matches = findLineCandidates(before, spans, oldLines, oldHadTrailingNl, consumeTrailingNl,
-                                     /*ignoreIndentation=*/true);
-        if (!matches.isEmpty()) {
-            matchMode = QStringLiteral("indent_adjusted");
-            replacementText = newForLines;
-        }
-    }
-
-    // Resolve unique match (or disambiguate via optional start_line)
-    int chosenIdx = -1;
-    if (matches.size() == 1) {
-        chosenIdx = 0;
-    } else if (matches.size() > 1) {
-        chosenIdx = pickCandidateByStartLineHint(matches, hintStartLine);
-    }
-
-    if (matches.size() > 1 && chosenIdx < 0) {
-        QStringList matchList;
-        const int previewLimit = qMin(matches.size(), 6);
-        for (int i = 0; i < previewLimit; ++i) {
-            const PatchMatchCandidate& cand = matches[i];
-            const int prevIdx = qMax(0, cand.startLine - 2);
-            const int lineIdx = qBound(0, cand.startLine - 1, spans.size() - 1);
-            QString preview = clippedLine(spans[lineIdx].text, 100);
-            if (prevIdx < lineIdx && !spans[prevIdx].text.trimmed().isEmpty()) {
-                preview = clippedLine(spans[prevIdx].text, 60) + QStringLiteral(" | ") + preview;
-            }
-            matchList.append(QStringLiteral("- lines %1-%2: %3")
-                                 .arg(cand.startLine)
-                                 .arg(cand.endLine)
-                                 .arg(preview));
-        }
-        if (matches.size() > previewLimit) {
-            matchList.append(QStringLiteral("- ... (+%1 more matches)").arg(matches.size() - previewLimit));
-        }
-
-        WorkspaceToolResult res = failure(
-            QStringLiteral("PATCH NOT APPLIED: old_text occurs more than once (%1 places in %2).\n"
-                           "Matches:\n%3\n"
-                           "Current SHA256: %4\n"
-                           "Next step: Do NOT call read_file unless needed. Add 2-3 surrounding lines from the intended match (or pass \"start_line\") and retry apply_patch.")
-                .arg(matches.size())
-                .arg(rel, matchList.join(QLatin1Char('\n')), actualSha));
-        res.data["error_code"] = QStringLiteral("multiple_matches");
-        res.data["path"] = rel;
-        res.data["actual_sha256"] = actualSha;
-        res.data["match_count"] = matches.size();
-        return res;
-    }
-
-    if (matches.isEmpty()) {
-        if (oldText == newText) {
-            return failure(QStringLiteral("old_text and new_text are identical."));
-        }
-        const QStringList diagLines = (diagnosticOldText.endsWith(QLatin1Char('\n'))
-                                           ? diagnosticOldText.left(diagnosticOldText.size() - 1)
-                                           : diagnosticOldText)
-                                          .split(QLatin1Char('\n'));
-        const ClosestWindowResult closest = findClosestPatchWindow(spans, diagLines, hintStartLine);
-
-        if (closest.found) {
-            int ctxStart = qMax(0, closest.startIdx - 2);
-            int ctxEnd = qMin(spans.size() - 1, closest.endIdx + 2);
-            constexpr int kMaxSnippetLines = 22;
-            constexpr int kMaxSnippetChars = 2200;
-            if (ctxEnd - ctxStart + 1 > kMaxSnippetLines) {
-                const int anchor = (closest.firstMismatchLine > 0)
-                ? (closest.firstMismatchLine - 1)
-                : closest.startIdx;
-                ctxStart = qBound(0, anchor - 6, qMax(0, spans.size() - kMaxSnippetLines));
-                ctxEnd = qMin(spans.size() - 1, ctxStart + kMaxSnippetLines - 1);
-            }
-
-            QStringList snippetLines;
-            int snippetChars = 0;
-            int actualSnippetEnd = ctxStart;
-            for (int r = ctxStart; r <= ctxEnd; ++r) {
-                const QString& row = spans[r].text;
-                if (!snippetLines.isEmpty() && snippetChars + row.size() + 1 > kMaxSnippetChars) {
-                    break;
+                if (!matches.isEmpty()) {
+                    matchMode = QStringLiteral("stripped_line_numbers");
                 }
-                snippetLines.append(row.size() > kMaxSnippetChars ? row.left(kMaxSnippetChars) : row);
-                snippetChars += snippetLines.last().size() + 1;
-                actualSnippetEnd = r;
             }
+        }
 
-            const QString shrinkHint = (diagLines.size() > 8)
-                                           ? QStringLiteral("Your old_text had %1 lines; shrink old_text to only the 3-6 unique lines around the edit. ")
-                                                 .arg(diagLines.size())
-                                           : QString();
+        // Prepare line slices for Levels 3, 4 & 5
+        const bool oldHadTrailingNl = oldText.endsWith(QLatin1Char('\n'));
+        const bool newHadTrailingNl = newText.endsWith(QLatin1Char('\n'));
+        const QString oldForLines = oldHadTrailingNl ? oldText.left(oldText.size() - 1) : oldText;
+        const bool consumeTrailingNl = oldHadTrailingNl && newText.isEmpty();
+        const QStringList oldLines = oldForLines.split(QLatin1Char('\n'));
+
+        // Level 3: line-by-line match ignoring trailing horizontal whitespace
+        if (matches.isEmpty()) {
+            matches = findLineCandidates(workingBefore, spans, oldLines, oldHadTrailingNl, consumeTrailingNl,
+                                         LineMatchMode::TrailingWhitespace);
+            if (!matches.isEmpty()) {
+                matchMode = QStringLiteral("trailing_whitespace");
+            }
+        }
+
+        // Level 4: line-by-line match ignoring leading/trailing horizontal whitespace, with automatic indent adjustment
+        if (matches.isEmpty()) {
+            matches = findLineCandidates(workingBefore, spans, oldLines, oldHadTrailingNl, consumeTrailingNl,
+                                         LineMatchMode::IgnoreIndentation);
+            if (!matches.isEmpty()) {
+                matchMode = QStringLiteral("indent_adjusted");
+            }
+        }
+
+        // Level 5: line-by-line match normalizing internal horizontal whitespace (tabs/spaces/NBSP)
+        if (matches.isEmpty()) {
+            matches = findLineCandidates(workingBefore, spans, oldLines, oldHadTrailingNl, consumeTrailingNl,
+                                         LineMatchMode::NormalizedWhitespace);
+            if (!matches.isEmpty()) {
+                matchMode = QStringLiteral("whitespace_normalized");
+            }
+        }
+
+        // Level 6: single-line partial fragment match tolerating tab/space differences
+        if (matches.isEmpty() && !oldText.contains(QLatin1Char('\n'))) {
+            matches = findInlineWhitespaceCandidates(spans, oldText);
+            if (!matches.isEmpty()) {
+                matchMode = QStringLiteral("inline_whitespace");
+            }
+        }
+
+        // Resolve unique match (or disambiguate via optional start_line)
+        int chosenIdx = -1;
+        if (matches.size() == 1) {
+            chosenIdx = 0;
+        } else if (matches.size() > 1) {
+            chosenIdx = pickCandidateByStartLineHint(matches, hintStartLine);
+        }
+
+        if (matches.size() > 1 && chosenIdx < 0) {
+            QStringList matchList;
+            const int previewLimit = qMin(static_cast<int>(matches.size()), 6);
+            for (int i = 0; i < previewLimit; ++i) {
+                const PatchMatchCandidate& cand = matches[i];
+                const int prevIdx = qMax(0, cand.startLine - 2);
+                const int lineIdx = qBound(0, cand.startLine - 1, static_cast<int>(spans.size()) - 1);
+                QString preview = clippedLine(spans[lineIdx].text, 100);
+                if (prevIdx < lineIdx && !spans[prevIdx].text.trimmed().isEmpty()) {
+                    preview = clippedLine(spans[prevIdx].text, 60) + QStringLiteral(" | ") + preview;
+                }
+                matchList.append(QStringLiteral("- lines %1-%2: %3")
+                                     .arg(cand.startLine)
+                                     .arg(cand.endLine)
+                                     .arg(preview));
+            }
+            if (matches.size() > previewLimit) {
+                matchList.append(QStringLiteral("- ... (+%1 more matches)").arg(matches.size() - previewLimit));
+            }
 
             WorkspaceToolResult res = failure(
-                QStringLiteral("PATCH NOT APPLIED: old_text was not found verbatim in %1.\n"
-                               "%2\n"
-                               "Closest match in file: lines %3-%4. Current SHA256: %5\n"
-                               "ACTUAL FILE TEXT (lines %3-%4, copy verbatim into old_text):\n"
-                               "%6\n"
-                               "Next step: Do NOT call read_file for these lines. %7Copy the exact 3-6 lines you need from ACTUAL FILE TEXT above into old_text, keep your edit minimal, and call apply_patch again.")
-                    .arg(rel, closest.mismatchReason)
-                    .arg(ctxStart + 1)
-                    .arg(actualSnippetEnd + 1)
-                    .arg(actualSha, snippetLines.join(QLatin1Char('\n')), shrinkHint));
-            res.data["error_code"] = QStringLiteral("old_text_not_found");
+                QStringLiteral("PATCH NOT APPLIED: old_text occurs more than once (%1 places in %2).\n"
+                               "Matches:\n%3\n"
+                               "Current SHA256: %4\n"
+                               "Next step: Do NOT call read_file unless needed. Add 2-3 surrounding lines from the intended match (or pass \"start_line\") and retry apply_patch.")
+                    .arg(matches.size())
+                    .arg(rel, matchList.join(QLatin1Char('\n')), actualSha));
+            res.data["error_code"] = QStringLiteral("multiple_matches");
             res.data["path"] = rel;
             res.data["actual_sha256"] = actualSha;
-            res.data["has_closest_snippet"] = true;
-            res.data["closest_start_line"] = ctxStart + 1;
-            res.data["closest_end_line"] = actualSnippetEnd + 1;
+            res.data["match_count"] = matches.size();
             return res;
         }
 
-        WorkspaceToolResult res = failure(
-            QStringLiteral("PATCH NOT APPLIED: old_text was not found in %1 (no close match found).\n"
-                           "Current SHA256: %2\n"
-                           "Next step: Verify the file and line location with search_text or read_file, then retry apply_patch with a short 3-6 line verbatim old_text without 'N: ' display prefixes.")
-                .arg(rel, actualSha));
-        res.data["error_code"] = QStringLiteral("old_text_not_found");
-        res.data["path"] = rel;
-        res.data["actual_sha256"] = actualSha;
-        res.data["has_closest_snippet"] = false;
-        return res;
+        if (matches.isEmpty()) {
+            if (oldText == newText) {
+                return failure(QStringLiteral("old_text and new_text are identical."));
+            }
+            const QStringList diagLines = (diagnosticOldText.endsWith(QLatin1Char('\n'))
+                                               ? diagnosticOldText.left(diagnosticOldText.size() - 1)
+                                               : diagnosticOldText)
+                                              .split(QLatin1Char('\n'));
+            const ClosestWindowResult closest = findClosestPatchWindow(spans, diagLines, hintStartLine);
+
+            if (closest.found) {
+                int ctxStart = qMax(0, closest.startIdx - 2);
+                int ctxEnd = qMin(static_cast<int>(spans.size()) - 1, closest.endIdx + 2);
+                constexpr int kMaxSnippetLines = 22;
+                constexpr int kMaxSnippetChars = 2200;
+                if (ctxEnd - ctxStart + 1 > kMaxSnippetLines) {
+                    const int anchor = (closest.firstMismatchLine > 0)
+                    ? (closest.firstMismatchLine - 1)
+                    : closest.startIdx;
+                    ctxStart = qBound(0, anchor - 6, qMax(0, static_cast<int>(spans.size()) - kMaxSnippetLines));
+                    ctxEnd = qMin(static_cast<int>(spans.size()) - 1, ctxStart + kMaxSnippetLines - 1);
+                }
+
+                QStringList snippetLines;
+                int snippetChars = 0;
+                int actualSnippetEnd = ctxStart;
+                for (int r = ctxStart; r <= ctxEnd; ++r) {
+                    const QString& row = spans[r].text;
+                    if (!snippetLines.isEmpty() && snippetChars + row.size() + 1 > kMaxSnippetChars) {
+                        break;
+                    }
+                    snippetLines.append(row.size() > kMaxSnippetChars ? row.left(kMaxSnippetChars) : row);
+                    snippetChars += static_cast<int>(snippetLines.last().size()) + 1;
+                    actualSnippetEnd = r;
+                }
+
+                const QString shrinkHint = (diagLines.size() > 8)
+                                               ? QStringLiteral("Your old_text had %1 lines; shrink old_text to only the 3-6 unique lines around the edit. ")
+                                                     .arg(diagLines.size())
+                                               : QString();
+
+                WorkspaceToolResult res = failure(
+                    QStringLiteral("PATCH NOT APPLIED: old_text was not found verbatim in %1.\n"
+                                   "%2\n"
+                                   "Closest match in file: lines %3-%4. Current SHA256: %5\n"
+                                   "ACTUAL FILE TEXT (lines %3-%4, copy verbatim into old_text):\n"
+                                   "%6\n"
+                                   "Next step: Do NOT call read_file for these lines. %7Copy the exact 3-6 lines you need from ACTUAL FILE TEXT above into old_text, keep your edit minimal, and call apply_patch again.")
+                        .arg(rel, closest.mismatchReason)
+                        .arg(ctxStart + 1)
+                        .arg(actualSnippetEnd + 1)
+                        .arg(actualSha, snippetLines.join(QLatin1Char('\n')), shrinkHint));
+                res.data["error_code"] = QStringLiteral("old_text_not_found");
+                res.data["path"] = rel;
+                res.data["actual_sha256"] = actualSha;
+                res.data["has_closest_snippet"] = true;
+                res.data["closest_start_line"] = ctxStart + 1;
+                res.data["closest_end_line"] = actualSnippetEnd + 1;
+                return res;
+            }
+
+            WorkspaceToolResult res = failure(
+                QStringLiteral("PATCH NOT APPLIED: old_text was not found in %1 (no close match found).\n"
+                               "Current SHA256: %2\n"
+                               "Next step: Verify the file and line location with search_text or read_file, then retry apply_patch with a short 3-6 line verbatim old_text without 'N: ' display prefixes.")
+                    .arg(rel, actualSha));
+            res.data["error_code"] = QStringLiteral("old_text_not_found");
+            res.data["path"] = rel;
+            res.data["actual_sha256"] = actualSha;
+            res.data["has_closest_snippet"] = false;
+            return res;
+        }
+
+        const PatchMatchCandidate& chosen = matches[chosenIdx];
+        const int chosenEnd = chosen.charStart + chosen.charLength;
+        const QString matchedOriginalSlice = workingBefore.mid(chosen.charStart, chosen.charLength);
+
+        const bool isLineBasedMode = (matchMode == QStringLiteral("trailing_whitespace") ||
+                                      matchMode == QStringLiteral("indent_adjusted") ||
+                                      matchMode == QStringLiteral("whitespace_normalized"));
+        const bool needsIndentAdjust = (matchMode == QStringLiteral("indent_adjusted") ||
+                                        matchMode == QStringLiteral("whitespace_normalized"));
+
+        if (isLineBasedMode) {
+            if (newText.isEmpty()) {
+                replacementText.clear();
+            } else {
+                const bool consumedEofNewline = (chosenEnd == workingBefore.size() &&
+                                                 workingBefore.endsWith(QLatin1Char('\n')) &&
+                                                 chosen.endLine == spans.size());
+                const bool hasFollowingNewline = (chosenEnd < workingBefore.size() &&
+                                                  workingBefore[chosenEnd] == QLatin1Char('\n'));
+
+                QString newForLines = newText;
+                bool preserveTrailingNewline = false;
+                if (newHadTrailingNl) {
+                    if (oldHadTrailingNl) {
+                        newForLines = newText.left(newText.size() - 1);
+                        preserveTrailingNewline = consumedEofNewline;
+                    } else if (hasFollowingNewline && newText.left(newText.size() - 1) != matchedOriginalSlice) {
+                        newForLines = newText.left(newText.size() - 1);
+                    }
+                }
+
+                if (needsIndentAdjust) {
+                    const QStringList newLines = newForLines.split(QLatin1Char('\n'));
+                    replacementText = adjustNewTextIndentation(spans, chosen.startLine - 1, oldLines, newLines);
+                } else {
+                    replacementText = newForLines;
+                }
+
+                if (preserveTrailingNewline && !replacementText.endsWith(QLatin1Char('\n'))) {
+                    replacementText += QLatin1Char('\n');
+                }
+            }
+        } else {
+            const bool startsAtLineStart = (chosen.charStart == 0 ||
+                                            workingBefore[chosen.charStart - 1] == QLatin1Char('\n'));
+            if (startsAtLineStart && oldHadTrailingNl && !replacementText.isEmpty() &&
+                !replacementText.endsWith(QLatin1Char('\n'))) {
+                replacementText += QLatin1Char('\n');
+            } else if (startsAtLineStart && !oldHadTrailingNl &&
+                       replacementText.endsWith(QLatin1Char('\n')) &&
+                       !replacementText.endsWith(QStringLiteral("\n\n")) &&
+                       chosenEnd == workingBefore.size() - 1 &&
+                       workingBefore.endsWith(QLatin1Char('\n')) &&
+                       replacementText.left(replacementText.size() - 1) != matchedOriginalSlice) {
+                replacementText.chop(1);
+            }
+        }
+
+        if (matchedOriginalSlice == replacementText) {
+            return failure(QStringLiteral("old_text and new_text are identical."));
+        }
+
+        workingAfter = workingBefore;
+        workingAfter.replace(chosen.charStart, chosen.charLength, replacementText);
+        resultStartLine = chosen.startLine;
+        resultEndLine = chosen.endLine;
     }
 
-    const PatchMatchCandidate& chosen = matches[chosenIdx];
-    if (matchMode == QStringLiteral("indent_adjusted")) {
-        replacementText = adjustNewTextIndentation(spans, chosen.startLine - 1, oldLines, newLines);
+    const QString after = bomPrefix + workingAfter;
+    if (after == before) {
+        return failure(QStringLiteral("old_text and new_text produced no change."));
     }
-
-    const QString matchedOriginalSlice = before.mid(chosen.charStart, chosen.charLength);
-    if (matchedOriginalSlice == replacementText) {
-        return failure(QStringLiteral("old_text and new_text are identical."));
-    }
-
-    QString after = before;
-    after.replace(chosen.charStart, chosen.charLength, replacementText);
 
     QPointer<WorkspaceTools> self(this);
     QPointer<EditorTabWidget> tabs(m_tabs);
@@ -1368,21 +1796,27 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
     if (!tabs) return failure(QStringLiteral("Editor tabs are unavailable."));
     CodeEditor* editor = tabs->openFile(absolute);
     if (!editor) return failure(QStringLiteral("Could not open the target editor."));
-    const QString latestSha = ProjectManager::computeSha256(normalizeLineEndings(editor->toPlainText()).toUtf8());
-    if (latestSha != actualSha) {
+    const QString latestText = normalizeLineEndings(editor->toPlainText());
+    const QString latestSha = ProjectManager::computeSha256(latestText.toUtf8());
+    const bool editorStrippedBom = hasBom &&
+                                   (latestSha != actualSha) &&
+                                   (ProjectManager::computeSha256((bomPrefix + latestText).toUtf8()) == actualSha);
+    if (latestSha != actualSha && !editorStrippedBom) {
         return failure(QStringLiteral("The editor changed while the diff was open. No changes were applied; re-read and retry."));
     }
-    editor->replaceContentUnsaved(after);
 
-    const QString shaAfter = ProjectManager::computeSha256(after.toUtf8());
+    const QString appliedContent = editorStrippedBom ? workingAfter : after;
+    editor->replaceContentUnsaved(appliedContent);
+
+    const QString shaAfter = ProjectManager::computeSha256(appliedContent.toUtf8());
     WorkspaceToolResult result;
     result.success = true;
     QString modeNote;
     if (matchMode != QStringLiteral("exact")) {
         modeNote = QStringLiteral("\nMATCH MODE: %1 (lines %2-%3)")
         .arg(matchMode)
-            .arg(chosen.startLine)
-            .arg(chosen.endLine);
+            .arg(resultStartLine)
+            .arg(resultEndLine);
     }
     result.content = QString("PATCH APPLIED TO UNSAVED EDITOR BUFFER: %1\nSHA256 BEFORE: %2\nSHA256 AFTER: %3\nThe user must review and save the tab; AIDE did not write the file to disk.%4")
                          .arg(rel, actualSha, shaAfter, modeNote);
@@ -1391,8 +1825,8 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
     result.data["sha256_after"] = shaAfter;
     result.data["unsaved"] = true;
     result.data["match_mode"] = matchMode;
-    result.data["start_line"] = chosen.startLine;
-    result.data["end_line"] = chosen.endLine;
+    result.data["start_line"] = resultStartLine;
+    result.data["end_line"] = resultEndLine;
     m_changedPaths.insert(patchKey);
     return result;
 }
@@ -1403,6 +1837,7 @@ void WorkspaceTools::startTextSearch(const QString& requestId, const QJsonObject
         emit toolFinished(requestId, failure(QStringLiteral("search_text query must contain at least two characters.")));
         return;
     }
+
     const QString root = QDir::cleanPath(m_projectManager->projectRootPath());
     QString scopeError;
     const QString scope = searchScope(arguments, &scopeError);
@@ -1410,205 +1845,143 @@ void WorkspaceTools::startTextSearch(const QString& requestId, const QJsonObject
         emit toolFinished(requestId, failure(scopeError));
         return;
     }
-    const bool caseSensitive = arguments["case_sensitive"].toBool(false);
-    const int limit = qBound(1, arguments["limit"].toInt(80), 100);
-    const bool hasExplicitRegex = arguments.contains(QStringLiteral("regex")) &&
-                                  arguments.value(QStringLiteral("regex")).isBool();
-    const bool explicitRegex = arguments.value(QStringLiteral("regex")).toBool(false);
 
-    QRegularExpression::PatternOptions rxOptions = QRegularExpression::DontCaptureOption;
-    if (!caseSensitive) {
-        rxOptions |= QRegularExpression::CaseInsensitiveOption;
-    }
+    const bool filesOnly = arguments.value(QStringLiteral("files_only")).toBool(false);
+    const int defaultLimit = filesOnly ? 150 : 80;
+    const int maxLimit = filesOnly ? 200 : 100;
+    const int limit = qBound(1, arguments.value(QStringLiteral("limit")).toInt(defaultLimit), maxLimit);
+    const bool hasPerFileArg = arguments.contains(QStringLiteral("max_matches_per_file"));
+    const int maxMatchesPerFile = hasPerFileArg
+                                      ? qBound(0, arguments.value(QStringLiteral("max_matches_per_file")).toInt(5), 50)
+                                      : 5;
 
-    TextSearchMode initialMode = TextSearchMode::Literal;
-    QRegularExpression initialRx;
-    QString regexParseError;
+    WorkspaceSearchRequest req;
+    req.rootPath = root;
+    req.canonicalRoot = QFileInfo(root).canonicalFilePath();
+    req.scope = scope;
+    req.query = query;
+    req.caseSensitive = arguments.value(QStringLiteral("case_sensitive")).toBool(false);
+    req.hasExplicitRegex = arguments.contains(QStringLiteral("regex")) &&
+                           arguments.value(QStringLiteral("regex")).isBool();
+    req.explicitRegex = arguments.value(QStringLiteral("regex")).toBool(false);
+    req.filesOnly = filesOnly;
+    req.limit = limit;
+    req.maxMatchesPerFile = maxMatchesPerFile;
+    req.fileGlob = arguments.value(QStringLiteral("file_glob")).toString().trimmed();
+    req.projectFiles = m_projectManager->allProjectFileRelPaths();
+    req.ignoredDirPatterns = m_projectManager->effectiveIgnoredDirPatterns();
+    req.gitExecutablePath = ConfigManager::instance().aiBehavior().gitExecutablePath;
 
-    if (hasExplicitRegex && explicitRegex) {
-        if (query.size() > kMaxRegexPatternChars) {
-            emit toolFinished(requestId, failure(QStringLiteral("Regular expression exceeds the %1-character limit.")
-                                                     .arg(kMaxRegexPatternChars)));
-            return;
-        }
-        initialRx = QRegularExpression(query, rxOptions);
-        if (!initialRx.isValid()) {
-            emit toolFinished(requestId, failure(QStringLiteral("Invalid regular expression in search_text: %1")
-                                                     .arg(initialRx.errorString())));
-            return;
-        }
-        if (initialRx.match(QString()).hasMatch()) {
-            emit toolFinished(requestId, failure(QStringLiteral(
-                                             "Regular expression matches empty strings and would match every line; narrow the pattern.")));
-            return;
-        }
-        initialMode = TextSearchMode::Regex;
-    } else if (!hasExplicitRegex && query.size() <= kMaxRegexPatternChars && looksLikeRegexQuery(query)) {
-        QRegularExpression candidate(query, rxOptions);
-        if (candidate.isValid()) {
-            if (!candidate.match(QString()).hasMatch()) {
-                initialRx = std::move(candidate);
-                initialMode = TextSearchMode::Regex;
-            }
-        } else {
-            regexParseError = candidate.errorString();
-        }
-    }
-
-    const QStringList files = m_projectManager->allProjectFileRelPaths();
-    QMap<QString, QString> buffers;
-    QMap<QString, QString> canonicalBuffers;
     if (m_tabs) {
         for (int i = 0; i < m_tabs->count(); ++i) {
             if (auto* editor = m_tabs->editorAt(i); editor && !editor->filePath().isEmpty()) {
+                const QString absPath = QDir::cleanPath(editor->filePath());
+                if (!pathInsideRoot(absPath, root)) continue;
+                const QString rel = m_projectManager->toRelativePath(absPath);
+                if (rel.isEmpty() || rel.startsWith(QStringLiteral(".."))) continue;
                 const QString text = normalizeLineEndings(editor->toPlainText());
-                buffers.insert(normalizedAbsKey(editor->filePath()), text);
-                const QString canonical = QFileInfo(editor->filePath()).canonicalFilePath();
+                req.openBuffersByAbsKey.insert(WorkspaceSearch::normalizedAbsKey(absPath), text);
+                const QString canonical = QFileInfo(absPath).canonicalFilePath();
                 if (!canonical.isEmpty()) {
-                    canonicalBuffers.insert(normalizedAbsKey(canonical), text);
+                    req.openBuffersByCanonicalKey.insert(WorkspaceSearch::normalizedAbsKey(canonical), text);
                 }
+                req.openBufferRelPaths.append(rel);
             }
         }
     }
 
-    const QString canonicalRoot = QFileInfo(root).canonicalFilePath();
+    cancelActiveSearch();
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    m_activeSearchCancelFlag = cancelFlag;
+    req.cancelFlag = cancelFlag;
+
     const quint64 policyGen = m_policyGeneration;
     QPointer<WorkspaceTools> self(this);
-    QThreadPool::globalInstance()->start([self, policyGen, requestId, root, canonicalRoot, scope,
-                                          query, caseSensitive, limit, hasExplicitRegex, explicitRegex, rxOptions,
-                                          initialMode, initialRx, regexParseError, files, buffers, canonicalBuffers]() {
-        const Qt::CaseSensitivity sensitivity = caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
-        QHash<QString, bool> allowedDirCache;
-
-        auto isDirRelAllowedCached = [&](const QString& relPath) -> bool {
-            const int slashIdx = relPath.lastIndexOf(QLatin1Char('/'));
-            if (slashIdx <= 0) return true;
-            const QString dirRel = relPath.left(slashIdx);
-            auto it = allowedDirCache.constFind(dirRel);
-            if (it != allowedDirCache.constEnd()) return it.value();
-            const bool allowed = isAllowedProjectRelDir(root, canonicalRoot, dirRel);
-            allowedDirCache.insert(dirRel, allowed);
-            return allowed;
-        };
-
-        auto runScan = [&](TextSearchMode mode, const QRegularExpression& rx, QStringList& outMatches, bool& outTruncated) {
-            outMatches.clear();
-            outTruncated = false;
-            qint64 scannedBytes = 0;
-            for (const QString& rel : files) {
-                if (outMatches.size() >= limit || scannedBytes >= kMaxSearchBytesPerCall) {
-                    outTruncated = true;
-                    break;
-                }
-                if (!scope.isEmpty() && scope != QStringLiteral(".") &&
-                    !rel.startsWith(scope + '/', Qt::CaseInsensitive) &&
-                    rel.compare(scope, Qt::CaseInsensitive) != 0) {
-                    continue;
-                }
-                if (!isDirRelAllowedCached(rel)) continue;
-                const QString absolute = QDir::cleanPath(QDir(root).filePath(rel));
-                if (!pathInsideRoot(absolute, root)) continue;
-                QFileInfo info(absolute);
-                if (!isAllowedProjectFile(info, canonicalRoot)) continue;
-
-                QString text;
-                const QString absKey = normalizedAbsKey(absolute);
-                if (buffers.contains(absKey)) {
-                    text = buffers.value(absKey);
-                    scannedBytes += text.toUtf8().size();
-                } else {
-                    const QString canonKey = normalizedAbsKey(info.canonicalFilePath());
-                    if (!canonKey.isEmpty() && canonicalBuffers.contains(canonKey)) {
-                        text = canonicalBuffers.value(canonKey);
-                        scannedBytes += text.toUtf8().size();
-                    } else {
-                        if (info.size() > kMaxSearchFileBytes) continue;
-                        QFile file(absolute);
-                        if (!file.open(QIODevice::ReadOnly)) continue;
-                        const QByteArray raw = file.readAll();
-                        scannedBytes += raw.size();
-                        bool binary = false;
-                        text = normalizedText(raw, &binary);
-                        if (binary) continue;
-                    }
-                }
-                const QStringList lines = text.split('\n');
-                for (int i = 0; i < lines.size(); ++i) {
-                    bool matched = false;
-                    if (mode == TextSearchMode::Literal) {
-                        matched = lines[i].contains(query, sensitivity);
-                    } else {
-                        const QString lineSlice = lines[i].size() > kMaxRegexLineChars
-                                                      ? lines[i].left(kMaxRegexLineChars)
-                                                      : lines[i];
-                        matched = rx.match(lineSlice).hasMatch();
-                    }
-                    if (!matched) continue;
-                    outMatches.append(QString("%1:%2: %3").arg(rel).arg(i + 1).arg(clippedLine(lines[i])));
-                    if (outMatches.size() >= limit) {
-                        outTruncated = true;
-                        break;
-                    }
-                }
-            }
-        };
-
-        TextSearchMode activeMode = initialMode;
-        QStringList matches;
-        bool truncated = false;
-        runScan(activeMode, initialRx, matches, truncated);
-
-        if (matches.isEmpty() && !hasExplicitRegex && activeMode == TextSearchMode::Literal &&
-            query.size() <= kMaxRegexPatternChars && looksLikeWildcardQuery(query)) {
-            const QRegularExpression wildcardRx(wildcardToRegexPattern(query), rxOptions);
-            if (wildcardRx.isValid() && !wildcardRx.match(QString()).hasMatch()) {
-                QStringList wildcardMatches;
-                bool wildcardTruncated = false;
-                runScan(TextSearchMode::Wildcard, wildcardRx, wildcardMatches, wildcardTruncated);
-                if (!wildcardMatches.isEmpty()) {
-                    activeMode = TextSearchMode::Wildcard;
-                    matches = std::move(wildcardMatches);
-                    truncated = wildcardTruncated;
-                }
-            }
-        }
-
-        const QString modeTag = activeMode == TextSearchMode::Regex
-                                    ? QStringLiteral(" (regex)")
-                                    : (activeMode == TextSearchMode::Wildcard ? QStringLiteral(" (wildcard)") : QString());
-        const QString modeName = activeMode == TextSearchMode::Regex
-                                     ? QStringLiteral("regex")
-                                     : (activeMode == TextSearchMode::Wildcard ? QStringLiteral("wildcard") : QStringLiteral("literal"));
+    QThreadPool::globalInstance()->start([self, policyGen, requestId, req = std::move(req)]() {
+        const WorkspaceSearchResult sr = WorkspaceSearch::execute(req);
 
         WorkspaceToolResult result;
-        result.success = true;
-        result.content = QString("TEXT MATCHES: %1%2%3\n%4")
-                             .arg(matches.size())
-                             .arg(modeTag,
-                                  truncated ? QStringLiteral(" (truncated; narrow path/query or repeat with a more specific search)") : QString(),
-                                  matches.join('\n'));
-        if (matches.isEmpty()) {
-            if (!regexParseError.isEmpty()) {
-                result.content += QStringLiteral(
-                                      "\nNOTE: query looked like a regular expression but failed to parse (%1). "
-                                      "Fix the regex syntax or pass \"regex\":false for a literal substring search.")
-                                      .arg(regexParseError);
-            } else if (hasExplicitRegex && !explicitRegex && looksLikeRegexQuery(query)) {
-                result.content += QStringLiteral(
-                    "\nNOTE: \"regex\":false forced literal substring matching, but the query looks like a regular expression. "
-                    "Omit \"regex\" (auto-detected) or set \"regex\":true.");
-            } else if (hasExplicitRegex && !explicitRegex && looksLikeWildcardQuery(query)) {
-                result.content += QStringLiteral(
-                    "\nNOTE: \"regex\":false forced literal substring matching, but the query contains wildcard characters (* or ?). "
-                    "Omit \"regex\" to allow wildcard matching.");
+        if (!sr.success) {
+            result = failure(sr.errorMessage.isEmpty()
+                             ? QStringLiteral("Text search failed.")
+                             : sr.errorMessage,
+                             sr.cancelled);
+        } else {
+            const bool truncated = sr.truncatedByLimit || sr.truncatedByTimeout;
+            const QString modeTag = (sr.mode == QStringLiteral("regex"))
+                                        ? QStringLiteral(" (regex)")
+                                        : (sr.mode == QStringLiteral("wildcard") ? QStringLiteral(" (wildcard)") : QString());
+
+            QStringList metaParts;
+            if (!sr.engine.isEmpty()) {
+                metaParts.append(QStringLiteral("engine: %1").arg(sr.engine));
             }
+            if (sr.perFileCapApplied > 0) {
+                metaParts.append(QStringLiteral("max/file: %1").arg(sr.perFileCapApplied));
+            }
+            if (sr.engine == QStringLiteral("builtin")) {
+                metaParts.append(QStringLiteral("scanned: %1/%2 files")
+                                     .arg(sr.scannedFiles)
+                                     .arg(sr.totalCandidateFiles));
+                if (sr.skippedBinaryFiles > 0 || sr.skippedOversizedFiles > 0) {
+                    metaParts.append(QStringLiteral("skipped: %1 binary, %2 >2MiB")
+                                         .arg(sr.skippedBinaryFiles)
+                                         .arg(sr.skippedOversizedFiles));
+                }
+            }
+            if (sr.truncatedByTimeout) {
+                metaParts.append(QStringLiteral("timeout — narrow path or file_glob"));
+            } else if (sr.truncatedByLimit) {
+                metaParts.append(req.filesOnly
+                                     ? QStringLiteral("truncated — narrow path/query/file_glob")
+                                     : QStringLiteral("truncated — use files_only:true or narrow path/file_glob"));
+            }
+
+            const QString header = req.filesOnly
+                                       ? QStringLiteral("MATCHING FILES: %1%2 [%3]")
+                                             .arg(sr.formattedLines.size())
+                                             .arg(modeTag, metaParts.join(QStringLiteral(" | ")))
+                                       : QStringLiteral("TEXT MATCHES: %1%2 in %3 file(s) [%4]")
+                                             .arg(sr.formattedLines.size())
+                                             .arg(modeTag)
+                                             .arg(sr.matchedFileCount)
+                                             .arg(metaParts.join(QStringLiteral(" | ")));
+
+            result.success = true;
+            result.content = sr.formattedLines.isEmpty()
+                                 ? header
+                                 : (header + QLatin1Char('\n') + sr.formattedLines.join(QLatin1Char('\n')));
+
+            if (sr.formattedLines.isEmpty()) {
+                if (!sr.regexParseError.isEmpty()) {
+                    result.content += QStringLiteral(
+                                          "\nNOTE: query looked like a regular expression but failed to parse (%1). "
+                                          "Fix the regex syntax or pass \"regex\":false for a literal substring search.")
+                                          .arg(sr.regexParseError);
+                } else if (req.hasExplicitRegex && !req.explicitRegex && WorkspaceSearch::looksLikeRegexQuery(req.query)) {
+                    result.content += QStringLiteral(
+                        "\nNOTE: \"regex\":false forced literal substring matching, but the query looks like a regular expression. "
+                        "Omit \"regex\" (auto-detected) or set \"regex\":true.");
+                } else if (req.hasExplicitRegex && !req.explicitRegex && WorkspaceSearch::looksLikeWildcardQuery(req.query)) {
+                    result.content += QStringLiteral(
+                        "\nNOTE: \"regex\":false forced literal substring matching, but the query contains wildcard characters (* or ?). "
+                        "Omit \"regex\" to allow wildcard matching.");
+                }
+            }
+
+            result.data["count"] = sr.formattedLines.size();
+            result.data["matched_files"] = sr.matchedFileCount;
+            result.data["truncated"] = truncated;
+            result.data["truncated_by_timeout"] = sr.truncatedByTimeout;
+            result.data["mode"] = sr.mode;
+            result.data["engine"] = sr.engine;
+            result.data["files_only"] = req.filesOnly;
         }
-        result.data["count"] = matches.size();
-        result.data["truncated"] = truncated;
-        result.data["mode"] = modeName;
+
         if (self) {
             QMetaObject::invokeMethod(self, [self, policyGen, requestId, result]() {
                 if (self && self->m_policyGeneration == policyGen) {
+                    self->m_activeSearchCancelFlag.reset();
                     emit self->toolFinished(requestId, result);
                 }
             }, Qt::QueuedConnection);

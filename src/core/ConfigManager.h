@@ -166,6 +166,9 @@ public:
     QString promptTemplate(const QString& actionKey) const;
     QString promptTemplate(const QString& actionKey, ProjectMode projectMode) const;
     static QString promptKeyForProjectMode(const QString& actionKey, ProjectMode projectMode);
+    static bool isTextDocumentFile(const QString& filePath);
+    static QString fileSummaryPromptKey(const QString& filePath, ProjectMode projectMode);
+    QString fileSummaryPromptTemplate(const QString& filePath, ProjectMode projectMode) const;
     static QJsonObject defaultPromptTemplates();
     static QString defaultPromptTemplate(const QString& actionKey);
 

@@ -428,7 +428,7 @@ void MainWindow::rebuildSingleFileSummary(const QString& filePath,
     const QString ownerSub = m_projectMgr->owningProjectRelPathForFile(relPath);
     const ContextPreparation base = ContextBroker::prepare(
         m_projectMgr->buildInheritedInstructionContext(ownerSub), {},
-        ConfigManager::instance().promptTemplate("FileSummary", m_projectMgr->projectMode()),
+        ConfigManager::instance().fileSummaryPromptTemplate(filePath, m_projectMgr->projectMode()),
         ctxWindow, maxTokens);
     if (!base.fits) {
         QMessageBox::warning(this, QStringLiteral("Summary Context"), base.error);
@@ -508,7 +508,7 @@ int MainWindow::enqueueBatchFilesWithProgress(const QStringList& files,
         const QString ownerSub = m_projectMgr->owningProjectRelPathForFile(relPath);
         const ContextPreparation base = ContextBroker::prepare(
             m_projectMgr->buildInheritedInstructionContext(ownerSub), {},
-            ConfigManager::instance().promptTemplate("FileSummary", m_projectMgr->projectMode()),
+            ConfigManager::instance().fileSummaryPromptTemplate(largestPath, m_projectMgr->projectMode()),
             ctxWindow, maxTokens);
         if (!base.fits) {
             QMessageBox::warning(this, titlePrefix, base.error);
@@ -1545,7 +1545,8 @@ ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString&
                                                                   bool appendProjectPromptTemplate,
                                                                   bool allowFollowUp,
                                                                   bool allowAgentFollowUp,
-                                                                  const QString& agentScope) {
+                                                                  const QString& agentScope,
+                                                                  const QString& continueTaskLabel) {
     auto* resWin = new ProjectPromptResultDialog(
         promptTitle, m_projectMgr->projectRootPath(), taskId, systemPrompt, userPrompt, this, allowFollowUp);
     resWin->setAgentFollowUpEnabled(allowAgentFollowUp && m_projectMgr && m_projectMgr->hasOpenProject());
@@ -1569,11 +1570,11 @@ ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString&
                 onAgentStart(rawMarkdown, {}, {}, agentScope, {});
             });
     connect(resWin, &ProjectPromptResultDialog::continueRequestTriggered, this,
-            [this, appendProjectPromptTemplate](ProjectPromptResultDialog* dlgPtr,
-                                                const QString& sysP,
-                                                const QVector<AiChatMessage>& history,
-                                                const QString& followUpUserPrompt,
-                                                bool seamlessAppend) {
+            [this, appendProjectPromptTemplate, continueTaskLabel](ProjectPromptResultDialog* dlgPtr,
+                                                                   const QString& sysP,
+                                                                   const QVector<AiChatMessage>& history,
+                                                                   const QString& followUpUserPrompt,
+                                                                   bool seamlessAppend) {
                 if (!dlgPtr) return;
                 const auto& aiCfg = ConfigManager::instance().aiConfig();
                 const QString mdSuffix = appendProjectPromptTemplate
@@ -1586,11 +1587,13 @@ ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString&
                 AiTask contTask;
                 contTask.priority = TaskPriority::High_UserAction;
                 contTask.targetType = TaskTargetType::ProjectCustomPrompt;
-                contTask.filePath = appendProjectPromptTemplate
-                                        ? (m_projectMgr->projectMode() == ProjectMode::Documents
-                                               ? QStringLiteral("[Document Collection Custom Prompt — Continue]")
-                                               : QStringLiteral("[Project Custom Prompt — Continue]"))
-                                        : QStringLiteral("[Git Review — Continue]");
+                contTask.filePath = !continueTaskLabel.isEmpty()
+                                        ? continueTaskLabel
+                                        : (appendProjectPromptTemplate
+                                               ? (m_projectMgr->projectMode() == ProjectMode::Documents
+                                                      ? QStringLiteral("[Document Collection Custom Prompt — Continue]")
+                                                      : QStringLiteral("[Project Custom Prompt — Continue]"))
+                                               : QStringLiteral("[Git Review — Continue]"));
                 contTask.llmModel = aiCfg.llmIdentifier();
                 contTask.maxOutputTokens = aiCfg.maxOutputCodeTokens;
                 contTask.contextWindow = aiCfg.contextWindow;
@@ -1640,7 +1643,9 @@ ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString&
             });
     connect(resWin, &ProjectPromptResultDialog::fileSavedToDisk, this, [this](const QString& savedPath) {
         if (auto* ed = m_tabWidget->findEditorByPath(savedPath)) ed->loadFile(savedPath);
-        m_projectMgr->reconcileProjectStructure();
+        if (m_projectMgr && m_projectMgr->hasOpenProject()) {
+            m_projectMgr->reconcileProjectStructure();
+        }
         statusBar()->showMessage("Saved: " + QDir::toNativeSeparators(savedPath), 4000);
     });
 
@@ -1666,6 +1671,71 @@ void MainWindow::onEditorAiAction(CodeEditor* editor,
         if (!sysCtx.isEmpty()) sysCtx += "\n\n";
         sysCtx += skillsContext;
     }
+
+    if (action == AiEditAction::CustomPromptToWindow) {
+        const QString mdSuffix = ConfigManager::instance().promptTemplate(
+            QStringLiteral("ProjectCustomPrompt"), m_projectMgr->projectMode());
+        const bool hasSelection = editor->textCursor().hasSelection();
+        const QString docLabel = (!editor->filePath().isEmpty() && m_projectMgr->hasOpenProject())
+                                     ? m_projectMgr->toRelativePath(editor->filePath())
+                                     : editor->displayName();
+
+        QString fullUserPrompt = customInstruction;
+        if (!mdSuffix.trimmed().isEmpty()) {
+            fullUserPrompt += QStringLiteral("\n\n") + mdSuffix.trimmed();
+        }
+        if (!selectedText.trimmed().isEmpty()) {
+            const QString scopeLabel = hasSelection
+                                           ? QStringLiteral("Selected fragment from %1:").arg(docLabel)
+                                           : QStringLiteral("Document (%1):").arg(docLabel);
+            fullUserPrompt += QStringLiteral("\n\n%1\n\n%2").arg(scopeLabel, selectedText);
+        }
+
+        const auto& cfg = ConfigManager::instance().aiConfig();
+        int maxTokens = cfg.maxOutputCodeTokens;
+        int ctxWindow = cfg.contextWindow;
+        const int promptTokens = ContextBroker::estimateMessagesTokens(sysCtx, {}, fullUserPrompt);
+        const int minRecOutput = qMax(2048, qMin(8192, promptTokens / 3));
+
+        if (!verifyAndAdjustContextLimits(QStringLiteral("Document Custom Prompt (Window)"),
+                                          sysCtx,
+                                          fullUserPrompt,
+                                          minRecOutput,
+                                          false,
+                                          maxTokens,
+                                          ctxWindow)) {
+            return;
+        }
+
+        AiTask task;
+        task.priority = TaskPriority::High_UserAction;
+        task.targetType = TaskTargetType::ProjectCustomPrompt;
+        task.filePath = QStringLiteral("[Document Custom Prompt: %1]").arg(docLabel);
+        task.llmModel = cfg.llmIdentifier();
+        task.maxOutputTokens = maxTokens;
+        task.contextWindow = ctxWindow;
+        task.systemPrompt = sysCtx;
+        task.userPrompt = fullUserPrompt;
+        task.stream = true;
+
+        const QString taskId = m_taskQueue->enqueueTask(task);
+        const QString continueLabel = QStringLiteral("[Document Custom Prompt: %1 — Continue]").arg(docLabel);
+        auto* resWin = presentProjectPromptResult(
+            customInstruction,
+            taskId,
+            sysCtx,
+            fullUserPrompt,
+            true,
+            true,
+            false,
+            {},
+            continueLabel);
+        QString shortPrompt = customInstruction.simplified().left(70);
+        if (customInstruction.simplified().length() > 70) shortPrompt += QStringLiteral("...");
+        resWin->setWindowTitle(QStringLiteral("AI Document Custom Prompt (%1) — %2").arg(docLabel, shortPrompt));
+        return;
+    }
+
     QString customSuffix = ConfigManager::instance().promptTemplate("CustomPrompt", m_projectMgr->projectMode());
     QString instruction = (action == AiEditAction::CustomPrompt)
                               ? (customSuffix.isEmpty() ? customInstruction : (customInstruction + "\n" + customSuffix))

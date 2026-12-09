@@ -14,7 +14,8 @@ class LexicalHighlighter;
 
 enum class AiEditAction {
     ExplainCode, RefactorCode, FindBugs, OptimizePerformance,
-    AddDocumentation, GenerateUnitTests, CompleteCode, CustomPrompt
+    AddDocumentation, GenerateUnitTests, CompleteCode, CustomPrompt,
+    CustomPromptToWindow
 };
 
 QString aiEditActionKey(AiEditAction action);
@@ -97,6 +98,7 @@ private:
     ColorScheme m_scheme;
     ProjectMode m_projectMode = ProjectMode::Code;
     QVector<SkillDefinition> m_availableSkills;
+    bool m_customPromptOutputToWindow = false;
 
     QWidget* m_busyBanner = nullptr;
     QLabel* m_busyLabel = nullptr;

@@ -5,16 +5,13 @@
 #include "../core/ConfigManager.h"
 #include "../core/ProjectManager.h"
 #include "../ai/ContextBroker.h"
-#include <QCryptographicHash>
 #include <QDir>
-#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonParseError>
 #include <QMap>
 #include <QRegularExpression>
-#include <QSaveFile>
 #include <QSet>
 #include <QTimer>
 #include <QUuid>
@@ -27,16 +24,6 @@ struct ExtractedJsonAction {
     bool repaired = false;
     QJsonObject object;
     QString parseError;
-};
-
-struct ParsedSessionData {
-    AgentSessionSummary summary;
-    QString activeFileRel;
-    int maxChangedFiles = 0;
-    QString systemPrompt;
-    QString finalAnswer;
-    QJsonArray changedFiles;
-    QVector<AgentEvent> events;
 };
 
 QString cleanRelativePathOrEmpty(const QString& rawPath) {
@@ -68,181 +55,177 @@ bool pathInsideRoot(const QString& path, const QString& root) {
            cleanPath.startsWith(cleanRoot + QLatin1Char('/'), Qt::CaseInsensitive);
 }
 
-QString extractGoalPreview(const QString& fullGoal, int maxChars = 140) {
-    QString text = fullGoal.trimmed();
-    const QString marker = QStringLiteral("PRIMARY GOAL:");
-    const int idx = text.indexOf(marker);
-    if (idx >= 0) {
-        QString after = text.mid(idx + marker.size()).trimmed();
-        static const QRegularExpression nextSectionRx(
-            QStringLiteral(R"(\n\s*(?:WORKFLOW|EXPECTED RESULT / BEHAVIOR|ACTUAL RESULT / SYMPTOMS|ACCEPTANCE CRITERIA|USER CONSTRAINTS|ACCESS MODE|AUTHORIZED (?:READ )?SCOPE|TARGET FILE TO PATCH):)"));
-        const QRegularExpressionMatch match = nextSectionRx.match(after);
-        if (match.hasMatch()) {
-            after = after.left(match.capturedStart()).trimmed();
-        }
-        if (!after.isEmpty()) text = after;
-    }
-    text = text.simplified();
-    if (text.size() > maxChars) {
-        text = text.left(qMax(1, maxChars - 3)).trimmed() + QStringLiteral("...");
-    }
-    return text;
+bool isHexDigit(QChar ch) {
+    return (ch >= QLatin1Char('0') && ch <= QLatin1Char('9')) ||
+           (ch >= QLatin1Char('a') && ch <= QLatin1Char('f')) ||
+           (ch >= QLatin1Char('A') && ch <= QLatin1Char('F'));
 }
 
-bool parseSessionSummaryObject(const QJsonObject& root,
-                               const QFileInfo& info,
-                               const QString& currentProjectRoot,
-                               AgentSessionSummary* outSummary) {
-    if (!outSummary || root.value(QStringLiteral("version")).toInt() != 1) return false;
-    if (QDir::cleanPath(root.value(QStringLiteral("project_root")).toString())
-            .compare(QDir::cleanPath(currentProjectRoot), Qt::CaseInsensitive) != 0) {
-        return false;
-    }
+QString repairCorruptedLatexSegment(QString s, bool insideMath) {
+    if (s.isEmpty()) return s;
+    const bool hasTab = s.contains(QLatin1Char('\t'));
+    const bool hasCr = s.contains(QLatin1Char('\r'));
+    const bool hasFf = s.contains(QLatin1Char('\f'));
+    const bool hasBs = s.contains(QChar('\x08'));
+    if (!hasTab && !hasCr && !hasFf && !hasBs) return s;
 
-    const QString sessionId = root.value(QStringLiteral("session_id")).toString();
-    const QString goal = root.value(QStringLiteral("goal")).toString();
-    if (sessionId.isEmpty() || goal.isEmpty()) return false;
+    auto restoreEscaped = [&](const QRegularExpression& rx, QChar leadChar) {
+        int pos = 0;
+        while (true) {
+            const auto m = rx.match(s, pos);
+            if (!m.hasMatch()) break;
+            const QString repl = QStringLiteral("\\") + leadChar + m.captured(1);
+            s.replace(m.capturedStart(), m.capturedLength(), repl);
+            pos = m.capturedStart() + repl.length();
+        }
+    };
 
-    AgentSessionSummary summary;
-    summary.sessionId = sessionId;
-    summary.filePath = info.absoluteFilePath();
-    summary.taskType = root.value(QStringLiteral("task_type")).toString(QStringLiteral("explore"));
-    summary.goal = goal;
-    summary.goalPreview = extractGoalPreview(goal);
-    summary.status = root.value(QStringLiteral("status")).toString(QStringLiteral("idle"));
-    summary.scope = cleanRelativePathOrEmpty(root.value(QStringLiteral("scope")).toString());
-    summary.accessMode = root.contains(QStringLiteral("access_mode"))
-                             ? static_cast<AgentTaskAccessMode>(
-                                   qBound(0, root.value(QStringLiteral("access_mode")).toInt(), 3))
-                             : AgentTaskAccessMode::EditWithDiffApproval;
-    summary.targetFile = (summary.accessMode == AgentTaskAccessMode::EditTargetFile)
-                             ? cleanRelativePathOrEmpty(root.value(QStringLiteral("target_file")).toString())
-                             : QString();
-    summary.step = root.value(QStringLiteral("step")).toInt();
-    summary.maxSteps = qBound(1, root.value(QStringLiteral("max_steps")).toInt(24), 100);
-    summary.changedFilesCount = root.value(QStringLiteral("changed_files")).toArray().size();
-    summary.hasFinalAnswer = !root.value(QStringLiteral("final_answer")).toString().trimmed().isEmpty();
-    summary.isResumable = (summary.status != QStringLiteral("completed"));
-    summary.createdAt = QDateTime::fromString(
-                            root.value(QStringLiteral("created_at")).toString(), Qt::ISODate).toUTC();
-    summary.updatedAt = QDateTime::fromString(
-                            root.value(QStringLiteral("updated_at")).toString(), Qt::ISODate).toUTC();
-    if (!summary.updatedAt.isValid()) summary.updatedAt = info.lastModified().toUTC();
-    if (!summary.createdAt.isValid()) summary.createdAt = summary.updatedAt;
-
-    *outSummary = std::move(summary);
-    return true;
-}
-
-bool parseSessionFile(const QString& filePath,
-                      const QString& currentProjectRoot,
-                      ParsedSessionData* outData) {
-    if (!outData || filePath.isEmpty()) return false;
-    QFileInfo info(filePath);
-    QFile file(filePath);
-    if (!file.open(QIODevice::ReadOnly)) return false;
-
-    const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
-    ParsedSessionData parsed;
-    if (!parseSessionSummaryObject(root, info, currentProjectRoot, &parsed.summary)) {
-        return false;
-    }
-
-    parsed.activeFileRel = cleanRelativePathOrEmpty(root.value(QStringLiteral("active_file")).toString());
-    if (parsed.summary.accessMode == AgentTaskAccessMode::EditTargetFile) {
-        parsed.maxChangedFiles = 1;
-    } else if (root.contains(QStringLiteral("max_changed_files"))) {
-        parsed.maxChangedFiles = qBound(0, root.value(QStringLiteral("max_changed_files")).toInt(), 100);
-    } else {
-        parsed.maxChangedFiles = (parsed.summary.accessMode == AgentTaskAccessMode::EditWithDiffApproval) ? 100 : 0;
-    }
-    parsed.systemPrompt = root.value(QStringLiteral("system_prompt")).toString();
-    parsed.finalAnswer = root.value(QStringLiteral("final_answer")).toString();
-    parsed.changedFiles = root.value(QStringLiteral("changed_files")).toArray();
-
-    const QJsonArray eventsArr = root.value(QStringLiteral("events")).toArray();
-    parsed.events.reserve(eventsArr.size());
-    for (const auto& value : eventsArr) {
-        const QJsonObject object = value.toObject();
-        AgentEvent event;
-        event.step = object.value(QStringLiteral("step")).toInt();
-        event.action = object.value(QStringLiteral("action")).toString();
-        event.arguments = object.value(QStringLiteral("arguments")).toObject();
-        event.result = object.value(QStringLiteral("result")).toString();
-        event.success = object.value(QStringLiteral("success")).toBool();
-        event.timestamp = QDateTime::fromString(object.value(QStringLiteral("timestamp")).toString(), Qt::ISODate);
-        event.thought = object.value(QStringLiteral("thought")).toString();
-        parsed.events.append(std::move(event));
-    }
-
-    *outData = std::move(parsed);
-    return true;
-}
-
-QString formatSessionDisplayState(const QString& sessionId,
-                                  const QString& sessionFilePath,
-                                  const QString& goal,
-                                  const QString& status,
-                                  const QString& finalAnswer,
-                                  const QString& scope,
-                                  const QString& targetFile,
-                                  int step,
-                                  int maxSteps,
-                                  const QJsonArray& changedFiles,
-                                  const QVector<AgentEvent>& events) {
-    if (sessionId.isEmpty()) return QStringLiteral("No agent session.");
-    QStringList lines;
-    if (!finalAnswer.isEmpty()) {
-        lines.append(QStringLiteral("RESULT\n") + finalAnswer);
-    } else {
-        lines.append(QString("Agent is %1 at step %2 of %3.\n\nGoal:\n%4")
-                         .arg(status)
-                         .arg(step)
-                         .arg(maxSteps)
-                         .arg(goal));
-    }
-    if (!changedFiles.isEmpty()) {
-        lines.append(QStringLiteral("Changed unsaved files (review and save the editor tabs):"));
-        for (const auto& value : changedFiles) {
-            lines.append(QStringLiteral("- ") + value.toObject().value(QStringLiteral("path")).toString());
+    if (insideMath) {
+        if (hasTab) {
+            static const QRegularExpression rxTabMath(
+                R"rx(\t((?:ext(?:rm|sf|bf|it|tt|normal|color|style)?|imes|heta|au|o|op|riangle(?:q)?|an(?:h)?|frac|binom|ilde|herefore|iny|hickapprox|hicksim)(?![A-Za-z])))rx");
+            restoreEscaped(rxTabMath, QLatin1Char('t'));
+        }
+        if (hasFf) {
+            static const QRegularExpression rxFfMath(
+                R"rx(\f((?:rac|orall|lat|rown)(?![A-Za-z])))rx");
+            restoreEscaped(rxFfMath, QLatin1Char('f'));
+        }
+        if (hasBs) {
+            static const QRegularExpression rxBsMath(
+                R"rx(\x08((?:egin|eta|ar|ig(?:l|r|g(?:l|r)?|cup|cap|sqcup|oplus|otimes|odot|vee|wedge)?|inom|ot|ullet|oxed|oldsymbol|m|ackslash|cancel|mod|reve|owtie)(?![A-Za-z])))rx");
+            restoreEscaped(rxBsMath, QLatin1Char('b'));
+        }
+        if (hasCr) {
+            static const QRegularExpression rxCrMath(
+                R"rx(\r((?:ight(?:arrow|leftharpoons|harpoonup|harpoondown)?|ho|angle|ceil|floor|m)(?![A-Za-z])))rx");
+            restoreEscaped(rxCrMath, QLatin1Char('r'));
         }
     } else {
-        lines.append(QStringLiteral("Changed files: none."));
-    }
-
-    QString details = QString("SESSION DETAILS\nStatus: %1 | Step: %2/%3")
-                          .arg(status)
-                          .arg(step)
-                          .arg(maxSteps);
-    if (!scope.isEmpty()) {
-        details += QString("\nScope: %1").arg(scope);
-    }
-    if (!targetFile.isEmpty()) {
-        details += QString("\nTarget file: %1").arg(targetFile);
-    }
-    details += QString("\nSession: %1\nJournal: %2").arg(sessionId, sessionFilePath);
-    lines.append(details);
-
-    if (!events.isEmpty()) {
-        lines.append(QStringLiteral("Recent activity:"));
-        const int first = qMax(0, events.size() - 12);
-        for (int i = first; i < events.size(); ++i) {
-            const auto& event = events[i];
-            const QString mark = event.success
-                                     ? QString::fromUtf8("\xE2\x9C\x93")  // ✓
-                                     : (event.action == QStringLiteral("loop_warning")
-                                            ? QString::fromUtf8("\xE2\x9A\xA0")  // ⚠
-                                            : QString::fromUtf8("\xE2\x9C\x97")); // ✗
-            lines.append(QString("%1. %2 %3 %4 -> %5\n%6")
-                             .arg(event.step)
-                             .arg(mark,
-                                  event.action,
-                                  event.success ? QStringLiteral("ok") : QStringLiteral("error"),
-                                  AgentContextBuilder::compactActionArguments(event.arguments),
-                                  AgentContextBuilder::clip(event.result, 500)));
+        if (hasTab) {
+            static const QRegularExpression rxTabText(
+                R"rx(\t((?:imes(?![A-Za-z])|ext(?:rm|sf|bf|it|tt|normal)?(?=\s*\{))))rx");
+            restoreEscaped(rxTabText, QLatin1Char('t'));
+        }
+        if (hasFf) {
+            static const QRegularExpression rxFfText(
+                R"rx(\f((?:rac(?=\s*\{)|orall(?![A-Za-z]))))rx");
+            restoreEscaped(rxFfText, QLatin1Char('f'));
+        }
+        if (hasBs) {
+            static const QRegularExpression rxBsText(
+                R"rx(\x08((?:egin(?=\s*\{)|eta(?![A-Za-z])|ullet(?![A-Za-z]))))rx");
+            restoreEscaped(rxBsText, QLatin1Char('b'));
+        }
+        if (hasCr) {
+            static const QRegularExpression rxCrText(
+                R"rx(\r((?:ightarrow(?![A-Za-z])|ightleftharpoons(?![A-Za-z])|ho(?![A-Za-z]))))rx");
+            restoreEscaped(rxCrText, QLatin1Char('r'));
         }
     }
-    return lines.join(QStringLiteral("\n\n"));
+    return s;
+}
+
+QString repairCorruptedLatexInInlineLine(const QString& line) {
+    if (!line.contains(QLatin1Char('\t')) && !line.contains(QLatin1Char('\f')) &&
+        !line.contains(QChar('\x08')) && !line.contains(QLatin1Char('\r'))) {
+        return line;
+    }
+
+    // Protect inline code spans `...`
+    QStringList codeSpans;
+    QString work;
+    work.reserve(line.size());
+    int i = 0;
+    while (i < line.size()) {
+        if (line[i] == QLatin1Char('`')) {
+            const int end = line.indexOf(QLatin1Char('`'), i + 1);
+            if (end > i) {
+                codeSpans.append(line.mid(i, end - i + 1));
+                work += QStringLiteral("\x01CODE%1\x01").arg(codeSpans.size() - 1);
+                i = end + 1;
+                continue;
+            }
+        }
+        work += line[i];
+        ++i;
+    }
+
+    auto repairDelimited = [&](const QRegularExpression& rx) {
+        int pos = 0;
+        while (true) {
+            const auto m = rx.match(work, pos);
+            if (!m.hasMatch()) break;
+            const QString repaired = repairCorruptedLatexSegment(m.captured(0), true);
+            work.replace(m.capturedStart(), m.capturedLength(), repaired);
+            pos = m.capturedStart() + repaired.size();
+        }
+    };
+
+    static const QRegularExpression rxDisplayInline(R"rx(\$\$[^\$\n]+?\$\$)rx");
+    static const QRegularExpression rxBracketMath(R"rx(\\\[.+?\\\])rx");
+    static const QRegularExpression rxParenMath(R"rx(\\\(.+?\\\))rx");
+    static const QRegularExpression rxSingleDollar(R"rx((?<!\\)\$[^\$\n]+?(?<!\\)\$)rx");
+
+    repairDelimited(rxDisplayInline);
+    repairDelimited(rxBracketMath);
+    repairDelimited(rxParenMath);
+    repairDelimited(rxSingleDollar);
+
+    work = repairCorruptedLatexSegment(work, false);
+
+    for (int idx = 0; idx < codeSpans.size(); ++idx) {
+        work.replace(QStringLiteral("\x01CODE%1\x01").arg(idx), codeSpans[idx]);
+    }
+    return work;
+}
+
+QString repairCorruptedLatexInMarkdown(const QString& text) {
+    if (text.isEmpty()) return text;
+    if (!text.contains(QLatin1Char('\t')) && !text.contains(QLatin1Char('\f')) &&
+        !text.contains(QChar('\x08')) && !text.contains(QLatin1Char('\r'))) {
+        return text;
+    }
+
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    QStringList out;
+    out.reserve(lines.size());
+    bool inCodeBlock = false;
+    bool inMathBlock = false;
+    QString mathCloseTok;
+
+    for (const QString& line : lines) {
+        const QString trimmed = line.trimmed();
+        if (trimmed.startsWith(QStringLiteral("```"))) {
+            inCodeBlock = !inCodeBlock;
+            out.append(line);
+            continue;
+        }
+        if (inCodeBlock) {
+            out.append(line);
+            continue;
+        }
+        if (!inMathBlock && (trimmed.startsWith(QStringLiteral("$$")) || trimmed.startsWith(QStringLiteral("\\[")))) {
+            const QString openTok = trimmed.startsWith(QStringLiteral("$$")) ? QStringLiteral("$$") : QStringLiteral("\\[");
+            const QString closeTok = trimmed.startsWith(QStringLiteral("$$")) ? QStringLiteral("$$") : QStringLiteral("\\]");
+            out.append(repairCorruptedLatexSegment(line, true));
+            if (!(trimmed.size() > openTok.size() && trimmed.endsWith(closeTok))) {
+                inMathBlock = true;
+                mathCloseTok = closeTok;
+            }
+            continue;
+        }
+        if (inMathBlock) {
+            out.append(repairCorruptedLatexSegment(line, true));
+            if (trimmed.endsWith(mathCloseTok)) {
+                inMathBlock = false;
+                mathCloseTok.clear();
+            }
+            continue;
+        }
+        out.append(repairCorruptedLatexInInlineLine(line));
+    }
+    return out.join(QLatin1Char('\n'));
 }
 
 QSet<QString> significantWords(const QString& text) {
@@ -316,7 +299,8 @@ QStringList findBalancedObjects(const QString& text, int scanFrom, bool* outHasU
 }
 
 QString repairJsonCandidate(const QString& candidate) {
-    // Pass 1: escape raw control characters (\n, \r, \t, < 0x20) inside string literals
+    // Pass 1: escape raw control characters (\n, \r, \t, < 0x20) and invalid backslash escapes
+    // (such as unescaped LaTeX \alpha, \sqrt, \left, \[ or regex \s, \d) inside string literals
     QString step1;
     step1.reserve(candidate.size() + 32);
     bool inString = false;
@@ -328,8 +312,25 @@ QString repairJsonCandidate(const QString& candidate) {
                 step1.append(ch);
                 escaped = false;
             } else if (ch == QLatin1Char('\\')) {
-                step1.append(ch);
-                escaped = true;
+                if (i + 1 < candidate.size()) {
+                    const QChar next = candidate[i + 1];
+                    const bool validSimple = (next == QLatin1Char('"') || next == QLatin1Char('\\') ||
+                                              next == QLatin1Char('/') || next == QLatin1Char('b') ||
+                                              next == QLatin1Char('f') || next == QLatin1Char('n') ||
+                                              next == QLatin1Char('r') || next == QLatin1Char('t'));
+                    const bool validUnicode = (next == QLatin1Char('u') && i + 5 < candidate.size() &&
+                                               isHexDigit(candidate[i + 2]) && isHexDigit(candidate[i + 3]) &&
+                                               isHexDigit(candidate[i + 4]) && isHexDigit(candidate[i + 5]));
+                    if (validSimple || validUnicode) {
+                        step1.append(ch);
+                        escaped = true;
+                    } else {
+                        step1.append(QStringLiteral("\\\\"));
+                    }
+                } else {
+                    step1.append(ch);
+                    escaped = true;
+                }
             } else if (ch == QLatin1Char('"')) {
                 step1.append(ch);
                 inString = false;
@@ -487,11 +488,11 @@ ExtractedJsonAction extractActionJson(const QString& rawResponse) {
 
 bool tryNormalizeFlatArguments(const QString& action, const QJsonObject& root, QJsonObject* outArgs) {
     static const QMap<QString, QStringList> kKnownKeys{
-        {QStringLiteral("search_files"), {QStringLiteral("query"), QStringLiteral("path"), QStringLiteral("limit")}},
-        {QStringLiteral("search_text"), {QStringLiteral("query"), QStringLiteral("path"), QStringLiteral("case_sensitive"), QStringLiteral("regex"), QStringLiteral("limit")}},
+        {QStringLiteral("search_files"), {QStringLiteral("query"), QStringLiteral("path"), QStringLiteral("dirs_only"), QStringLiteral("max_depth"), QStringLiteral("limit")}},
+        {QStringLiteral("search_text"), {QStringLiteral("query"), QStringLiteral("path"), QStringLiteral("file_glob"), QStringLiteral("files_only"), QStringLiteral("max_matches_per_file"), QStringLiteral("case_sensitive"), QStringLiteral("regex"), QStringLiteral("limit")}},
         {QStringLiteral("outline_file"), {QStringLiteral("path")}},
         {QStringLiteral("read_file"), {QStringLiteral("path"), QStringLiteral("start_line"), QStringLiteral("end_line")}},
-        {QStringLiteral("apply_patch"), {QStringLiteral("path"), QStringLiteral("expected_sha256"), QStringLiteral("old_text"), QStringLiteral("new_text"), QStringLiteral("start_line")}}
+        {QStringLiteral("apply_patch"), {QStringLiteral("path"), QStringLiteral("expected_sha256"), QStringLiteral("old_text"), QStringLiteral("new_text"), QStringLiteral("start_line"), QStringLiteral("position")}}
     };
     const QStringList keys = kKnownKeys.value(action);
     if (keys.isEmpty()) return false;
@@ -513,10 +514,10 @@ bool tryNormalizeFlatArguments(const QString& action, const QJsonObject& root, Q
 
 QString exampleSchemaForAction(const QString& action) {
     if (action == QStringLiteral("search_files")) {
-        return QStringLiteral("{\"thought\":\"...\",\"action\":\"search_files\",\"arguments\":{\"query\":\"optional\",\"path\":\"optional\",\"limit\":50}}");
+        return QStringLiteral("{\"thought\":\"...\",\"action\":\"search_files\",\"arguments\":{\"query\":\"optional\",\"path\":\"optional\",\"dirs_only\":false,\"limit\":50}}");
     }
     if (action == QStringLiteral("search_text")) {
-        return QStringLiteral("{\"thought\":\"...\",\"action\":\"search_text\",\"arguments\":{\"query\":\"text, * wildcard, or regex\",\"path\":\"optional\",\"case_sensitive\":false,\"limit\":80}}");
+        return QStringLiteral("{\"thought\":\"...\",\"action\":\"search_text\",\"arguments\":{\"query\":\"text, * wildcard, or regex\",\"path\":\"optional\",\"file_glob\":\"optional e.g. *.cpp,*.h\",\"files_only\":false,\"max_matches_per_file\":5,\"case_sensitive\":false,\"limit\":80}}");
     }
     if (action == QStringLiteral("outline_file")) {
         return QStringLiteral("{\"thought\":\"...\",\"action\":\"outline_file\",\"arguments\":{\"path\":\"src/main.cpp\"}}");
@@ -969,49 +970,6 @@ void AgentSession::rebuildTrackingFromEvents() {
     }
 }
 
-void AgentSession::resetIdleState() {
-    m_running = false;
-    m_invalidResponses = 0;
-    m_loopWarnings = 0;
-    m_lastHypothesisResetEventIndex = 0;
-    m_forcePatchOrFinalStep = false;
-    m_forcePatchOrFinalReason.clear();
-    m_forceFinalStep = false;
-    m_finalStepRetryUsed = false;
-    m_forceFinalReason.clear();
-    m_jsonContinuationAttempted = false;
-    m_currentTaskId.clear();
-    m_pendingToolRequestId.clear();
-    m_pendingAction.clear();
-    m_pendingArguments = QJsonObject();
-    m_pendingThought.clear();
-    m_recentActions.clear();
-    m_readCoverage.clear();
-    m_knownFileSha256.clear();
-    m_patchRecoveryRereadAllowed.clear();
-    m_lastVisibleReadRanges.clear();
-    m_lastClippedReadLine.clear();
-
-    m_sessionId.clear();
-    m_sessionFilePath.clear();
-    m_goal.clear();
-    m_activeFileRel.clear();
-    m_taskType = QStringLiteral("explore");
-    m_scope.clear();
-    m_targetFile.clear();
-    m_accessMode = AgentTaskAccessMode::ReadOnly;
-    m_maxChangedFiles = 0;
-    m_systemPrompt.clear();
-    m_status = QStringLiteral("idle");
-    m_finalAnswer.clear();
-    m_step = 0;
-    m_maxSteps = 24;
-    m_createdAt = QDateTime();
-    m_updatedAt = QDateTime();
-    m_events.clear();
-    m_changedFiles = QJsonArray();
-}
-
 QString AgentSession::buildWorkspaceFilesSection() const {
     if (!m_projectManager || !m_projectManager->hasOpenProject()) return {};
 
@@ -1042,23 +1000,126 @@ QString AgentSession::buildWorkspaceFilesSection() const {
         const int maxChars = (ctxWindow >= 16384) ? 3600 : ((ctxWindow >= 8192) ? 1800 : 900);
         const int maxFiles = (ctxWindow >= 16384) ? 120 : ((ctxWindow >= 8192) ? 60 : 30);
 
-        QStringList listed;
-        int usedChars = 0;
-        int omitted = 0;
-        for (int i = 0; i < inScope.size(); ++i) {
-            const QString& rel = inScope[i];
-            if (listed.size() >= maxFiles || usedChars + rel.size() + 1 > maxChars) {
-                omitted = inScope.size() - i;
-                break;
+        bool fitsAsFlatList = (inScope.size() <= maxFiles);
+        if (fitsAsFlatList) {
+            int totalChars = 0;
+            for (const QString& rel : inScope) {
+                totalChars += static_cast<int>(rel.size()) + 1;
+                if (totalChars > maxChars) {
+                    fitsAsFlatList = false;
+                    break;
+                }
             }
-            listed.append(rel);
-            usedChars += rel.size() + 1;
         }
 
-        section = QStringLiteral("=== WORKSPACE FILES IN SCOPE (USE THESE EXACT PROJECT-RELATIVE PATHS) ===\n") +
-                  listed.join(QLatin1Char('\n'));
-        if (omitted > 0) {
-            section += QStringLiteral("\n... (+%1 more files; use search_files to filter)").arg(omitted);
+        if (fitsAsFlatList) {
+            section = QStringLiteral("=== WORKSPACE FILES IN SCOPE (USE THESE EXACT PROJECT-RELATIVE PATHS) ===\n") +
+                      inScope.join(QLatin1Char('\n'));
+        } else {
+            // Крупный проект: строим компактную карту директорий (1-3 уровня) вместо обрезанных первых N файлов
+            const QString scopePrefix = m_scope.isEmpty() ? QString() : (m_scope + QLatin1Char('/'));
+            QMap<QString, int> depth1Counts;
+            QMap<QString, int> depth2Counts;
+            QMap<QString, int> depth3Counts;
+            QStringList directFiles;
+
+            for (const QString& rel : inScope) {
+                const QString relToScope = m_scope.isEmpty()
+                ? rel
+                : (rel.startsWith(scopePrefix, Qt::CaseInsensitive)
+                       ? rel.mid(scopePrefix.size())
+                       : QString());
+                const int slashIdx = relToScope.lastIndexOf(QLatin1Char('/'));
+                if (slashIdx < 0) {
+                    directFiles.append(rel);
+                    continue;
+                }
+                const QStringList parts = relToScope.left(slashIdx).split(QLatin1Char('/'), Qt::SkipEmptyParts);
+                if (parts.isEmpty()) continue;
+
+                const QString d1 = m_scope.isEmpty() ? parts[0] : (m_scope + QLatin1Char('/') + parts[0]);
+                depth1Counts[d1] += 1;
+                depth2Counts[d1] += 1;
+                depth3Counts[d1] += 1;
+
+                if (parts.size() >= 2) {
+                    const QString d2 = d1 + QLatin1Char('/') + parts[1];
+                    depth2Counts[d2] += 1;
+                    depth3Counts[d2] += 1;
+                    if (parts.size() >= 3) {
+                        const QString d3 = d2 + QLatin1Char('/') + parts[2];
+                        depth3Counts[d3] += 1;
+                    }
+                }
+            }
+
+            const int maxDirEntries = (ctxWindow >= 16384) ? 90 : ((ctxWindow >= 8192) ? 50 : 25);
+            const QMap<QString, int>* chosenMap = &depth1Counts;
+            int shownDepth = 1;
+            if (!depth3Counts.isEmpty() && depth3Counts.size() <= maxDirEntries) {
+                chosenMap = &depth3Counts;
+                shownDepth = 3;
+            } else if (!depth2Counts.isEmpty() && depth2Counts.size() <= maxDirEntries) {
+                chosenMap = &depth2Counts;
+                shownDepth = 2;
+            }
+
+            QVector<QPair<QString, int>> dirRows;
+            dirRows.reserve(chosenMap->size());
+            for (auto it = chosenMap->constBegin(); it != chosenMap->constEnd(); ++it) {
+                dirRows.append({it.key(), it.value()});
+            }
+            if (dirRows.size() > maxDirEntries) {
+                std::sort(dirRows.begin(), dirRows.end(), [](const auto& a, const auto& b) {
+                    if (a.second != b.second) return a.second > b.second;
+                    return a.first.compare(b.first, Qt::CaseInsensitive) < 0;
+                });
+            }
+
+            QStringList lines;
+            int usedChars = 0;
+            int omittedDirs = 0;
+            for (int i = 0; i < dirRows.size(); ++i) {
+                const QString row = QStringLiteral("%1/ (%2 files)").arg(dirRows[i].first).arg(dirRows[i].second);
+                if (lines.size() >= maxDirEntries || usedChars + row.size() + 1 > maxChars - 260) {
+                    omittedDirs = static_cast<int>(dirRows.size()) - i;
+                    break;
+                }
+                lines.append(row);
+                usedChars += static_cast<int>(row.size()) + 1;
+            }
+
+            if (omittedDirs > 0) {
+                lines.append(QStringLiteral("... (+%1 more directories; use search_files with dirs_only:true)").arg(omittedDirs));
+            }
+
+            if (!directFiles.isEmpty()) {
+                const int rootFileCap = qMin(static_cast<int>(directFiles.size()), 12);
+                QStringList rootSample;
+                for (int i = 0; i < rootFileCap; ++i) {
+                    if (usedChars + directFiles[i].size() + 2 > maxChars) break;
+                    rootSample.append(directFiles[i]);
+                    usedChars += static_cast<int>(directFiles[i].size()) + 2;
+                }
+                if (!rootSample.isEmpty()) {
+                    QString rootLine = QStringLiteral("Direct files in scope (%1): %2")
+                    .arg(directFiles.size())
+                        .arg(rootSample.join(QStringLiteral(", ")));
+                    if (rootSample.size() < directFiles.size()) {
+                        rootLine += QStringLiteral(", ...");
+                    }
+                    lines.append(rootLine);
+                }
+            }
+
+            section = QStringLiteral(
+                          "=== WORKSPACE DIRECTORY MAP (LARGE PROJECT: %1 FILES IN SCOPE, DEPTH %2 SHOWN) ===\n"
+                          "%3\n"
+                          "Navigation tip: use search_text with \"files_only\":true (and optional \"file_glob\" or \"path\") to locate matching files across the repository, "
+                          "or search_files with \"dirs_only\":true / \"path\" / \"query\" to explore deeper folders.")
+                          .arg(inScope.size())
+                          .arg(shownDepth)
+                          .arg(lines.join(QLatin1Char('\n')));
         }
     }
 
@@ -1090,8 +1151,8 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
 
     QString actionSchemas = QStringLiteral(
         "Actions and argument schemas:\n"
-        "{\"thought\":\"one short sentence\",\"action\":\"search_files\",\"arguments\":{\"query\":\"optional path substring or * wildcard\",\"path\":\"optional directory\",\"limit\":50}}\n"
-        "{\"thought\":\"one short sentence\",\"action\":\"search_text\",\"arguments\":{\"query\":\"text, * wildcard, or regex (2+ chars)\",\"path\":\"optional file/directory\",\"case_sensitive\":false,\"limit\":80}}\n"
+        "{\"thought\":\"one short sentence\",\"action\":\"search_files\",\"arguments\":{\"query\":\"optional path substring or * wildcard\",\"path\":\"optional directory\",\"dirs_only\":false,\"max_depth\":2,\"limit\":50}}\n"
+        "{\"thought\":\"one short sentence\",\"action\":\"search_text\",\"arguments\":{\"query\":\"text, * wildcard, or regex (2+ chars)\",\"path\":\"optional file/directory\",\"file_glob\":\"optional e.g. *.cpp,*.h\",\"files_only\":false,\"max_matches_per_file\":5,\"case_sensitive\":false,\"limit\":80}}\n"
         "{\"thought\":\"one short sentence\",\"action\":\"outline_file\",\"arguments\":{\"path\":\"src/main.cpp\"}}\n"
         "{\"thought\":\"one short sentence\",\"action\":\"read_file\",\"arguments\":{\"path\":\"src/main.cpp\",\"start_line\":1,\"end_line\":120}}\n");
     if (AgentTaskTemplates::isEditMode(m_accessMode)) {
@@ -1110,7 +1171,7 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         actionSchemas +
         QStringLiteral(
             "Planning strategy (follow in order):\n"
-            "1. LOCATE FIRST: use exact paths from WORKSPACE FILES IN SCOPE (never invent prefixes like src/). Use search_text (automatically supports literal substrings, * / ? wildcards, and regex like a.*b|c — omit \"regex\" unless you specifically need \"regex\":false for literal regex metacharacters) or outline_file on UI strings, signal/slot names, and state fields to pinpoint exact files and line numbers before calling read_file.\n"
+            "1. LOCATE FIRST: use exact paths from WORKSPACE FILES / DIRECTORY MAP (never invent prefixes like src/). Use search_text (automatically supports literal substrings, * / ? wildcards, and regex like a.*b|c — omit \"regex\" unless you specifically need \"regex\":false for literal regex metacharacters) or outline_file on UI strings, signal/slot names, and state fields to pinpoint exact files and line numbers before calling read_file. On large or deeply nested repositories, pass \"files_only\":true (and optional \"file_glob\" like \"*.cpp,*.h\" or narrowed \"path\") to get all matching files first, and use search_files with \"dirs_only\":true to inspect deeper directory trees.\n"
             "2. TARGETED READS: call read_file with focused windows (60-180 lines centered around matched lines; max 400) instead of reading large files sequentially from line 1. If a read result was clipped in the prompt, read only the uncovered lines starting after the last visible line.\n"
             "3. FULL-PATH VERIFICATION: for two-step or state bugs (action A followed by action B), inspect the exact implementation of BOTH actions A and B, and use search_text to find ALL reads, writes, AND resets of shared state variables (search by the raw member variable name, not only getter methods). If source code disproves a hypothesis, discard it immediately instead of repeating it.\n"
             "4. ACT OR REPORT: never re-read lines already visible in recent steps. In edit mode, as soon as you have read the target lines and verified the change, call apply_patch immediately instead of running more speculative searches. Finish with final as soon as the goal is satisfied or explain the concrete blocker.\n"
@@ -1132,6 +1193,7 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
                             "2. Search and read relevant files inside the authorized read scope to gather verified facts and exact project-relative source references.\n"
                             "3. Synthesize the gathered data and apply focused patches ONLY to %1 using apply_patch.\n"
                             "Edit rules: apply_patch requires the current whole-file SHA256 returned by read_file (or KNOWN FILES) and a short unique old_text fragment (3-8 lines; optional \"start_line\" helps disambiguate duplicates). "
+                            "To prepend at the very beginning or append at the very end of a file (or write into an empty file), you may pass \"old_text\":\"\" together with \"position\":\"start\" or \"position\":\"end\". "
                             "Omit read_file display prefixes from both old_text and new_text and preserve the actual source whitespace and newlines. "
                             "If apply_patch fails and returns ACTUAL FILE TEXT, copy directly from ACTUAL FILE TEXT into old_text and retry apply_patch without calling read_file. "
                             "Always set \"path\" to \"%1\". Patching any other file is blocked by the workspace layer. "
@@ -1144,6 +1206,7 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
                             "EDIT ACTION: {\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short 3-8 line exact fragment\",\"new_text\":\"replacement fragment\"}}\n"
                             "Edit rules: read exact source lines before editing. Once you verify the root cause or implementation target in exact source lines, apply the minimal change with apply_patch instead of re-reading or searching the same code. "
                             "apply_patch requires the current whole-file SHA256 returned by read_file (or KNOWN FILES) and a short unique old_text fragment (3-8 lines; optional \"start_line\" helps disambiguate repeated snippets). "
+                            "To prepend at the very beginning or append at the very end of a file (or write into an empty file), you may pass \"old_text\":\"\" together with \"position\":\"start\" or \"position\":\"end\". "
                             "Omit read_file display prefixes from both old_text and new_text and preserve the actual source whitespace and newlines. "
                             "Use the smallest unique contiguous old_text fragment; never resend the whole file or a large function. Split broad refactoring into several small patch actions. "
                             "If apply_patch fails and returns ACTUAL FILE TEXT, copy directly from ACTUAL FILE TEXT into old_text and retry apply_patch instead of calling read_file. "
@@ -1251,400 +1314,6 @@ void AgentSession::start(const AgentTaskRequest& request, const QString& skillsC
     saveSession();
     pruneOldSessions();
     enqueueNextStep();
-}
-
-QString AgentSession::sessionDirectory() const {
-    const QString root = m_projectManager ? QDir::cleanPath(m_projectManager->projectRootPath()) : QString();
-    const QString rootHash = QString::fromLatin1(QCryptographicHash::hash(root.toUtf8(), QCryptographicHash::Sha256).toHex()).left(20);
-    return ConfigManager::instance().configDirPath() + QStringLiteral("/agent-sessions/") + rootHash;
-}
-
-QVector<AgentSessionSummary> AgentSession::listProjectSessions() const {
-    QVector<AgentSessionSummary> sessions;
-    if (!m_projectManager || !m_projectManager->hasOpenProject()) return sessions;
-
-    QDir dir(sessionDirectory());
-    if (!dir.exists()) return sessions;
-
-    const QString currentRoot = QDir::cleanPath(m_projectManager->projectRootPath());
-    const QFileInfoList entries = dir.entryInfoList(
-        {QStringLiteral("*.json")}, QDir::Files, QDir::Time);
-    sessions.reserve(entries.size());
-
-    for (const QFileInfo& info : entries) {
-        QFile file(info.absoluteFilePath());
-        if (!file.open(QIODevice::ReadOnly)) continue;
-        const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
-        AgentSessionSummary summary;
-        if (parseSessionSummaryObject(root, info, currentRoot, &summary)) {
-            sessions.append(std::move(summary));
-        }
-    }
-
-    std::sort(sessions.begin(), sessions.end(), [](const AgentSessionSummary& a, const AgentSessionSummary& b) {
-        if (a.updatedAt != b.updatedAt) return a.updatedAt > b.updatedAt;
-        if (a.createdAt != b.createdAt) return a.createdAt > b.createdAt;
-        return a.sessionId > b.sessionId;
-    });
-    return sessions;
-}
-
-bool AgentSession::readSessionDetails(const QString& filePath, AgentSessionDetails* outDetails) const {
-    if (!outDetails || !m_projectManager || !m_projectManager->hasOpenProject()) return false;
-    ParsedSessionData parsed;
-    if (!parseSessionFile(filePath, m_projectManager->projectRootPath(), &parsed)) {
-        return false;
-    }
-
-    AgentSessionDetails details;
-    details.summary = parsed.summary;
-    details.finalAnswer = parsed.finalAnswer;
-    details.changedFiles.reserve(parsed.changedFiles.size());
-    for (const auto& value : parsed.changedFiles) {
-        const QString p = value.toObject().value(QStringLiteral("path")).toString().trimmed();
-        if (!p.isEmpty()) details.changedFiles.append(p);
-    }
-    details.displayState = formatSessionDisplayState(
-        parsed.summary.sessionId,
-        parsed.summary.filePath,
-        parsed.summary.goal,
-        parsed.summary.status,
-        parsed.finalAnswer,
-        parsed.summary.scope,
-        parsed.summary.targetFile,
-        parsed.summary.step,
-        parsed.summary.maxSteps,
-        parsed.changedFiles,
-        parsed.events);
-
-    *outDetails = std::move(details);
-    return true;
-}
-
-QString AgentSession::latestSessionFile() const {
-    if (!m_projectManager || !m_projectManager->hasOpenProject()) return {};
-    QDir dir(sessionDirectory());
-    if (!dir.exists()) return {};
-    const QFileInfoList entries = dir.entryInfoList(
-        {QStringLiteral("*.json")}, QDir::Files, QDir::Time);
-    if (entries.isEmpty()) return {};
-
-    QString bestFile;
-    QString bestStatus;
-    QDateTime bestUpdated;
-    QDateTime bestMtime;
-    const QString currentRoot = QDir::cleanPath(m_projectManager->projectRootPath());
-
-    for (const QFileInfo& info : entries) {
-        const QDateTime mtime = info.lastModified().toUTC();
-        if (!bestFile.isEmpty() && bestMtime.isValid() && mtime < bestMtime.addSecs(-2)) {
-            break;
-        }
-        QFile file(info.absoluteFilePath());
-        if (!file.open(QIODevice::ReadOnly)) continue;
-        const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
-        if (root.value(QStringLiteral("version")).toInt() != 1) continue;
-        if (QDir::cleanPath(root.value(QStringLiteral("project_root")).toString())
-                .compare(currentRoot, Qt::CaseInsensitive) != 0) {
-            continue;
-        }
-
-        QDateTime updated = QDateTime::fromString(
-                                root.value(QStringLiteral("updated_at")).toString(), Qt::ISODate).toUTC();
-        if (!updated.isValid()) updated = mtime;
-
-        if (bestFile.isEmpty() || updated > bestUpdated) {
-            bestFile = info.absoluteFilePath();
-            bestStatus = root.value(QStringLiteral("status")).toString();
-            bestUpdated = updated;
-            bestMtime = mtime;
-        }
-    }
-    if (bestFile.isEmpty() || bestStatus == QStringLiteral("completed")) {
-        return {};
-    }
-    return bestFile;
-}
-
-int AgentSession::pruneOldSessions(int maxSessions, int maxAgeDays) {
-    if (!m_projectManager || !m_projectManager->hasOpenProject()) return 0;
-    QDir dir(sessionDirectory());
-    if (!dir.exists()) return 0;
-
-    const int safeMaxSessions = qMax(1, maxSessions);
-    const int safeMaxAgeDays = qMax(1, maxAgeDays);
-    const QDateTime cutoff = QDateTime::currentDateTimeUtc().addDays(-safeMaxAgeDays);
-
-    const QFileInfoList entries = dir.entryInfoList(
-        {QStringLiteral("*.json")}, QDir::Files, QDir::Time);
-    if (entries.isEmpty()) return 0;
-
-    // Fast path: nothing exceeds the count limit or age cutoff
-    if (entries.size() <= safeMaxSessions && entries.last().lastModified().toUTC() >= cutoff) {
-        return 0;
-    }
-
-    const QString currentRoot = QDir::cleanPath(m_projectManager->projectRootPath());
-    const QFileInfo currentSessionInfo = m_sessionFilePath.isEmpty() ? QFileInfo() : QFileInfo(m_sessionFilePath);
-    const QString latestResumablePath = latestSessionFile();
-    const QFileInfo latestResumableInfo = latestResumablePath.isEmpty() ? QFileInfo() : QFileInfo(latestResumablePath);
-
-    auto isSameFile = [](const QFileInfo& a, const QFileInfo& b) {
-        if (a.filePath().isEmpty() || b.filePath().isEmpty()) return false;
-        return a == b;
-    };
-
-    struct SessionEntry {
-        QFileInfo info;
-        QDateTime updated;
-        bool isCurrent = false;
-        bool isLatestResumable = false;
-    };
-
-    QVector<SessionEntry> projectSessions;
-    projectSessions.reserve(entries.size());
-
-    for (const QFileInfo& info : entries) {
-        QFile file(info.absoluteFilePath());
-        if (!file.open(QIODevice::ReadOnly)) continue;
-        const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
-        if (root.value(QStringLiteral("version")).toInt() != 1) continue;
-        if (QDir::cleanPath(root.value(QStringLiteral("project_root")).toString())
-                .compare(currentRoot, Qt::CaseInsensitive) != 0) {
-            continue;
-        }
-        QDateTime updated = QDateTime::fromString(
-                                root.value(QStringLiteral("updated_at")).toString(), Qt::ISODate).toUTC();
-        if (!updated.isValid()) updated = info.lastModified().toUTC();
-
-        projectSessions.append({
-            info,
-            updated,
-            isSameFile(info, currentSessionInfo),
-            isSameFile(info, latestResumableInfo)
-        });
-    }
-
-    std::sort(projectSessions.begin(), projectSessions.end(), [](const SessionEntry& a, const SessionEntry& b) {
-        if (a.updated != b.updated) return a.updated > b.updated;
-        return a.info.fileName() > b.info.fileName();
-    });
-
-    int keptCount = 0;
-    int removedCount = 0;
-    for (const SessionEntry& entry : projectSessions) {
-        const bool expired = entry.updated < cutoff;
-        const bool protectFromCountLimit = entry.isCurrent || (entry.isLatestResumable && !expired);
-        const bool keep = entry.isCurrent ||
-                          (!expired && (keptCount < safeMaxSessions || protectFromCountLimit));
-        if (keep) {
-            ++keptCount;
-            continue;
-        }
-        if (QFile::remove(entry.info.absoluteFilePath())) {
-            ++removedCount;
-        }
-    }
-    return removedCount;
-}
-
-bool AgentSession::hasResumableSession() const {
-    return m_projectManager && m_projectManager->hasOpenProject() && !latestSessionFile().isEmpty();
-}
-
-bool AgentSession::saveSession() {
-    if (m_sessionFilePath.isEmpty()) return false;
-    QDir().mkpath(QFileInfo(m_sessionFilePath).absolutePath());
-    QJsonArray events;
-    for (const AgentEvent& event : m_events) {
-        QJsonObject obj{
-            {"step", event.step},
-            {"action", event.action},
-            {"arguments", event.arguments},
-            {"result", event.result},
-            {"success", event.success},
-            {"timestamp", event.timestamp.toUTC().toString(Qt::ISODate)}
-        };
-        if (!event.thought.trimmed().isEmpty()) {
-            obj.insert(QStringLiteral("thought"), event.thought.trimmed());
-        }
-        events.append(obj);
-    }
-    m_updatedAt = QDateTime::currentDateTimeUtc();
-    const QJsonObject root{
-        {"version", 1},
-        {"session_id", m_sessionId},
-        {"project_root", QDir::cleanPath(m_projectManager->projectRootPath())},
-        {"goal", m_goal},
-        {"active_file", m_activeFileRel},
-        {"task_type", m_taskType},
-        {"scope", m_scope},
-        {"target_file", m_targetFile},
-        {"access_mode", static_cast<int>(m_accessMode)},
-        {"max_changed_files", m_maxChangedFiles},
-        {"system_prompt", m_systemPrompt},
-        {"status", m_status},
-        {"final_answer", m_finalAnswer},
-        {"step", m_step},
-        {"max_steps", m_maxSteps},
-        {"created_at", m_createdAt.toUTC().toString(Qt::ISODate)},
-        {"updated_at", m_updatedAt.toUTC().toString(Qt::ISODate)},
-        {"changed_files", m_changedFiles},
-        {"events", events}
-    };
-    QSaveFile file(m_sessionFilePath);
-    if (!file.open(QIODevice::WriteOnly)) return false;
-    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-    const bool saved = file.commit();
-    emit stateChanged();
-    return saved;
-}
-
-bool AgentSession::loadSession(const QString& filePath) {
-    if (!m_projectManager || !m_projectManager->hasOpenProject()) return false;
-    ParsedSessionData parsed;
-    if (!parseSessionFile(filePath, m_projectManager->projectRootPath(), &parsed)) {
-        return false;
-    }
-
-    m_sessionFilePath = parsed.summary.filePath;
-    m_sessionId = parsed.summary.sessionId;
-    m_goal = parsed.summary.goal;
-    m_activeFileRel = parsed.activeFileRel;
-    m_taskType = parsed.summary.taskType;
-    m_scope = parsed.summary.scope;
-    m_targetFile = parsed.summary.targetFile;
-    m_accessMode = parsed.summary.accessMode;
-    m_maxChangedFiles = parsed.maxChangedFiles;
-    m_systemPrompt = parsed.systemPrompt;
-    m_status = parsed.summary.status;
-    m_finalAnswer = parsed.finalAnswer;
-    m_step = parsed.summary.step;
-    m_maxSteps = parsed.summary.maxSteps;
-    m_createdAt = parsed.summary.createdAt;
-    m_updatedAt = parsed.summary.updatedAt;
-    m_changedFiles = parsed.changedFiles;
-    m_events = std::move(parsed.events);
-    if (m_systemPrompt.isEmpty()) m_systemPrompt = buildSystemPrompt({});
-    return true;
-}
-
-bool AgentSession::loadSessionForInspection(const QString& filePath) {
-    if (m_running || filePath.isEmpty() || !m_projectManager || !m_projectManager->hasOpenProject()) {
-        return false;
-    }
-    if (!loadSession(filePath)) return false;
-    m_currentTaskId.clear();
-    m_pendingToolRequestId.clear();
-    m_pendingAction.clear();
-    m_pendingArguments = QJsonObject();
-    m_pendingThought.clear();
-    m_invalidResponses = 0;
-    m_loopWarnings = 0;
-    m_lastHypothesisResetEventIndex = m_events.size();
-    m_forcePatchOrFinalStep = false;
-    m_forcePatchOrFinalReason.clear();
-    m_forceFinalStep = false;
-    m_finalStepRetryUsed = false;
-    m_forceFinalReason.clear();
-    m_lastVisibleReadRanges.clear();
-    m_lastClippedReadLine.clear();
-    rebuildTrackingFromEvents();
-    emit stateChanged();
-    return true;
-}
-
-bool AgentSession::deleteSession(const QString& filePath) {
-    if (filePath.isEmpty() || !m_projectManager || !m_projectManager->hasOpenProject()) return false;
-
-    const QFileInfo targetInfo(filePath);
-    if (!targetInfo.exists() || !targetInfo.isFile()) return false;
-    if (targetInfo.suffix().compare(QStringLiteral("json"), Qt::CaseInsensitive) != 0) return false;
-
-    const QString canonicalDir = QFileInfo(sessionDirectory()).canonicalFilePath();
-    const QString canonicalFile = targetInfo.canonicalFilePath();
-    if (canonicalDir.isEmpty() || canonicalFile.isEmpty() || !pathInsideRoot(canonicalFile, canonicalDir)) {
-        return false;
-    }
-
-    const bool isCurrentSession = !m_sessionFilePath.isEmpty() && (QFileInfo(m_sessionFilePath) == targetInfo);
-    if (m_running && isCurrentSession) {
-        return false;
-    }
-
-    if (!QFile::remove(targetInfo.absoluteFilePath())) {
-        return false;
-    }
-
-    if (!m_running && isCurrentSession) {
-        resetIdleState();
-    }
-    emit stateChanged();
-    return true;
-}
-
-bool AgentSession::resumeLatest() {
-    if (m_running) return false;
-    const QString filePath = latestSessionFile();
-    if (filePath.isEmpty()) return false;
-    return resumeSession(filePath);
-}
-
-bool AgentSession::resumeSession(const QString& filePath) {
-    if (m_running || filePath.isEmpty() || !m_projectManager || !m_projectManager->hasOpenProject()) {
-        return false;
-    }
-
-    ParsedSessionData parsed;
-    if (!parseSessionFile(filePath, m_projectManager->projectRootPath(), &parsed)) {
-        return false;
-    }
-    if (!parsed.summary.isResumable) {
-        return false;
-    }
-    if (parsed.summary.accessMode == AgentTaskAccessMode::EditTargetFile) {
-        QString targetError;
-        if (!validateTargetFile(parsed.summary.targetFile, &targetError)) {
-            emit traceAppended(QStringLiteral("Cannot resume session: ") + targetError);
-            return false;
-        }
-    }
-
-    if (!loadSession(filePath)) return false;
-
-    const QStringList changedPaths = changedFilePaths();
-    WorkspaceAccessPolicy policy;
-    policy.scope = m_scope;
-    policy.targetFile = m_targetFile;
-    policy.readOnly = !AgentTaskTemplates::isEditMode(m_accessMode);
-    policy.maxChangedFiles = m_maxChangedFiles;
-    m_tools->setAccessPolicy(policy, changedPaths);
-
-    m_running = true;
-    m_status = QStringLiteral("running");
-    m_finalAnswer.clear();
-    m_pendingThought.clear();
-    m_lastVisibleReadRanges.clear();
-    m_lastClippedReadLine.clear();
-    m_lastHypothesisResetEventIndex = m_events.size();
-    m_forcePatchOrFinalStep = false;
-    m_forcePatchOrFinalReason.clear();
-    m_forceFinalStep = false;
-    m_finalStepRetryUsed = false;
-    m_forceFinalReason.clear();
-    rebuildTrackingFromEvents();
-    m_invalidResponses = 0;
-    m_loopWarnings = 0;
-    if (m_step >= m_maxSteps) {
-        m_maxSteps = qMin(100, m_maxSteps + 24);
-    } else if (m_maxSteps - m_step < 6) {
-        m_maxSteps = qMin(100, m_step + 12);
-    }
-    emit runningChanged(true);
-    emit traceAppended(QString("Resumed session %1 from %2").arg(m_sessionId, filePath));
-    saveSession();
-    enqueueNextStep();
-    return true;
 }
 
 QString AgentSession::progressReport(const QString& reason) const {
@@ -1866,12 +1535,13 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
     }
 
     if (extracted.repaired) {
-        emit traceAppended(QString("Step %1: auto-repaired minor JSON formatting issue (control chars / trailing comma).").arg(m_step));
+        emit traceAppended(QString("Step %1: auto-repaired minor JSON formatting issue (control chars / escapes / trailing comma).").arg(m_step));
     }
 
     const QJsonObject& object = extracted.object;
     QString thought = object.value(QStringLiteral("thought")).toString().trimmed();
     if (thought.isEmpty()) thought = object.value(QStringLiteral("reasoning")).toString().trimmed();
+    thought = repairCorruptedLatexInMarkdown(thought);
     if (thought.size() > 500) thought = thought.left(497) + QStringLiteral("...");
 
     const QString action = object.value(QStringLiteral("action")).toString().trimmed();
@@ -1922,6 +1592,7 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
         if (answer.trimmed().isEmpty()) answer = object.value(QStringLiteral("summary")).toString();
         if (answer.trimmed().isEmpty()) answer = object.value(QStringLiteral("report")).toString();
         if (answer.trimmed().isEmpty()) answer = object.value(QStringLiteral("message")).toString();
+        answer = repairCorruptedLatexInMarkdown(answer);
         if (answer.trimmed().isEmpty()) {
             recordInvalidResponse(
                 QStringLiteral("final"),
@@ -2292,19 +1963,4 @@ void AgentSession::cancel() {
     finish(false, QStringLiteral("Agent session cancelled by user."), QStringLiteral("cancelled"));
     if (m_tools) m_tools->cancelPending();
     if (!taskId.isEmpty() && m_taskQueue) m_taskQueue->cancelTaskById(taskId);
-}
-
-QString AgentSession::displayState() const {
-    return formatSessionDisplayState(
-        m_sessionId,
-        m_sessionFilePath,
-        m_goal,
-        m_status,
-        m_finalAnswer,
-        m_scope,
-        m_targetFile,
-        m_step,
-        m_maxSteps,
-        m_changedFiles,
-        m_events);
 }

@@ -134,8 +134,10 @@ AiBehaviorConfig ConfigManager::defaultAiBehavior() {
         ".*",
         "build",
         "build-*",
+        "_build",
         "cmake-build-*",
         "out",
+        "out-*",
         "dist",
         "bin",
         "obj",
@@ -145,8 +147,11 @@ AiBehaviorConfig ConfigManager::defaultAiBehavior() {
         ".venv",
         "vendor",
         "third_party",
+        "third-party",
         "3rdparty",
+        "3rd_party",
         "external",
+        "deps",
         "target",
         "Debug",
         "Release"
@@ -203,6 +208,10 @@ QJsonObject ConfigManager::defaultPromptTemplates() {
          "without any internal omissions or placeholders:"},
         {"FileSummary",
          "Analyze this source file and output a compact structured technical summary in Markdown format (use ### headings, bullet points, and `inline code`): 1) Purpose, 2) Exported classes/structs/functions with signatures, 3) Key dependencies."},
+        {"TextFileSummary",
+         "Analyze this text document and output a compact structured summary in Markdown format (use ### headings and bullet points): "
+         "1) Purpose and scope, 2) Main sections and key points in order, "
+         "3) Key terms, requirements, decisions, or references, 4) Open questions or action items (if any)."},
         {"ProjectSummary",
          "Synthesize a concise architectural summary of the entire project in Markdown format (use ### headings, bullet points, and `inline code`) based on the following individual file summaries:"},
         {"AgentExploreProject",
@@ -1290,6 +1299,72 @@ QString ConfigManager::promptKeyForProjectMode(const QString& actionKey, Project
         {"ProjectSummary", "DocumentCollectionSummary"}
     };
     return documentKeys.value(actionKey, actionKey);
+}
+
+bool ConfigManager::isTextDocumentFile(const QString& filePath) {
+    const QString trimmed = filePath.trimmed();
+    if (trimmed.isEmpty()) return false;
+
+    const QFileInfo fi(trimmed);
+    const QString lowerName = fi.fileName().toLower();
+    const QString ext = fi.suffix().toLower();
+
+    // Исключения: build/config-скрипты с текстовым расширением
+    if (lowerName == QLatin1String("cmakelists.txt") ||
+        lowerName == QLatin1String("cmakecache.txt")) {
+        return false;
+    }
+
+    static const QSet<QString> kTextExtensions = {
+        QStringLiteral("txt"),       QStringLiteral("text"),
+        QStringLiteral("md"),        QStringLiteral("markdown"),
+        QStringLiteral("mdown"),     QStringLiteral("mkd"),
+        QStringLiteral("mkdn"),      QStringLiteral("mdx"),
+        QStringLiteral("rst"),       QStringLiteral("rest"),
+        QStringLiteral("adoc"),      QStringLiteral("asciidoc"),
+        QStringLiteral("asc"),       QStringLiteral("org"),
+        QStringLiteral("tex"),       QStringLiteral("latex"),
+        QStringLiteral("rtf"),       QStringLiteral("pod"),
+        QStringLiteral("man"),       QStringLiteral("wiki"),
+        QStringLiteral("mediawiki"), QStringLiteral("textile"),
+        QStringLiteral("creole"),    QStringLiteral("fountain"),
+        QStringLiteral("nfo"),       QStringLiteral("1st"),
+        QStringLiteral("log")
+    };
+    if (!ext.isEmpty()) {
+        return kTextExtensions.contains(ext);
+    }
+
+    static const QSet<QString> kExtensionlessDocNames = {
+        QStringLiteral("readme"),          QStringLiteral("changelog"),
+        QStringLiteral("changes"),         QStringLiteral("history"),
+        QStringLiteral("news"),            QStringLiteral("license"),
+        QStringLiteral("licence"),         QStringLiteral("copying"),
+        QStringLiteral("authors"),         QStringLiteral("contributors"),
+        QStringLiteral("contributing"),    QStringLiteral("notice"),
+        QStringLiteral("patents"),         QStringLiteral("todo"),
+        QStringLiteral("notes"),           QStringLiteral("install"),
+        QStringLiteral("building"),        QStringLiteral("security"),
+        QStringLiteral("code_of_conduct"), QStringLiteral("maintainers"),
+        QStringLiteral("acknowledgments"), QStringLiteral("acknowledgements"),
+        QStringLiteral("credits"),         QStringLiteral("faq"),
+        QStringLiteral("roadmap"),         QStringLiteral("release_notes")
+    };
+    return kExtensionlessDocNames.contains(lowerName);
+}
+
+QString ConfigManager::fileSummaryPromptKey(const QString& filePath, ProjectMode projectMode) {
+    if (projectMode == ProjectMode::Documents) {
+        return QStringLiteral("DocumentSummary");
+    }
+    if (isTextDocumentFile(filePath)) {
+        return QStringLiteral("TextFileSummary");
+    }
+    return QStringLiteral("FileSummary");
+}
+
+QString ConfigManager::fileSummaryPromptTemplate(const QString& filePath, ProjectMode projectMode) const {
+    return promptTemplate(fileSummaryPromptKey(filePath, projectMode));
 }
 
 QString ConfigManager::promptTemplate(const QString& actionKey, ProjectMode projectMode) const {

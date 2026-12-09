@@ -6,6 +6,8 @@
 #include <QPointer>
 #include <QSet>
 #include <QStringList>
+#include <atomic>
+#include <memory>
 
 class QDialog;
 class ProjectManager;
@@ -53,12 +55,14 @@ private:
     WorkspaceToolResult outlineFile(const QJsonObject& arguments);
     WorkspaceToolResult applyPatch(const QJsonObject& arguments);
     void startTextSearch(const QString& requestId, const QJsonObject& arguments);
+    void cancelActiveSearch();
 
     ProjectManager* m_projectManager = nullptr;
     EditorTabWidget* m_tabs = nullptr;
     WorkspaceAccessPolicy m_accessPolicy;
     QSet<QString> m_changedPaths;
     QPointer<QDialog> m_activeDiffDialog;
+    std::shared_ptr<std::atomic<bool>> m_activeSearchCancelFlag;
     quint64 m_policyGeneration = 0;
     bool m_activeRequestCancelled = false;
 };

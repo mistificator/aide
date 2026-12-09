@@ -14,6 +14,9 @@
 #include <QVBoxLayout>
 #include <QLabel>
 #include <QPushButton>
+#include <QGroupBox>
+#include <QRadioButton>
+#include <QButtonGroup>
 #include <QFontDatabase>
 #include <QContextMenuEvent>
 #include <QResizeEvent>
@@ -33,11 +36,16 @@ bool showWrappedPromptDialog(QWidget* parent,
                              const QVector<SkillDefinition>& availableSkills = {},
                              const QStringList& initialSelectedSkills = {},
                              QStringList* outSelectedSkillNames = nullptr,
-                             QStringList* outMissingSkillNames = nullptr) {
+                             QStringList* outMissingSkillNames = nullptr,
+                             bool showOutputTargetSelector = false,
+                             bool initialOutputToWindow = false,
+                             bool* outOutputToWindow = nullptr,
+                             const QString& windowModeLabelText = {}) {
     QDialog dlg(parent);
     dlg.setObjectName(QStringLiteral("customPromptDialog"));
     dlg.setWindowTitle(windowTitle);
-    dlg.resize(620, showSkillSelector ? 360 : 320);
+    const int baseHeight = showOutputTargetSelector ? 410 : (showSkillSelector ? 360 : 320);
+    dlg.resize(620, baseHeight);
 
     auto* lay = new QVBoxLayout(&dlg);
     lay->setContentsMargins(10, 10, 10, 10);
@@ -46,6 +54,48 @@ bool showWrappedPromptDialog(QWidget* parent,
     auto* lbl = new QLabel(labelText, &dlg);
     lbl->setWordWrap(true);
     lay->addWidget(lbl);
+
+    QRadioButton* documentRadio = nullptr;
+    QRadioButton* windowRadio = nullptr;
+    if (showOutputTargetSelector) {
+        auto* outputGroup = new QGroupBox(QStringLiteral("Output Target"), &dlg);
+        auto* outputRow = new QHBoxLayout(outputGroup);
+        outputRow->setContentsMargins(10, 6, 10, 6);
+        outputRow->setSpacing(16);
+
+        documentRadio = new QRadioButton(QStringLiteral("Apply to document"), outputGroup);
+        documentRadio->setObjectName(QStringLiteral("customPromptOutputDocumentRadio"));
+        documentRadio->setToolTip(QStringLiteral("Stream the result directly into the active editor tab (replaces selection or entire document)"));
+
+        windowRadio = new QRadioButton(QStringLiteral("Show result in window (Markdown)"), outputGroup);
+        windowRadio->setObjectName(QStringLiteral("customPromptOutputWindowRadio"));
+        windowRadio->setToolTip(QStringLiteral("Display the formatted Markdown response in a separate window without modifying the document"));
+
+        auto* radioGroup = new QButtonGroup(outputGroup);
+        radioGroup->addButton(documentRadio);
+        radioGroup->addButton(windowRadio);
+
+        if (initialOutputToWindow) {
+            windowRadio->setChecked(true);
+            if (!windowModeLabelText.isEmpty()) {
+                lbl->setText(windowModeLabelText);
+            }
+        } else {
+            documentRadio->setChecked(true);
+        }
+
+        if (!windowModeLabelText.isEmpty()) {
+            QObject::connect(windowRadio, &QRadioButton::toggled, &dlg,
+                             [lbl, labelText, windowModeLabelText](bool checked) {
+                                 lbl->setText(checked ? windowModeLabelText : labelText);
+                             });
+        }
+
+        outputRow->addWidget(documentRadio);
+        outputRow->addWidget(windowRadio);
+        outputRow->addStretch();
+        lay->addWidget(outputGroup);
+    }
 
     SkillSelectionComboBox* skillsCombo = nullptr;
     QStringList missingSkills;
@@ -107,6 +157,9 @@ bool showWrappedPromptDialog(QWidget* parent,
     if (outMissingSkillNames) {
         *outMissingSkillNames = missingSkills;
     }
+    if (outOutputToWindow) {
+        *outOutputToWindow = (windowRadio && windowRadio->isChecked());
+    }
     return true;
 }
 
@@ -114,14 +167,15 @@ bool showWrappedPromptDialog(QWidget* parent,
 
 QString aiEditActionKey(AiEditAction action) {
     switch (action) {
-    case AiEditAction::ExplainCode:         return "ExplainCode";
-    case AiEditAction::RefactorCode:        return "RefactorCode";
-    case AiEditAction::FindBugs:            return "FindBugs";
-    case AiEditAction::OptimizePerformance: return "OptimizePerformance";
-    case AiEditAction::AddDocumentation:    return "AddDocumentation";
-    case AiEditAction::GenerateUnitTests:   return "GenerateUnitTests";
-    case AiEditAction::CompleteCode:        return "CompleteCode";
-    case AiEditAction::CustomPrompt:        return "CustomPrompt";
+    case AiEditAction::ExplainCode:          return "ExplainCode";
+    case AiEditAction::RefactorCode:         return "RefactorCode";
+    case AiEditAction::FindBugs:             return "FindBugs";
+    case AiEditAction::OptimizePerformance:  return "OptimizePerformance";
+    case AiEditAction::AddDocumentation:     return "AddDocumentation";
+    case AiEditAction::GenerateUnitTests:    return "GenerateUnitTests";
+    case AiEditAction::CompleteCode:         return "CompleteCode";
+    case AiEditAction::CustomPrompt:         return "CustomPrompt";
+    case AiEditAction::CustomPromptToWindow: return "ProjectCustomPrompt";
     }
     return "CustomPrompt";
 }
@@ -129,26 +183,28 @@ QString aiEditActionKey(AiEditAction action) {
 QString aiEditActionLabel(AiEditAction action, ProjectMode projectMode) {
     if (projectMode == ProjectMode::Documents) {
         switch (action) {
-        case AiEditAction::ExplainCode:         return QStringLiteral("Explain Text");
-        case AiEditAction::RefactorCode:        return QStringLiteral("Edit && Improve Text");
-        case AiEditAction::FindBugs:            return QStringLiteral("Check Consistency && Gaps");
-        case AiEditAction::OptimizePerformance: return QStringLiteral("Improve Clarity && Flow");
-        case AiEditAction::AddDocumentation:    return QStringLiteral("Add Annotations / Notes");
-        case AiEditAction::GenerateUnitTests:   return QStringLiteral("Generate Review Questions");
-        case AiEditAction::CompleteCode:        return QStringLiteral("Continue Document / Chapter");
-        case AiEditAction::CustomPrompt:        return QStringLiteral("Custom Prompt...");
+        case AiEditAction::ExplainCode:          return QStringLiteral("Explain Text");
+        case AiEditAction::RefactorCode:         return QStringLiteral("Edit && Improve Text");
+        case AiEditAction::FindBugs:             return QStringLiteral("Check Consistency && Gaps");
+        case AiEditAction::OptimizePerformance:  return QStringLiteral("Improve Clarity && Flow");
+        case AiEditAction::AddDocumentation:     return QStringLiteral("Add Annotations / Notes");
+        case AiEditAction::GenerateUnitTests:    return QStringLiteral("Generate Review Questions");
+        case AiEditAction::CompleteCode:         return QStringLiteral("Continue Document / Chapter");
+        case AiEditAction::CustomPrompt:         return QStringLiteral("Custom Prompt...");
+        case AiEditAction::CustomPromptToWindow: return QStringLiteral("Custom Prompt (Window)...");
         }
     }
 
     switch (action) {
-    case AiEditAction::ExplainCode:         return QStringLiteral("Explain Code");
-    case AiEditAction::RefactorCode:        return QStringLiteral("Refactor && Clean Up");
-    case AiEditAction::FindBugs:            return QStringLiteral("Find Bugs && Edge Cases");
-    case AiEditAction::OptimizePerformance: return QStringLiteral("Optimize Performance");
-    case AiEditAction::AddDocumentation:    return QStringLiteral("Add Documentation / Comments");
-    case AiEditAction::GenerateUnitTests:   return QStringLiteral("Generate Unit Tests");
-    case AiEditAction::CompleteCode:        return QStringLiteral("Complete / Continue Code");
-    case AiEditAction::CustomPrompt:        return QStringLiteral("Custom Prompt...");
+    case AiEditAction::ExplainCode:          return QStringLiteral("Explain Code");
+    case AiEditAction::RefactorCode:         return QStringLiteral("Refactor && Clean Up");
+    case AiEditAction::FindBugs:             return QStringLiteral("Find Bugs && Edge Cases");
+    case AiEditAction::OptimizePerformance:  return QStringLiteral("Optimize Performance");
+    case AiEditAction::AddDocumentation:     return QStringLiteral("Add Documentation / Comments");
+    case AiEditAction::GenerateUnitTests:    return QStringLiteral("Generate Unit Tests");
+    case AiEditAction::CompleteCode:         return QStringLiteral("Complete / Continue Code");
+    case AiEditAction::CustomPrompt:         return QStringLiteral("Custom Prompt...");
+    case AiEditAction::CustomPromptToWindow: return QStringLiteral("Custom Prompt (Window)...");
     }
     return QStringLiteral("Custom Prompt...");
 }
@@ -402,7 +458,10 @@ void CodeEditor::cancelAndRollbackAiEdit() {
 }
 
 void CodeEditor::triggerAiAction(AiEditAction action) {
-    if (action == AiEditAction::CustomPrompt) {
+    if (action == AiEditAction::CustomPrompt || action == AiEditAction::CustomPromptToWindow) {
+        if (action == AiEditAction::CustomPromptToWindow) {
+            m_customPromptOutputToWindow = true;
+        }
         triggerCustomPromptWithText(ConfigManager::instance().lastCustomPrompt());
         return;
     }
@@ -423,28 +482,40 @@ void CodeEditor::triggerCustomPromptWithText(const QString& initialPromptText,
     QTextCursor c = textCursor();
     const bool hasSel = c.hasSelection();
     const bool documentMode = (m_projectMode == ProjectMode::Documents);
-    const QString labelText = hasSel
-                                  ? (documentMode
-                                         ? QStringLiteral("Enter instructions for the LLM (will be applied to selected text):")
-                                         : QStringLiteral("Enter instructions for the LLM (will be applied to selected code):"))
-                                  : QStringLiteral("Enter instructions for the LLM (will be applied to current document):");
+    const QString docLabelText = hasSel
+                                     ? (documentMode
+                                            ? QStringLiteral("Enter instructions for the LLM (will be applied to selected text):")
+                                            : QStringLiteral("Enter instructions for the LLM (will be applied to selected code):"))
+                                     : QStringLiteral("Enter instructions for the LLM (will be applied to current document):");
+    const QString windowLabelText = hasSel
+                                        ? (documentMode
+                                               ? QStringLiteral("Enter instructions for the LLM (uses selected text as context; result opens in a separate Markdown window without modifying the document):")
+                                               : QStringLiteral("Enter instructions for the LLM (uses selected code as context; result opens in a separate Markdown window without modifying the document):"))
+                                        : QStringLiteral("Enter instructions for the LLM (uses current document as context; result opens in a separate Markdown window without modifying the document):");
 
     QString customInst;
     QStringList selectedSkillNames;
     QStringList missingSkillNames;
+    bool outputToWindow = m_customPromptOutputToWindow;
     if (!showWrappedPromptDialog(this,
                                  QStringLiteral("AI Custom Prompt (Document)"),
-                                 labelText,
+                                 docLabelText,
                                  initialPromptText,
                                  &customInst,
                                  true,
                                  m_availableSkills,
                                  initialSelectedSkills,
                                  &selectedSkillNames,
-                                 &missingSkillNames) ||
+                                 &missingSkillNames,
+                                 true,
+                                 m_customPromptOutputToWindow,
+                                 &outputToWindow,
+                                 windowLabelText) ||
         customInst.isEmpty()) {
         return;
     }
+
+    m_customPromptOutputToWindow = outputToWindow;
 
     // Сохраняем промпт и выбранные скилы в глобальной истории по SHA-256 (не затирая Advanced-поля,
     // и не удаляя временно отсутствующие проектные скилы, если выборка пуста лишь из-за их отсутствия).
@@ -453,7 +524,10 @@ void CodeEditor::triggerCustomPromptWithText(const QString& initialPromptText,
     ConfigManager::instance().addPromptToHistoryWithSkills(customInst, selectedSkillNames, overwriteSkillsWhenEmpty);
 
     QString targetText = hasSel ? c.selectedText().replace(QChar(0x2029), '\n') : toPlainText();
-    emit aiActionRequested(this, AiEditAction::CustomPrompt, targetText, customInst, selectedSkillNames);
+    const AiEditAction chosenAction = outputToWindow
+                                          ? AiEditAction::CustomPromptToWindow
+                                          : AiEditAction::CustomPrompt;
+    emit aiActionRequested(this, chosenAction, targetText, customInst, selectedSkillNames);
 }
 
 void CodeEditor::triggerContinueAiGeneration() {

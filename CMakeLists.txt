@@ -142,6 +142,9 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/agent/AgentContextBuilder.cpp
     src/agent/AgentSession.h
     src/agent/AgentSession.cpp
+    src/agent/AgentSessionStorage.cpp
+    src/agent/WorkspaceSearch.h
+    src/agent/WorkspaceSearch.cpp
     src/ui/AgentDock.h
     src/ui/AgentDock.cpp
     src/ui/AgentSessionBrowserDialog.h

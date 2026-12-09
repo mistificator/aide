@@ -23,11 +23,15 @@ private slots:
     void approvedPatchChangesOnlyUnsavedBuffer();
     void numberedPatchFragmentIsNormalizedSafely();
     void patchMatchesTrailingWhitespaceAndAdjustsIndentation();
+    void patchHandlesTabsAndInternalWhitespaceDifferences();
+    void patchInsertsAtFileBoundariesEmptyFileAndPreservesBom();
     void patchDisambiguatesDuplicatesWithStartLineAndReportsDiagnostics();
     void targetFilePolicyAllowsReadingTargetOutsideScopeAndBlocksOtherWrites();
+    void searchSupportsDirsOnlyFilesOnlyPerFileCapGlobAndIgnores();
 
 private:
     static WorkspaceToolResult execute(WorkspaceTools& tools, const QString& name, const QJsonObject& arguments);
+    static void acceptNextDiffDialog(WorkspaceTools& tools);
     QTemporaryDir m_home;
 };
 
@@ -38,6 +42,14 @@ WorkspaceToolResult TestWorkspaceTools::execute(WorkspaceTools& tools, const QSt
     if (finished.isEmpty()) finished.wait(10000);
     if (finished.isEmpty()) return {};
     return qvariant_cast<WorkspaceToolResult>(finished.first().at(1));
+}
+
+void TestWorkspaceTools::acceptNextDiffDialog(WorkspaceTools& tools) {
+    QTimer::singleShot(50, &tools, [] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) {
+            dialog->accept();
+        }
+    });
 }
 
 void TestWorkspaceTools::initTestCase() {
@@ -243,9 +255,7 @@ void TestWorkspaceTools::approvedPatchChangesOnlyUnsavedBuffer() {
                       {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before.toUtf8())},
                       {QStringLiteral("old_text"), QStringLiteral("value = 1")},
                       {QStringLiteral("new_text"), QStringLiteral("value = 42")}};
-    QTimer::singleShot(50, &tools, [] {
-        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
-    });
+    acceptNextDiffDialog(tools);
     const WorkspaceToolResult accepted = execute(tools, QStringLiteral("apply_patch"), patch);
     QVERIFY2(accepted.success, qPrintable(accepted.content));
     QVERIFY(accepted.data.value(QStringLiteral("unsaved")).toBool());
@@ -279,9 +289,7 @@ void TestWorkspaceTools::numberedPatchFragmentIsNormalizedSafely() {
                             {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before.toUtf8())},
                             {QStringLiteral("old_text"), QStringLiteral("     1: int value = 1;\n     2: int other = 2;")},
                             {QStringLiteral("new_text"), QStringLiteral("int value = 10;\nint other = 20;")}};
-    QTimer::singleShot(50, &tools, [] {
-        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
-    });
+    acceptNextDiffDialog(tools);
     const WorkspaceToolResult accepted = execute(tools, QStringLiteral("apply_patch"), patch);
     QVERIFY2(accepted.success, qPrintable(accepted.content));
     CodeEditor* editor = tabs.findEditorByPath(path);
@@ -311,9 +319,7 @@ void TestWorkspaceTools::patchMatchesTrailingWhitespaceAndAdjustsIndentation() {
     tools.setAccessPolicy({QStringLiteral("src"), {}, false, 1});
 
     // 1. Trailing whitespace tolerance
-    QTimer::singleShot(50, &tools, [] {
-        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
-    });
+    acceptNextDiffDialog(tools);
     const WorkspaceToolResult trailingRes = execute(
         tools, QStringLiteral("apply_patch"),
         {{QStringLiteral("path"), QStringLiteral("src/indent.cpp")},
@@ -328,10 +334,8 @@ void TestWorkspaceTools::patchMatchesTrailingWhitespaceAndAdjustsIndentation() {
     const QString afterTrailing = editor->toPlainText();
     QVERIFY(afterTrailing.contains(QStringLiteral("        logNotReady();\n        return;\n")));
 
-    // 2. Indentation-insensitive match (2-space proposal -> 4-space file) with automatic re-indentation
-    QTimer::singleShot(50, &tools, [] {
-        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
-    });
+    // 2. Indentation-insensitive match (2-space proposal -> 4-space file) preserves file's 4-space nesting
+    acceptNextDiffDialog(tools);
     const WorkspaceToolResult indentRes = execute(
         tools, QStringLiteral("apply_patch"),
         {{QStringLiteral("path"), QStringLiteral("src/indent.cpp")},
@@ -340,21 +344,184 @@ void TestWorkspaceTools::patchMatchesTrailingWhitespaceAndAdjustsIndentation() {
          {QStringLiteral("new_text"), QStringLiteral("  if (flag) {\n    doWork(2);\n  }")}});
     QVERIFY2(indentRes.success, qPrintable(indentRes.content));
     QCOMPARE(indentRes.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("indent_adjusted"));
-    QVERIFY(editor->toPlainText().contains(QStringLiteral("    if (flag) {\n      doWork(2);\n    }")));
+    QVERIFY(editor->toPlainText().contains(QStringLiteral("    if (flag) {\n        doWork(2);\n    }")));
 
     // 3. Line-0 missing indent only (with trailing space so exact/trailing levels don't intercept) must indent only line 0
-    QTimer::singleShot(50, &tools, [] {
-        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
-    });
+    acceptNextDiffDialog(tools);
     const WorkspaceToolResult line0Res = execute(
         tools, QStringLiteral("apply_patch"),
         {{QStringLiteral("path"), QStringLiteral("src/indent.cpp")},
          {QStringLiteral("expected_sha256"), indentRes.data.value(QStringLiteral("sha256_after")).toString()},
-         {QStringLiteral("old_text"), QStringLiteral("if (flag) { \n      doWork(2);\n    }")},
+         {QStringLiteral("old_text"), QStringLiteral("if (flag) { \n        doWork(2);\n    }")},
          {QStringLiteral("new_text"), QStringLiteral("if (flag) {\n        doWork(3);\n    }")}});
     QVERIFY2(line0Res.success, qPrintable(line0Res.content));
     QCOMPARE(line0Res.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("indent_adjusted"));
     QVERIFY(editor->toPlainText().contains(QStringLiteral("    if (flag) {\n        doWork(3);\n    }")));
+}
+
+void TestWorkspaceTools::patchHandlesTabsAndInternalWhitespaceDifferences() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/tabs.cpp");
+    const QString before = QStringLiteral(
+        "void demo() {\n"
+        "\tif (ready) {\n"
+        "\t\tstep(1);\n"
+        "\t}\n"
+        "\tint\tvalue   =   10;\n"
+        "\tcallFunc(\targ1,   arg2);\n"
+        "}\n");
+    QVERIFY(TestUtils::writeFile(path, before.toUtf8()));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setAccessPolicy({QStringLiteral("src"), {}, false, 1});
+
+    // 1. Space-indented patch against tab-indented file preserves tabs across nested levels
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult tabRes = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/tabs.cpp")},
+         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before.toUtf8())},
+         {QStringLiteral("old_text"), QStringLiteral("    if (ready) {\n        step(1);\n    }")},
+         {QStringLiteral("new_text"), QStringLiteral("    if (ready) {\n        step(2);\n        if (extra) {\n            finish();\n        }\n    }")}});
+    QVERIFY2(tabRes.success, qPrintable(tabRes.content));
+    QCOMPARE(tabRes.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("indent_adjusted"));
+    CodeEditor* editor = tabs.findEditorByPath(path);
+    QVERIFY(editor);
+    QVERIFY(editor->toPlainText().contains(
+        QStringLiteral("\tif (ready) {\n\t\tstep(2);\n\t\tif (extra) {\n\t\t\tfinish();\n\t\t}\n\t}\n")));
+
+    // 2. Internal tabs/multiple spaces mismatch -> whitespace_normalized
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult wsRes = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/tabs.cpp")},
+         {QStringLiteral("expected_sha256"), tabRes.data.value(QStringLiteral("sha256_after")).toString()},
+         {QStringLiteral("old_text"), QStringLiteral("\tint value = 10;")},
+         {QStringLiteral("new_text"), QStringLiteral("\tint value = 20;")}});
+    QVERIFY2(wsRes.success, qPrintable(wsRes.content));
+    QCOMPARE(wsRes.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("whitespace_normalized"));
+    QVERIFY(editor->toPlainText().contains(QStringLiteral("\tint value = 20;\n")));
+
+    // 3. Single-line partial fragment with tab/space differences -> inline_whitespace
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult inlineRes = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/tabs.cpp")},
+         {QStringLiteral("expected_sha256"), wsRes.data.value(QStringLiteral("sha256_after")).toString()},
+         {QStringLiteral("old_text"), QStringLiteral("callFunc( arg1, arg2)")},
+         {QStringLiteral("new_text"), QStringLiteral("callFunc(arg1, arg3)")}});
+    QVERIFY2(inlineRes.success, qPrintable(inlineRes.content));
+    QCOMPARE(inlineRes.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("inline_whitespace"));
+    QVERIFY(editor->toPlainText().contains(QStringLiteral("\tcallFunc(arg1, arg3);\n")));
+}
+
+void TestWorkspaceTools::patchInsertsAtFileBoundariesEmptyFileAndPreservesBom() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString emptyPath = temp.filePath("src/empty.txt");
+    const QString noNlPath = temp.filePath("src/no_nl.txt");
+    const QString bomPath = temp.filePath("src/bom.txt");
+    const QByteArray bomInitial = QByteArray("\xEF\xBB\xBF") + QByteArray("first\nsecond\n");
+
+    QVERIFY(TestUtils::writeFile(emptyPath, QByteArray()));
+    QVERIFY(TestUtils::writeFile(noNlPath, QByteArray("alpha\nbeta")));
+    QVERIFY(TestUtils::writeFile(bomPath, bomInitial));
+
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setAccessPolicy({QStringLiteral("src"), {}, false, 5});
+
+    // 1. Insert into completely empty file
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult emptyRes = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/empty.txt")},
+         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(QByteArray())},
+         {QStringLiteral("old_text"), QString()},
+         {QStringLiteral("new_text"), QStringLiteral("line1\nline2\n")}});
+    QVERIFY2(emptyRes.success, qPrintable(emptyRes.content));
+    QCOMPARE(emptyRes.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("empty_file_insert"));
+    CodeEditor* emptyEditor = tabs.findEditorByPath(emptyPath);
+    QVERIFY(emptyEditor);
+    QCOMPARE(emptyEditor->toPlainText(), QStringLiteral("line1\nline2\n"));
+
+    // 2. Prepend at the start of file (adds separator newline automatically)
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult startRes = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/empty.txt")},
+         {QStringLiteral("expected_sha256"), emptyRes.data.value(QStringLiteral("sha256_after")).toString()},
+         {QStringLiteral("old_text"), QString()},
+         {QStringLiteral("position"), QStringLiteral("start")},
+         {QStringLiteral("new_text"), QStringLiteral("header")}});
+    QVERIFY2(startRes.success, qPrintable(startRes.content));
+    QCOMPARE(startRes.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("insert_start"));
+    QCOMPARE(emptyEditor->toPlainText(), QStringLiteral("header\nline1\nline2\n"));
+
+    // 3. Append at the end of file that already ends with '\n' (preserves single trailing '\n')
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult endNlRes = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/empty.txt")},
+         {QStringLiteral("expected_sha256"), startRes.data.value(QStringLiteral("sha256_after")).toString()},
+         {QStringLiteral("old_text"), QString()},
+         {QStringLiteral("position"), QStringLiteral("end")},
+         {QStringLiteral("new_text"), QStringLiteral("footer")}});
+    QVERIFY2(endNlRes.success, qPrintable(endNlRes.content));
+    QCOMPARE(endNlRes.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("insert_end"));
+    QCOMPARE(emptyEditor->toPlainText(), QStringLiteral("header\nline1\nline2\nfooter\n"));
+
+    // 4. Append at the end of file WITHOUT trailing '\n' (adds separating '\n' without gluing)
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult endNoNlRes = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/no_nl.txt")},
+         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(QByteArray("alpha\nbeta"))},
+         {QStringLiteral("old_text"), QString()},
+         {QStringLiteral("position"), QStringLiteral("end")},
+         {QStringLiteral("new_text"), QStringLiteral("gamma")}});
+    QVERIFY2(endNoNlRes.success, qPrintable(endNoNlRes.content));
+    QCOMPARE(endNoNlRes.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("insert_end"));
+    CodeEditor* noNlEditor = tabs.findEditorByPath(noNlPath);
+    QVERIFY(noNlEditor);
+    QCOMPARE(noNlEditor->toPlainText(), QStringLiteral("alpha\nbeta\ngamma"));
+
+    // 5a. UTF-8 BOM file on disk: read_file and apply_patch agree on SHA-256 and prepend cleanly
+    const WorkspaceToolResult bomReadRes = execute(
+        tools, QStringLiteral("read_file"),
+        {{QStringLiteral("path"), QStringLiteral("src/bom.txt")}});
+    QVERIFY2(bomReadRes.success, qPrintable(bomReadRes.content));
+
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult bomPrependRes = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/bom.txt")},
+         {QStringLiteral("expected_sha256"), bomReadRes.data.value(QStringLiteral("sha256")).toString()},
+         {QStringLiteral("old_text"), QString()},
+         {QStringLiteral("position"), QStringLiteral("start")},
+         {QStringLiteral("new_text"), QStringLiteral("zero")}});
+    QVERIFY2(bomPrependRes.success, qPrintable(bomPrependRes.content));
+    CodeEditor* bomEditor = tabs.findEditorByPath(bomPath);
+    QVERIFY(bomEditor);
+    QCOMPARE(bomEditor->toPlainText(), QStringLiteral("zero\nfirst\nsecond\n"));
+
+    // 5b. In-memory buffer starting with explicit U+FEFF: patching line 1 matches without BOM in old_text and preserves U+FEFF
+    const QString withInMemoryBom = QString(QChar(0xFEFF)) + QStringLiteral("first\nsecond\n");
+    bomEditor->replaceContentUnsaved(withInMemoryBom);
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult bomPatchLine1Res = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/bom.txt")},
+         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(withInMemoryBom.toUtf8())},
+         {QStringLiteral("old_text"), QStringLiteral("first")},
+         {QStringLiteral("new_text"), QStringLiteral("FIRST")}});
+    QVERIFY2(bomPatchLine1Res.success, qPrintable(bomPatchLine1Res.content));
+    QCOMPARE(bomEditor->toPlainText(), QString(QChar(0xFEFF)) + QStringLiteral("FIRST\nsecond\n"));
 }
 
 void TestWorkspaceTools::patchDisambiguatesDuplicatesWithStartLineAndReportsDiagnostics() {
@@ -420,9 +587,7 @@ void TestWorkspaceTools::patchDisambiguatesDuplicatesWithStartLineAndReportsDiag
     QVERIFY(diagRes.content.contains(QStringLiteral("Do NOT call read_file for these lines")));
 
     // 3. Providing start_line disambiguates the duplicate block and patches only secondHandler
-    QTimer::singleShot(50, &tools, [] {
-        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
-    });
+    acceptNextDiffDialog(tools);
     const WorkspaceToolResult hintedRes = execute(
         tools, QStringLiteral("apply_patch"),
         {{QStringLiteral("path"), QStringLiteral("src/dup.cpp")},
@@ -485,9 +650,7 @@ void TestWorkspaceTools::targetFilePolicyAllowsReadingTargetOutsideScopeAndBlock
     QVERIFY(patchSrc.content.contains(QStringLiteral("restricted to patching only the designated target file: docs/OVERVIEW.md")));
 
     // Patching the designated target file succeeds into unsaved editor buffer
-    QTimer::singleShot(50, &tools, [] {
-        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
-    });
+    acceptNextDiffDialog(tools);
     const WorkspaceToolResult patchTarget = execute(
         tools, QStringLiteral("apply_patch"),
         {{QStringLiteral("path"), QStringLiteral("docs/OVERVIEW.md")},
@@ -499,6 +662,87 @@ void TestWorkspaceTools::targetFilePolicyAllowsReadingTargetOutsideScopeAndBlock
     QVERIFY(docEditor);
     QVERIFY(docEditor->toPlainText().contains(QStringLiteral("- `compute()` in `src/a.cpp`")));
     QCOMPARE(TestUtils::readFile(docPath), docBefore);
+}
+
+void TestWorkspaceTools::searchSupportsDirsOnlyFilesOnlyPerFileCapGlobAndIgnores() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+
+    QStringList noisyLines;
+    for (int i = 1; i <= 12; ++i) {
+        noisyLines.append(QStringLiteral("int line_%1 = TOKEN_SEARCH_PROBE;").arg(i));
+    }
+
+    QVERIFY(TestUtils::writeFile(temp.filePath(".aideignore"), "generated/\n"));
+    QVERIFY(TestUtils::writeFile(temp.filePath(".gitignore"), "local_ignored/\n"));
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/noisy.cpp"), (noisyLines.join('\n') + '\n').toUtf8()));
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/a/b/c/deep.cpp"), "int deep() { return TOKEN_SEARCH_PROBE; }\n"));
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/a/b/header.h"), "constexpr int HEADER_VAL = TOKEN_SEARCH_PROBE;\n"));
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/pkg.deb"), QByteArray("TOKEN_SEARCH_PROBE\0binary", 25)));
+    QVERIFY(TestUtils::writeFile(temp.filePath("generated/skip.cpp"), "int skip() { return TOKEN_SEARCH_PROBE; }\n"));
+    QVERIFY(TestUtils::writeFile(temp.filePath("local_ignored/skip2.cpp"), "int skip2() { return TOKEN_SEARCH_PROBE; }\n"));
+
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    WorkspaceTools tools(&project, nullptr);
+    tools.setAccessPolicy({QString(), {}, true, 0});
+
+    // 1. search_files with dirs_only & max_depth respects .gitignore and .aideignore
+    const WorkspaceToolResult dirsRes = execute(
+        tools, QStringLiteral("search_files"),
+        {{QStringLiteral("path"), QStringLiteral("src")},
+         {QStringLiteral("dirs_only"), true},
+         {QStringLiteral("max_depth"), 2}});
+    QVERIFY2(dirsRes.success, qPrintable(dirsRes.content));
+    QVERIFY(dirsRes.data.value(QStringLiteral("dirs_only")).toBool());
+    QVERIFY(dirsRes.content.contains(QStringLiteral("src/a/ (2 files)")));
+    QVERIFY(dirsRes.content.contains(QStringLiteral("src/a/b/ (2 files)")));
+    QVERIFY(!dirsRes.content.contains(QStringLiteral("src/a/b/c/")));
+
+    const WorkspaceToolResult rootDirsRes = execute(
+        tools, QStringLiteral("search_files"),
+        {{QStringLiteral("dirs_only"), true},
+         {QStringLiteral("max_depth"), 1}});
+    QVERIFY2(rootDirsRes.success, qPrintable(rootDirsRes.content));
+    QVERIFY(rootDirsRes.content.contains(QStringLiteral("src/")));
+    QVERIFY(!rootDirsRes.content.contains(QStringLiteral("generated/")));
+    QVERIFY(!rootDirsRes.content.contains(QStringLiteral("local_ignored/")));
+
+    // 2. search_text with max_matches_per_file prevents noisy.cpp from crowding out deep.cpp and skips .deb / .aideignore
+    const WorkspaceToolResult cappedRes = execute(
+        tools, QStringLiteral("search_text"),
+        {{QStringLiteral("query"), QStringLiteral("TOKEN_SEARCH_PROBE")},
+         {QStringLiteral("max_matches_per_file"), 2},
+         {QStringLiteral("limit"), 20}});
+    QVERIFY2(cappedRes.success, qPrintable(cappedRes.content));
+    QCOMPARE(cappedRes.content.count(QStringLiteral("src/noisy.cpp:")), 2);
+    QVERIFY(cappedRes.content.contains(QStringLiteral("src/a/b/c/deep.cpp:1")));
+    QVERIFY(cappedRes.content.contains(QStringLiteral("src/a/b/header.h:1")));
+    QVERIFY(!cappedRes.content.contains(QStringLiteral("pkg.deb")));
+    QVERIFY(!cappedRes.content.contains(QStringLiteral("generated/skip.cpp")));
+
+    // 3. search_text with files_only returns matching file paths and hit counts
+    const WorkspaceToolResult filesOnlyRes = execute(
+        tools, QStringLiteral("search_text"),
+        {{QStringLiteral("query"), QStringLiteral("TOKEN_SEARCH_PROBE")},
+         {QStringLiteral("files_only"), true}});
+    QVERIFY2(filesOnlyRes.success, qPrintable(filesOnlyRes.content));
+    QVERIFY(filesOnlyRes.data.value(QStringLiteral("files_only")).toBool());
+    QVERIFY(filesOnlyRes.content.contains(QStringLiteral("src/noisy.cpp (12 matches)")));
+    QVERIFY(filesOnlyRes.content.contains(QStringLiteral("src/a/b/c/deep.cpp (1 match)")));
+    QVERIFY(filesOnlyRes.content.contains(QStringLiteral("src/a/b/header.h (1 match)")));
+    QVERIFY(!filesOnlyRes.content.contains(QStringLiteral("pkg.deb")));
+    QVERIFY(!filesOnlyRes.content.contains(QStringLiteral("generated/skip.cpp")));
+
+    // 4. search_text with file_glob filters by filename mask
+    const WorkspaceToolResult globRes = execute(
+        tools, QStringLiteral("search_text"),
+        {{QStringLiteral("query"), QStringLiteral("TOKEN_SEARCH_PROBE")},
+         {QStringLiteral("file_glob"), QStringLiteral("*.h")}});
+    QVERIFY2(globRes.success, qPrintable(globRes.content));
+    QVERIFY(globRes.content.contains(QStringLiteral("src/a/b/header.h:1")));
+    QVERIFY(!globRes.content.contains(QStringLiteral("noisy.cpp")));
+    QVERIFY(!globRes.content.contains(QStringLiteral("deep.cpp")));
 }
 
 QTEST_MAIN(TestWorkspaceTools)

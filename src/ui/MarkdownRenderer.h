@@ -10,6 +10,9 @@ public:
     static QString toHtml(const QString& markdown);
 
 private:
+    static int measureIndent(const QString& line, int* outFirstNonWs = nullptr);
+    static QString stripIndent(const QString& line, int maxCols);
+    static QString repairCorruptedLatexEscapes(QString s, bool insideMath);
     static QString escapeHtml(QString s);
     static QString decodeCommonHtmlEntities(QString s);
     static QString replaceBareLatexArrowsAndSymbols(QString s);

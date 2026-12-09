@@ -125,7 +125,8 @@ private:
                                                           bool appendProjectPromptTemplate,
                                                           bool allowFollowUp = true,
                                                           bool allowAgentFollowUp = false,
-                                                          const QString& agentScope = {});
+                                                          const QString& agentScope = {},
+                                                          const QString& continueTaskLabel = {});
 
     void refreshProfileSelectors();
     void startLlmConnectionCheck(bool allowLocalStartupRetries = false);
