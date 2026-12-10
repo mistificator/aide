@@ -4,6 +4,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QPair>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QStandardPaths>
@@ -29,6 +30,27 @@ bool isPathInsideRoot(const QString& path, const QString& root) {
     const QString cleanRoot = QDir::cleanPath(root).replace('\\', '/');
     return cleanPath.compare(cleanRoot, Qt::CaseInsensitive) == 0 ||
            cleanPath.startsWith(cleanRoot + '/', Qt::CaseInsensitive);
+}
+
+constexpr int kMaxScannedDirectories = 20000;
+
+void scanForRepositories(const QString& dirPath, int depth, int maxDepth, int& visited,
+                         QVector<QPair<QString, int>>& out) {
+    if (visited >= kMaxScannedDirectories) return;
+    ++visited;
+    if (QFileInfo(dirPath + QLatin1String("/.git")).exists()) {
+        out.append({QDir::cleanPath(dirPath), depth});
+    }
+    if (depth >= maxDepth) return;
+    QDir dir(dirPath);
+    const QFileInfoList subdirs = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot |
+                                                    QDir::Hidden | QDir::System);
+    for (const QFileInfo& subdir : subdirs) {
+        if (visited >= kMaxScannedDirectories) return;
+        if (subdir.isSymLink()) continue;
+        if (subdir.fileName() == QLatin1String(".git")) continue;
+        scanForRepositories(subdir.absoluteFilePath(), depth + 1, maxDepth, visited, out);
+    }
 }
 
 bool isSensitiveUntrackedPath(const QString& path) {
@@ -57,6 +79,22 @@ void GitRepository::setProjectRootPath(const QString& path) {
     m_repositoryRootPath.clear();
     m_gitExecutablePath.clear();
     m_isRepository = false;
+}
+
+QVector<QString> GitRepository::findNestedRepositories(const QString& rootPath, int maxDepth) {
+    QVector<QString> repositories;
+    const QString cleanRoot = QDir::cleanPath(rootPath);
+    if (cleanRoot.isEmpty() || !QDir(cleanRoot).exists()) return repositories;
+    int visited = 0;
+    QVector<QPair<QString, int>> found;
+    scanForRepositories(cleanRoot, 0, qMax(1, maxDepth), visited, found);
+    std::stable_sort(found.begin(), found.end(),
+                     [](const QPair<QString, int>& a, const QPair<QString, int>& b) {
+                         return a.second < b.second;
+                     });
+    repositories.reserve(found.size());
+    for (const auto& entry : found) repositories.append(entry.first);
+    return repositories;
 }
 
 GitRepository::CommandResult GitRepository::runGit(const QStringList& arguments,

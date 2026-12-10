@@ -1133,16 +1133,32 @@ void MainWindow::onAgentResume() {
 void MainWindow::refreshGitAvailability() {
     m_gitRepositoryAvailable = false;
     if (!m_projectMgr || !m_projectMgr->hasOpenProject()) return;
-    GitRepository repository(m_projectMgr->projectRootPath(),
+    const QString rootPath = m_projectMgr->projectRootPath();
+    GitRepository repository(rootPath,
                              ConfigManager::instance().aiBehavior().gitExecutablePath);
     QString error;
     m_gitRepositoryAvailable = repository.discover(&error);
+    int nestedCount = 0;
+    if (!m_gitRepositoryAvailable) {
+        nestedCount = static_cast<int>(GitRepository::findNestedRepositories(rootPath).size());
+        m_gitRepositoryAvailable = nestedCount > 0;
+    }
     if (m_actGitReview) {
-        m_actGitReview->setToolTip(m_gitRepositoryAvailable
-                                       ? QStringLiteral("Read-only AI review | Repository: %1 | Git: %2")
-                                             .arg(QDir::toNativeSeparators(repository.repositoryRootPath()),
-                                                  QDir::toNativeSeparators(repository.gitExecutablePath()))
-                                       : QStringLiteral("Available only for code projects inside a Git repository. %1").arg(error));
+        QString tooltip;
+        if (repository.isRepository()) {
+            tooltip = QStringLiteral("Read-only AI review | Repository: %1 | Git: %2")
+                          .arg(QDir::toNativeSeparators(repository.repositoryRootPath()),
+                               QDir::toNativeSeparators(repository.gitExecutablePath()));
+        } else if (m_gitRepositoryAvailable) {
+            tooltip = QStringLiteral(
+                "Read-only AI review | %1 Git repositories found in project subfolders (including submodules)")
+                .arg(nestedCount);
+        } else {
+            tooltip = QStringLiteral(
+                "Available only for code projects inside a Git repository or containing Git repositories in subfolders. %1")
+                .arg(error);
+        }
+        m_actGitReview->setToolTip(tooltip);
     }
 }
 
@@ -1172,8 +1188,9 @@ void MainWindow::onGitReview() {
     const int requestedOutput = qBound(256, qMin(cfg.maxOutputCodeTokens, 4096), 4096);
     const int preferredMinOutput = qBound(256, requestedOutput / 2, 1024);
     const QString promptHeader = QStringLiteral(
-                                     "Review the following Git changes.\nRange: %1\nOnly the opened project directory is included.\n\n")
-                                     .arg(review.description);
+                                     "Review the following Git changes.\nRange: %1\nRepository root: %2\n\n")
+                                     .arg(review.description,
+                                          QDir::toNativeSeparators(dialog.repositoryRootPath()));
     QString boundedDiff = review.diff;
     ContextPreparation prepared;
     bool contextLimited = false;

@@ -13,16 +13,25 @@
 GitReviewDialog::GitReviewDialog(const QString& projectRootPath,
                                  const QString& configuredGitExecutablePath,
                                  QWidget* parent)
-    : QDialog(parent), m_repository(projectRootPath, configuredGitExecutablePath) {
+    : QDialog(parent), m_repository(projectRootPath, configuredGitExecutablePath),
+      m_projectRootPath(QDir::cleanPath(projectRootPath)),
+      m_configuredGitExecutablePath(configuredGitExecutablePath) {
     setWindowTitle(QStringLiteral("AI Git Change Review (Read Only)"));
     resize(980, 760);
     auto* layout = new QVBoxLayout(this);
     auto* explanation = new QLabel(
         QStringLiteral("Default: uncommitted changes against HEAD; if the project is clean, the last commit against its parent. "
-                       "You can select any two commits instead. Git is used only for read-only inspection."),
+                       "You can select any two commits instead. Git is used only for read-only inspection. "
+                       "Repositories are detected in the project root and its subfolders, including Git submodules."),
         this);
     explanation->setWordWrap(true);
     layout->addWidget(explanation);
+
+    auto* repositoryRow = new QHBoxLayout();
+    repositoryRow->addWidget(new QLabel(QStringLiteral("Repository:"), this));
+    m_repositoryCombo = new QComboBox(this);
+    repositoryRow->addWidget(m_repositoryCombo, 1);
+    layout->addLayout(repositoryRow);
 
     m_repositoryLabel = new QLabel(this);
     m_repositoryLabel->setWordWrap(true);
@@ -61,6 +70,8 @@ GitReviewDialog::GitReviewDialog(const QString& projectRootPath,
 
     connect(m_refreshButton, &QPushButton::clicked, this, &GitReviewDialog::reloadRepository);
     connect(m_previewButton, &QPushButton::clicked, this, &GitReviewDialog::loadPreview);
+    connect(m_repositoryCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this]() { loadRepositoryState(); });
     connect(buttons, &QDialogButtonBox::accepted, this, [this]() {
         loadPreview();
         if (m_reviewDiff.success) accept();
@@ -78,15 +89,66 @@ QString GitReviewDialog::selectedTarget() const {
 }
 
 void GitReviewDialog::reloadRepository() {
+    m_reloading = true;
+    m_reviewDiff = GitDiffResult();
+    m_diffPreview->clear();
+    m_baseCombo->clear();
+    m_targetCombo->clear();
+    m_repositoryCombo->clear();
+    m_reviewButton->setEnabled(false);
+    m_modeLabel->clear();
+    m_statusLabel->clear();
+
+    QVector<QString> candidates = GitRepository::findNestedRepositories(m_projectRootPath);
+
+    // The project root may sit inside a repository without containing its own
+    // ".git" entry; in that case detection goes through "rev-parse" instead.
+    GitRepository rootProbe(m_projectRootPath, m_configuredGitExecutablePath);
+    QString error;
+    if (rootProbe.discover(&error) &&
+        !candidates.contains(QDir::cleanPath(m_projectRootPath))) {
+        candidates.prepend(QDir::cleanPath(m_projectRootPath));
+    }
+
+    for (const QString& candidate : candidates) {
+        const QString relative = QDir(m_projectRootPath).relativeFilePath(candidate);
+        m_repositoryCombo->addItem(relative == QLatin1String(".")
+                                       ? QStringLiteral("<project root>")
+                                       : relative,
+                                   candidate);
+    }
+    if (m_repositoryCombo->count() == 0) {
+        m_repositoryLabel->setText(QStringLiteral(
+            "No Git repositories found. The project root is not inside a Git repository "
+            "and none of its subfolders (including Git submodules) contain one."));
+        if (!error.isEmpty()) {
+            m_repositoryLabel->setText(m_repositoryLabel->text() + QStringLiteral("\n%1").arg(error));
+        }
+        m_reloading = false;
+        return;
+    }
+    m_reloading = false;
+    loadRepositoryState();
+}
+
+void GitReviewDialog::loadRepositoryState() {
+    if (m_reloading) return;
     m_reviewDiff = GitDiffResult();
     m_diffPreview->clear();
     m_baseCombo->clear();
     m_targetCombo->clear();
     m_reviewButton->setEnabled(false);
+    m_modeLabel->clear();
+    m_statusLabel->clear();
+
+    const QString candidate = m_repositoryCombo->currentData().toString();
+    if (candidate.isEmpty()) return;
+    m_repository.setProjectRootPath(candidate);
 
     QString error;
     if (!m_repository.discover(&error)) {
-        m_repositoryLabel->setText(QStringLiteral("Git repository unavailable: %1").arg(error));
+        m_repositoryLabel->setText(QStringLiteral("Git repository unavailable at %1: %2")
+                                       .arg(QDir::toNativeSeparators(candidate), error));
         return;
     }
     m_repositoryLabel->setText(QStringLiteral("Repository: %1\nGit: %2")

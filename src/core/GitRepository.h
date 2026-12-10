@@ -39,6 +39,13 @@ public:
     QVector<GitCommitInfo> recentCommits(int limit = 100, QString* error = nullptr) const;
     GitDiffResult diffBetween(const QString& baseCommit, const QString& targetCommit) const;
 
+    // Returns clean absolute paths of directories that contain a ".git" entry
+    // (directory or file), so nested repositories, worktrees and Git submodules
+    // are all detected. Scanning is depth-limited and skips symlinks and ".git"
+    // internals; the result is ordered shallow-first and includes rootPath
+    // itself when it is a repository root.
+    static QVector<QString> findNestedRepositories(const QString& rootPath, int maxDepth = 8);
+
     static GitReviewRange defaultReviewRange(bool dirty, const QVector<GitCommitInfo>& commits);
     static QString workingTreeMarker() { return QStringLiteral("{working-tree}"); }
     static QString emptyTreeMarker() { return QStringLiteral("{empty-tree}"); }
