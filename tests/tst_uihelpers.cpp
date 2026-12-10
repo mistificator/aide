@@ -1,16 +1,19 @@
 #include <QtTest>
 #include <QAbstractItemView>
 #include <QComboBox>
+#include <QClipboard>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMimeData>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
@@ -28,6 +31,7 @@
 #include "ai/AiProvider.h"
 #include "ai/AiTaskQueue.h"
 #include "core/ProjectManager.h"
+#include "editor/SafeTextEdit.h"
 #include "ui/AgentDock.h"
 #include "ui/AgentSessionBrowserDialog.h"
 #include "ui/AgentTaskWizard.h"
@@ -40,6 +44,18 @@
 #include "ui/SkillSelectionComboBox.h"
 #include "testutils.h"
 
+class SafePlainTextEditProbe : public SafePlainTextEdit {
+public:
+    using SafePlainTextEdit::canInsertFromMimeData;
+    using SafePlainTextEdit::insertFromMimeData;
+};
+
+class SafeTextEditProbe : public SafeTextEdit {
+public:
+    using SafeTextEdit::canInsertFromMimeData;
+    using SafeTextEdit::insertFromMimeData;
+};
+
 class TestUiHelpers : public QObject {
     Q_OBJECT
 private slots:
@@ -49,6 +65,7 @@ private slots:
     void skillComboOpensOnFirstClickAndTogglesByMouse();
     void wizardBuildsCompleteRequest();
     void wizardSupportsCollectAndPatchTargetFileMode();
+    void pasteGuardsHandleInvalidAndRegularMimeData();
     void agentWizardHasDistinctIcon();
     void taskWizardAcceptsEmptyGoal();
     void agentDockShowsProgressAndFormattedTrace();
@@ -377,6 +394,52 @@ void TestUiHelpers::wizardSupportsCollectAndPatchTargetFileMode() {
     QCOMPARE(prefilled.request().scope, QStringLiteral("src"));
 
     ConfigManager::instance().setLastAgentTaskType({});
+}
+
+void TestUiHelpers::pasteGuardsHandleInvalidAndRegularMimeData() {
+    QMimeData emptyMimeData;
+    QMimeData textMimeData;
+    textMimeData.setText(QStringLiteral(" pasted text"));
+
+    SafePlainTextEditProbe plainEdit;
+    plainEdit.setPlainText(QStringLiteral("Initial"));
+    plainEdit.moveCursor(QTextCursor::End);
+    plainEdit.insertFromMimeData(nullptr);
+    plainEdit.insertFromMimeData(&emptyMimeData);
+    QVERIFY(!plainEdit.canInsertFromMimeData(nullptr));
+    QVERIFY(!plainEdit.canInsertFromMimeData(&emptyMimeData));
+    QCOMPARE(plainEdit.toPlainText(), QStringLiteral("Initial"));
+    QVERIFY(plainEdit.canInsertFromMimeData(&textMimeData));
+    plainEdit.insertFromMimeData(&textMimeData);
+    QCOMPARE(plainEdit.toPlainText(), QStringLiteral("Initial pasted text"));
+
+    SafeTextEditProbe textEdit;
+    textEdit.setPlainText(QStringLiteral("Initial"));
+    textEdit.moveCursor(QTextCursor::End);
+    textEdit.insertFromMimeData(nullptr);
+    textEdit.insertFromMimeData(&emptyMimeData);
+    QVERIFY(!textEdit.canInsertFromMimeData(nullptr));
+    QVERIFY(!textEdit.canInsertFromMimeData(&emptyMimeData));
+    QCOMPARE(textEdit.toPlainText(), QStringLiteral("Initial"));
+    QVERIFY(textEdit.canInsertFromMimeData(&textMimeData));
+    textEdit.insertFromMimeData(&textMimeData);
+    QCOMPARE(textEdit.toPlainText(), QStringLiteral("Initial pasted text"));
+
+    AgentTaskWizard wizard(QStringLiteral("Initial"), {}, {}, {});
+    auto* goalEdit = wizard.findChild<QPlainTextEdit*>(QStringLiteral("agentGoalEdit"));
+    QVERIFY(goalEdit);
+    QVERIFY(dynamic_cast<SafePlainTextEdit*>(goalEdit));
+    goalEdit->moveCursor(QTextCursor::End);
+
+    QGuiApplication::clipboard()->setMimeData(new QMimeData);
+    goalEdit->paste();
+    QCOMPARE(wizard.goalText(), QStringLiteral("Initial"));
+
+    auto* clipboardText = new QMimeData;
+    clipboardText->setText(QStringLiteral(" from clipboard"));
+    QGuiApplication::clipboard()->setMimeData(clipboardText);
+    goalEdit->paste();
+    QCOMPARE(wizard.goalText(), QStringLiteral("Initial from clipboard"));
 }
 
 void TestUiHelpers::agentWizardHasDistinctIcon() {

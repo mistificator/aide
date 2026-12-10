@@ -14,6 +14,7 @@
 #include "../core/ProjectManager.h"
 #include "../core/SkillRegistry.h"
 #include "../editor/EditorTabWidget.h"
+#include "../editor/SafeTextEdit.h"
 #include "../ai/AiProvider.h"
 #include "../ai/AiTaskQueue.h"
 #include "../ai/SummaryWorker.h"
@@ -1329,7 +1330,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
     promptLay->addWidget(new QLabel(
         "Enter instructions for the LLM (response will be generated as a Markdown document in a separate window):",
         promptBox));
-    auto* promptEdit = new QPlainTextEdit(promptBox);
+    auto* promptEdit = new SafePlainTextEdit(promptBox);
     promptEdit->setPlaceholderText(
         documentMode
             ? "e.g. Analyze the manuscript structure, check continuity, edit selected chapters, or draft new documents..."

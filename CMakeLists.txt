@@ -120,6 +120,8 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/syntax/LexicalHighlighter.cpp
     src/syntax/ThemeAndSyntaxDownloader.h
     src/syntax/ThemeAndSyntaxDownloader.cpp
+    src/editor/SafeTextEdit.h
+    src/editor/SafeTextEdit.cpp
     src/editor/CodeEditor.h
     src/editor/CodeEditor.cpp
     src/editor/EditorTabWidget.h

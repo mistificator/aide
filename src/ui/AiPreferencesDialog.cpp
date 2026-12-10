@@ -9,7 +9,7 @@
 #include <QGroupBox>
 #include <QComboBox>
 #include <QLineEdit>
-#include <QPlainTextEdit>
+#include "../editor/SafeTextEdit.h"
 #include <QDoubleSpinBox>
 #include <QSpinBox>
 #include <QPushButton>
@@ -1221,7 +1221,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     extHeaderRow->addWidget(syncSyntaxExtBtn);
     filterLay->addLayout(extHeaderRow);
 
-    m_allowedExtensionsEdit = new QPlainTextEdit(behCfg.summaryAllowedExtensions.join(", "), filterGroup);
+    m_allowedExtensionsEdit = new SafePlainTextEdit(behCfg.summaryAllowedExtensions.join(", "), filterGroup);
     m_allowedExtensionsEdit->setPlaceholderText("cpp, h, c, py, sh, sql, js, ts...");
     m_allowedExtensionsEdit->setMaximumHeight(85);
     filterLay->addWidget(m_allowedExtensionsEdit);
@@ -1229,7 +1229,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     filterLay->addWidget(new QLabel(
         "Ignored Folders for Recursive Summary (comma-separated names or wildcards, e.g. .*, build, node_modules):",
         filterGroup));
-    m_ignoredDirsEdit = new QPlainTextEdit(behCfg.summaryIgnoredDirs.join(", "), filterGroup);
+    m_ignoredDirsEdit = new SafePlainTextEdit(behCfg.summaryIgnoredDirs.join(", "), filterGroup);
     m_ignoredDirsEdit->setPlaceholderText(".*, build, build-*, cmake-build-*, out, dist, bin, obj, node_modules, __pycache__, venv...");
     m_ignoredDirsEdit->setMaximumHeight(75);
     filterLay->addWidget(m_ignoredDirsEdit);
@@ -1263,7 +1263,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     promptsGroupLay->addWidget(m_promptHintLabel);
 
     promptsGroupLay->addWidget(new QLabel("Prompt instruction or agent workflow sent to the LLM:", promptsGroup));
-    m_promptEdit = new QPlainTextEdit(promptsGroup);
+    m_promptEdit = new SafePlainTextEdit(promptsGroup);
     m_promptEdit->setPlaceholderText("Enter prompt template for the selected AI action...");
     promptsGroupLay->addWidget(m_promptEdit, 1);
 

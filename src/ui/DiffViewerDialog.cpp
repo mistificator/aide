@@ -8,7 +8,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
-#include <QPlainTextEdit>
+#include "../editor/SafeTextEdit.h"
 #include <QPushButton>
 #include <QScrollBar>
 #include <QShortcut>
@@ -324,8 +324,8 @@ DiffViewerDialog::DiffViewerDialog(const QString& fileTitle,
     mainLay->addLayout(headerRow);
 
     auto* splitter = new QSplitter(Qt::Horizontal, this);
-    m_leftPane = new QPlainTextEdit(splitter);
-    m_rightPane = new QPlainTextEdit(splitter);
+    m_leftPane = new SafePlainTextEdit(splitter);
+    m_rightPane = new SafePlainTextEdit(splitter);
 
     m_leftScrollBar = new DiffMarkerScrollBar(Qt::Vertical, m_leftPane);
     m_leftScrollBar->setObjectName(QStringLiteral("diffLeftScrollBar"));

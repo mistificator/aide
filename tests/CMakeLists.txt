@@ -32,6 +32,7 @@ add_library(aide_test_support STATIC
     ${CMAKE_SOURCE_DIR}/src/syntax/ColorScheme.cpp
     ${CMAKE_SOURCE_DIR}/src/syntax/LexicalHighlighter.cpp
     ${CMAKE_SOURCE_DIR}/src/syntax/ThemeAndSyntaxDownloader.cpp
+    ${CMAKE_SOURCE_DIR}/src/editor/SafeTextEdit.cpp
     ${CMAKE_SOURCE_DIR}/src/editor/CodeEditor.cpp
     ${CMAKE_SOURCE_DIR}/src/editor/EditorTabWidget.cpp
     ${CMAKE_SOURCE_DIR}/src/ui/SkillSelectionComboBox.cpp

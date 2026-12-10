@@ -1,6 +1,6 @@
 // src/editor/CodeEditor.h
 #pragma once
-#include <QPlainTextEdit>
+#include "SafeTextEdit.h"
 #include <QTextCursor>
 #include <QVector>
 #include "../syntax/ColorScheme.h"
@@ -21,7 +21,7 @@ enum class AiEditAction {
 QString aiEditActionKey(AiEditAction action);
 QString aiEditActionLabel(AiEditAction action, ProjectMode projectMode);
 
-class CodeEditor : public QPlainTextEdit {
+class CodeEditor : public SafePlainTextEdit {
     Q_OBJECT
 public:
     explicit CodeEditor(QWidget* parent = nullptr);

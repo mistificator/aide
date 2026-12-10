@@ -2,7 +2,7 @@
 #include "AiDebugConsoleDock.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
-#include <QPlainTextEdit>
+#include "../editor/SafeTextEdit.h"
 #include <QPushButton>
 #include <QCheckBox>
 #include <QDateTime>
@@ -24,7 +24,7 @@ AiDebugConsoleDock::AiDebugConsoleDock(QWidget* parent)
     topBar->addStretch();
     topBar->addWidget(clearBtn);
 
-    m_logView = new QPlainTextEdit(container);
+    m_logView = new SafePlainTextEdit(container);
     m_logView->setReadOnly(true);
     m_logView->setMaximumBlockCount(5000);
     m_logView->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));

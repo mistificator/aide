@@ -123,7 +123,7 @@ bool showWrappedPromptDialog(QWidget* parent,
         }
     }
 
-    auto* edit = new QPlainTextEdit(&dlg);
+    auto* edit = new SafePlainTextEdit(&dlg);
     edit->setPlainText(initialText);
     edit->setLineWrapMode(QPlainTextEdit::WidgetWidth);
     edit->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
@@ -210,7 +210,7 @@ QString aiEditActionLabel(AiEditAction action, ProjectMode projectMode) {
 }
 
 CodeEditor::CodeEditor(QWidget* parent)
-    : QPlainTextEdit(parent),
+    : SafePlainTextEdit(parent),
     m_lineNumberArea(new LineNumberArea(this)),
     m_highlighter(new LexicalHighlighter(document())) {
     QFont font = QFontDatabase::systemFont(QFontDatabase::FixedFont);

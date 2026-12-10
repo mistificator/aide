@@ -14,7 +14,7 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
-#include <QPlainTextEdit>
+#include "../editor/SafeTextEdit.h"
 #include <QPushButton>
 #include <QScreen>
 #include <QSplitter>
@@ -132,17 +132,17 @@ AgentSessionBrowserDialog::AgentSessionBrowserDialog(AgentSession* session, QWid
 
     m_previewTabs = new QTabWidget(splitter);
 
-    m_resultPreview = new QTextEdit(m_previewTabs);
+    m_resultPreview = new SafeTextEdit(m_previewTabs);
     m_resultPreview->setObjectName(QStringLiteral("sessionBrowserResultPreview"));
     m_resultPreview->setReadOnly(true);
     MarkdownRenderer::configureViewer(m_resultPreview);
 
-    m_activityPreview = new QPlainTextEdit(m_previewTabs);
+    m_activityPreview = new SafePlainTextEdit(m_previewTabs);
     m_activityPreview->setObjectName(QStringLiteral("sessionBrowserActivityPreview"));
     m_activityPreview->setReadOnly(true);
     m_activityPreview->setLineWrapMode(QPlainTextEdit::WidgetWidth);
 
-    m_detailsPreview = new QPlainTextEdit(m_previewTabs);
+    m_detailsPreview = new SafePlainTextEdit(m_previewTabs);
     m_detailsPreview->setObjectName(QStringLiteral("sessionBrowserDetailsPreview"));
     m_detailsPreview->setReadOnly(true);
     m_detailsPreview->setLineWrapMode(QPlainTextEdit::WidgetWidth);

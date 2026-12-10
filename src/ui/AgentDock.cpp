@@ -4,7 +4,7 @@
 #include <QColor>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QPlainTextEdit>
+#include "../editor/SafeTextEdit.h"
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollBar>
@@ -64,12 +64,12 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
     layout->addWidget(m_progressBar);
 
     m_tabs = new QTabWidget(page);
-    m_activityView = new QPlainTextEdit(m_tabs);
+    m_activityView = new SafePlainTextEdit(m_tabs);
     m_activityView->setObjectName(QStringLiteral("agentActivityView"));
     m_activityView->setReadOnly(true);
     m_activityView->document()->setMaximumBlockCount(3000);
     m_activityView->setLineWrapMode(QPlainTextEdit::WidgetWidth);
-    m_stateView = new QPlainTextEdit(m_tabs);
+    m_stateView = new SafePlainTextEdit(m_tabs);
     m_stateView->setObjectName(QStringLiteral("agentStateView"));
     m_stateView->setReadOnly(true);
     m_stateView->setLineWrapMode(QPlainTextEdit::WidgetWidth);

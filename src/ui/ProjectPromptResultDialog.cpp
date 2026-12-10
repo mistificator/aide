@@ -10,7 +10,7 @@
 #include <QHBoxLayout>
 #include <QSplitter>
 #include <QTextEdit>
-#include <QPlainTextEdit>
+#include "../editor/SafeTextEdit.h"
 #include <QTreeWidget>
 #include <QHeaderView>
 #include <QLabel>
@@ -161,11 +161,11 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
 
     // Левая панель: Markdown-документ (Rendered / Raw)
     m_leftStack = new QStackedWidget(mainSplitter);
-    m_renderedView = new QTextEdit(m_leftStack);
+    m_renderedView = new SafeTextEdit(m_leftStack);
     m_renderedView->setReadOnly(true);
     MarkdownRenderer::configureViewer(m_renderedView);
 
-    m_rawView = new QPlainTextEdit(m_leftStack);
+    m_rawView = new SafePlainTextEdit(m_leftStack);
     m_rawView->setReadOnly(m_viewerMode == MarkdownViewerMode::MarkdownDocumentViewer);
     QFont monoFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     monoFont.setPointSize(10);
@@ -216,7 +216,7 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
     m_snippetHeaderLabel->setStyleSheet("color: #888899; font-size: 11px; font-weight: bold;");
     m_snippetHeaderLabel->setWordWrap(true);
 
-    m_snippetCodeEdit = new QPlainTextEdit(previewBox);
+    m_snippetCodeEdit = new SafePlainTextEdit(previewBox);
     m_snippetCodeEdit->setReadOnly(true); // Редактирование разрешено только в режиме View Raw Markdown
     m_snippetCodeEdit->setFont(monoFont);
     m_snippetCodeEdit->setLineWrapMode(QPlainTextEdit::NoWrap);
@@ -291,7 +291,7 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
     followUpLay->setContentsMargins(0, 4, 0, 0);
     followUpLay->setSpacing(6);
 
-    m_followUpEdit = new QPlainTextEdit(m_followUpBox);
+    m_followUpEdit = new SafePlainTextEdit(m_followUpBox);
     m_followUpEdit->setPlaceholderText("Continue request / ask follow-up question (previous project context and AI responses are preserved)...");
     m_followUpEdit->setMaximumHeight(64);
     m_followUpEdit->setEnabled(false);

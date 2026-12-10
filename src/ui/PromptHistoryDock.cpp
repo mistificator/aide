@@ -8,7 +8,7 @@
 #include <QScrollArea>
 #include <QLineEdit>
 #include <QListWidget>
-#include <QPlainTextEdit>
+#include "../editor/SafeTextEdit.h"
 #include <QPushButton>
 #include <QToolButton>
 #include <QLabel>
@@ -163,7 +163,7 @@ PromptHistoryDock::PromptHistoryDock(QWidget* parent)
     editBodyLay->setContentsMargins(0, 0, 0, 0);
     editBodyLay->setSpacing(4);
 
-    m_editorEdit = new QPlainTextEdit(editBody);
+    m_editorEdit = new SafePlainTextEdit(editBody);
     m_editorEdit->setPlaceholderText("Select a prompt above to edit its text directly, or type a new prompt and click '+ Add as New'...");
     m_editorEdit->setMinimumHeight(72);
     editBodyLay->addWidget(m_editorEdit, 1);
@@ -211,22 +211,22 @@ PromptHistoryDock::PromptHistoryDock(QWidget* parent)
     advForm->setContentsMargins(8, 2, 0, 2);
     advForm->setSpacing(4);
 
-    m_expectedEdit = new QPlainTextEdit(m_advancedContainer);
+    m_expectedEdit = new SafePlainTextEdit(m_advancedContainer);
     m_expectedEdit->setObjectName(QStringLiteral("historyExpectedEdit"));
     m_expectedEdit->setPlaceholderText("Optional: expected result / behavior");
     m_expectedEdit->setMaximumHeight(48);
 
-    m_actualEdit = new QPlainTextEdit(m_advancedContainer);
+    m_actualEdit = new SafePlainTextEdit(m_advancedContainer);
     m_actualEdit->setObjectName(QStringLiteral("historyActualEdit"));
     m_actualEdit->setPlaceholderText("Optional: actual result / symptoms");
     m_actualEdit->setMaximumHeight(48);
 
-    m_acceptanceEdit = new QPlainTextEdit(m_advancedContainer);
+    m_acceptanceEdit = new SafePlainTextEdit(m_advancedContainer);
     m_acceptanceEdit->setObjectName(QStringLiteral("historyAcceptanceEdit"));
     m_acceptanceEdit->setPlaceholderText("Optional: acceptance criteria");
     m_acceptanceEdit->setMaximumHeight(48);
 
-    m_constraintsEdit = new QPlainTextEdit(m_advancedContainer);
+    m_constraintsEdit = new SafePlainTextEdit(m_advancedContainer);
     m_constraintsEdit->setObjectName(QStringLiteral("historyConstraintsEdit"));
     m_constraintsEdit->setPlaceholderText("Optional: hard constraints");
     m_constraintsEdit->setMaximumHeight(48);

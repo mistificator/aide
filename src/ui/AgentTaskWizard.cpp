@@ -16,7 +16,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
-#include <QPlainTextEdit>
+#include "../editor/SafeTextEdit.h"
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
@@ -318,7 +318,8 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
 
     auto* taskGroup = new QGroupBox(QStringLiteral("Task Definition"), page);
     auto* taskLayout = new QVBoxLayout(taskGroup);
-    m_goalEdit = new QPlainTextEdit(initialGoal, taskGroup);
+    m_goalEdit = new SafePlainTextEdit(initialGoal, taskGroup);
+    m_goalEdit->setObjectName(QStringLiteral("agentGoalEdit"));
     m_goalEdit->setPlaceholderText(QStringLiteral("What should the agent achieve? Be specific about one focused outcome."));
     m_goalEdit->setMaximumHeight(105);
     taskLayout->addWidget(new QLabel(QStringLiteral("Goal / requested outcome:"), taskGroup));
@@ -338,19 +339,19 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     m_advancedContainer->setObjectName(QStringLiteral("advancedDetailsContainer"));
     auto* detailsForm = new QFormLayout(m_advancedContainer);
     detailsForm->setContentsMargins(14, 2, 0, 2);
-    m_expectedEdit = new QPlainTextEdit(m_advancedContainer);
+    m_expectedEdit = new SafePlainTextEdit(m_advancedContainer);
     m_expectedEdit->setObjectName(QStringLiteral("expectedEdit"));
     m_expectedEdit->setPlaceholderText(QStringLiteral("Optional: expected behavior or definition of done"));
     m_expectedEdit->setMaximumHeight(65);
-    m_actualEdit = new QPlainTextEdit(m_advancedContainer);
+    m_actualEdit = new SafePlainTextEdit(m_advancedContainer);
     m_actualEdit->setObjectName(QStringLiteral("actualEdit"));
     m_actualEdit->setPlaceholderText(QStringLiteral("For bugs: observed behavior, error or symptom"));
     m_actualEdit->setMaximumHeight(65);
-    m_acceptanceEdit = new QPlainTextEdit(m_advancedContainer);
+    m_acceptanceEdit = new SafePlainTextEdit(m_advancedContainer);
     m_acceptanceEdit->setObjectName(QStringLiteral("acceptanceEdit"));
     m_acceptanceEdit->setPlaceholderText(QStringLiteral("Optional: concrete criteria the final result must satisfy"));
     m_acceptanceEdit->setMaximumHeight(65);
-    m_constraintsEdit = new QPlainTextEdit(m_advancedContainer);
+    m_constraintsEdit = new SafePlainTextEdit(m_advancedContainer);
     m_constraintsEdit->setObjectName(QStringLiteral("constraintsEdit"));
     m_constraintsEdit->setPlaceholderText(QStringLiteral("Optional: compatibility, style, forbidden changes or other hard constraints"));
     m_constraintsEdit->setMaximumHeight(65);
@@ -440,7 +441,7 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     layout->addWidget(executionGroup);
 
     layout->addWidget(new QLabel(QStringLiteral("Generated task preview (execution policy + pinned goal):"), page));
-    m_previewEdit = new QPlainTextEdit(page);
+    m_previewEdit = new SafePlainTextEdit(page);
     m_previewEdit->setReadOnly(true);
     m_previewEdit->setMinimumHeight(180);
     layout->addWidget(m_previewEdit);

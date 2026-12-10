@@ -1,5 +1,6 @@
 // src/editor/EditorTabWidget.cpp
 #include "EditorTabWidget.h"
+#include "SafeTextEdit.h"
 #include "../core/ConfigManager.h"
 #include "../ui/MarkdownRenderer.h"
 #include "../ui/ProjectPromptResultDialog.h"
@@ -173,7 +174,7 @@ void EditorTabWidget::setTabMarkdownViewMode(QWidget* rawPage, MarkdownTabViewMo
 
     if (mode == MarkdownTabViewMode::RenderedMarkdown) {
         if (!page->renderedViewer) {
-            page->renderedViewer = new QTextEdit(page->stack);
+            page->renderedViewer = new SafeTextEdit(page->stack);
             page->renderedViewer->setReadOnly(true);
             MarkdownRenderer::configureViewer(page->renderedViewer);
             page->stack->addWidget(page->renderedViewer);

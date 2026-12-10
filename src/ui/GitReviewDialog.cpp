@@ -6,7 +6,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMessageBox>
-#include <QPlainTextEdit>
+#include "../editor/SafeTextEdit.h"
 #include <QPushButton>
 #include <QVBoxLayout>
 
@@ -58,7 +58,7 @@ GitReviewDialog::GitReviewDialog(const QString& projectRootPath,
     m_statusLabel = new QLabel(this);
     m_statusLabel->setWordWrap(true);
     layout->addWidget(m_statusLabel);
-    m_diffPreview = new QPlainTextEdit(this);
+    m_diffPreview = new SafePlainTextEdit(this);
     m_diffPreview->setReadOnly(true);
     m_diffPreview->setLineWrapMode(QPlainTextEdit::NoWrap);
     layout->addWidget(m_diffPreview, 1);
