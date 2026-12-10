@@ -2,10 +2,9 @@
 #include <QApplication>
 #include <QJsonObject>
 #include <QPlainTextEdit>
-#include <QRegularExpression>
 #include <QTemporaryDir>
+#include <QTextCursor>
 #include <QTimer>
-#include <algorithm>
 #include "agent/WorkspaceTools.h"
 #include "core/ProjectManager.h"
 #include "editor/EditorTabWidget.h"
@@ -24,6 +23,7 @@ private slots:
     void outlinesAndAsynchronousTextSearch();
     void readOnlyAndPatchValidation();
     void approvedPatchChangesOnlyUnsavedBuffer();
+    void editedDiffContentIsAppliedToUnsavedBuffer();
     void createFileUsesEmptyDiffAndSupportsFollowupPatch();
     void numberedPatchFragmentIsNormalizedSafely();
     void patchMatchesTrailingWhitespaceAndAdjustsIndentation();
@@ -279,6 +279,46 @@ void TestWorkspaceTools::approvedPatchChangesOnlyUnsavedBuffer() {
     QVERIFY(limited.content.contains(QStringLiteral("limit")));
 }
 
+void TestWorkspaceTools::editedDiffContentIsAppliedToUnsavedBuffer() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/a.cpp");
+    const QString before = QStringLiteral("int value = 1;\n");
+    QVERIFY(TestUtils::writeFile(path, before.toUtf8()));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setAccessPolicy({QStringLiteral("src"), {}, false, 1});
+    const QJsonObject patch{{QStringLiteral("path"), QStringLiteral("src/a.cpp")},
+                            {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before.toUtf8())},
+                            {QStringLiteral("old_text"), QStringLiteral("value = 1")},
+                            {QStringLiteral("new_text"), QStringLiteral("value = 2")}};
+
+    QTimer dialogTimer;
+    dialogTimer.setInterval(50);
+    connect(&dialogTimer, &QTimer::timeout, &tools, [&] {
+        auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        auto* rightPane = dialog->findChild<QPlainTextEdit*>(QStringLiteral("diffRightPane"));
+        QVERIFY(rightPane);
+        QTextCursor cursor(rightPane->document());
+        cursor.select(QTextCursor::Document);
+        cursor.insertText(QStringLiteral("int value = 7;\n"));
+        dialog->accept();
+    });
+    dialogTimer.start();
+    const WorkspaceToolResult accepted = execute(tools, QStringLiteral("apply_patch"), patch);
+    dialogTimer.stop();
+
+    QVERIFY2(accepted.success, qPrintable(accepted.content));
+    CodeEditor* editor = tabs.findEditorByPath(path);
+    QVERIFY(editor);
+    QCOMPARE(editor->toPlainText(), QStringLiteral("int value = 7;\n"));
+    QVERIFY(editor->document()->isModified());
+    QCOMPARE(TestUtils::readFile(path), before.toUtf8());
+}
+
 void TestWorkspaceTools::createFileUsesEmptyDiffAndSupportsFollowupPatch() {
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
@@ -320,15 +360,11 @@ void TestWorkspaceTools::createFileUsesEmptyDiffAndSupportsFollowupPatch() {
     connect(&dialogTimer, &QTimer::timeout, &tools, [&] {
         auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget());
         if (!dialog) return;
-        auto panes = dialog->findChildren<QPlainTextEdit*>();
-        QCOMPARE(panes.size(), 2);
-        std::sort(panes.begin(), panes.end(), [dialog](const QPlainTextEdit* a, const QPlainTextEdit* b) {
-            return a->mapTo(dialog, QPoint(0, 0)).x() < b->mapTo(dialog, QPoint(0, 0)).x();
-        });
-        QString leftText = panes.constFirst()->toPlainText();
-        leftText.remove(QRegularExpression(QStringLiteral(R"((?m)^[ \t]*(?:\d+[ \t]+(?:[-+][ \t]+)?)?)")));
-        QVERIFY(leftText.trimmed().isEmpty());
-        QVERIFY(panes.constLast()->toPlainText().contains(QStringLiteral("# Draft")));
+        auto* leftPane = dialog->findChild<QPlainTextEdit*>(QStringLiteral("diffLeftPane"));
+        auto* rightPane = dialog->findChild<QPlainTextEdit*>(QStringLiteral("diffRightPane"));
+        QVERIFY(leftPane && rightPane);
+        QVERIFY(leftPane->toPlainText().isEmpty());
+        QVERIFY(rightPane->toPlainText().contains(QStringLiteral("# Draft")));
         dialog->accept();
     });
     dialogTimer.start();

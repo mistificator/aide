@@ -1859,7 +1859,8 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
         return failure(QStringLiteral("The editor changed while the diff was open. No changes were applied; re-read and retry."));
     }
 
-    const QString appliedContent = editorStrippedBom ? workingAfter : after;
+    QString appliedContent = normalizeLineEndings(dialog.editedText());
+    if (editorStrippedBom && appliedContent.startsWith(QChar(0xFEFF))) appliedContent.remove(0, 1);
     editor->replaceContentUnsaved(appliedContent);
 
     const QString shaAfter = ProjectManager::computeSha256(appliedContent.toUtf8());
@@ -1945,10 +1946,14 @@ WorkspaceToolResult WorkspaceTools::createFile(const QJsonObject& arguments) {
         return failure(QStringLiteral("The target file appeared or was opened while the diff was open. No changes were applied; inspect it and use apply_patch if appropriate."));
     }
 
-    CodeEditor* editor = tabs->openNewFile(absolute, content);
+    const QString approvedContent = normalizeLineEndings(dialog.editedText());
+    if (approvedContent.size() > 200000) {
+        return failure(QStringLiteral("New file content exceeds the 200000-character safety limit."));
+    }
+    CodeEditor* editor = tabs->openNewFile(absolute, approvedContent);
     if (!editor) return failure(QStringLiteral("Could not create the new unsaved editor buffer."));
 
-    const QString shaAfter = ProjectManager::computeSha256(content.toUtf8());
+    const QString shaAfter = ProjectManager::computeSha256(approvedContent.toUtf8());
     WorkspaceToolResult result;
     result.success = true;
     result.content = QString("NEW FILE PREPARED IN UNSAVED EDITOR BUFFER: %1\nSHA256 AFTER: %2\nThe user must review and save the tab; AIDE did not write the file to disk. Use apply_patch with this SHA256 for subsequent changes.")

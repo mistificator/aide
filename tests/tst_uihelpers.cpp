@@ -1,5 +1,6 @@
 #include <QtTest>
 #include <QAbstractItemView>
+#include <QAction>
 #include <QComboBox>
 #include <QClipboard>
 #include <QCoreApplication>
@@ -13,6 +14,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMenu>
 #include <QMimeData>
 #include <QPlainTextEdit>
 #include <QProgressBar>
@@ -23,7 +25,9 @@
 #include <QStandardItemModel>
 #include <QTableWidget>
 #include <QTemporaryDir>
+#include <QTextBlock>
 #include <QTextEdit>
+#include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
 #include "agent/AgentSession.h"
@@ -75,6 +79,7 @@ private slots:
     void promptResultEmitsRawMarkdownForNewAgentTask();
     void agentDockSessionsButtonAndSessionBrowserDialog();
     void diffViewerShowsBeforeAndAfter();
+    void diffViewerSupportsEditingBlockActionsAndUndoRedo();
     void promptResultStreamingModesAndSnippets();
     void projectFileSelectorPresets();
 
@@ -950,15 +955,15 @@ void TestUiHelpers::diffViewerShowsBeforeAndAfter() {
                             newLines.join(QLatin1Char('\n')), QStringLiteral("cpp"));
     const auto panes = dialog.findChildren<QPlainTextEdit*>();
     QCOMPARE(panes.size(), 2);
-    bool foundOld = false;
-    bool foundNew = false;
-    for (QPlainTextEdit* pane : panes) {
-        foundOld = foundOld || pane->toPlainText().contains(QStringLiteral("oldValue"));
-        foundNew = foundNew || pane->toPlainText().contains(QStringLiteral("newValue"));
-        QVERIFY(pane->isReadOnly());
-    }
-    QVERIFY(foundOld);
-    QVERIFY(foundNew);
+    auto* leftPane = dialog.findChild<QPlainTextEdit*>(QStringLiteral("diffLeftPane"));
+    auto* rightPane = dialog.findChild<QPlainTextEdit*>(QStringLiteral("diffRightPane"));
+    QVERIFY(leftPane && rightPane);
+    QVERIFY(leftPane->isReadOnly());
+    QVERIFY(!rightPane->isReadOnly());
+    QCOMPARE(leftPane->toPlainText(), oldLines.join(QLatin1Char('\n')));
+    QCOMPARE(rightPane->toPlainText(), newLines.join(QLatin1Char('\n')));
+    QVERIFY(dialog.findChild<QWidget*>(QStringLiteral("diffLeftLineNumberArea")));
+    QVERIFY(dialog.findChild<QWidget*>(QStringLiteral("diffRightLineNumberArea")));
 
     auto* prevBtn = dialog.findChild<QPushButton*>(QStringLiteral("diffPrevButton"));
     auto* nextBtn = dialog.findChild<QPushButton*>(QStringLiteral("diffNextButton"));
@@ -1027,6 +1032,114 @@ void TestUiHelpers::diffViewerShowsBeforeAndAfter() {
     QVERIFY(!idPrev->isEnabled());
     QVERIFY(!idNext->isEnabled());
     QCOMPARE(idLabel->text(), QStringLiteral("No differences"));
+}
+
+void TestUiHelpers::diffViewerSupportsEditingBlockActionsAndUndoRedo() {
+    const QString oldText = QStringLiteral("alpha\nremoved\nomega");
+    const QString newText = QStringLiteral("alpha\nadded\nomega");
+    DiffViewerDialog dialog(QStringLiteral("file.cpp"), oldText, newText, QStringLiteral("cpp"));
+    auto* leftPane = dialog.findChild<QPlainTextEdit*>(QStringLiteral("diffLeftPane"));
+    auto* rightPane = dialog.findChild<QPlainTextEdit*>(QStringLiteral("diffRightPane"));
+    auto* undoButton = dialog.findChild<QPushButton*>(QStringLiteral("diffUndoButton"));
+    auto* redoButton = dialog.findChild<QPushButton*>(QStringLiteral("diffRedoButton"));
+    QVERIFY(leftPane && rightPane && undoButton && redoButton);
+    dialog.show();
+    QCoreApplication::processEvents();
+    QCOMPARE(dialog.hunkCount(), 1);
+    QVERIFY(!undoButton->isEnabled());
+    QVERIFY(!redoButton->isEnabled());
+
+    auto triggerBlockAction = [](DiffViewerDialog& owner, QPlainTextEdit* pane,
+                                 int blockNumber, const QString& actionName) {
+        bool triggered = false;
+        QTimer menuTimer;
+        menuTimer.setInterval(20);
+        QObject::connect(&menuTimer, &QTimer::timeout, &owner, [&] {
+            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            if (!menu) return;
+            QAction* requested = nullptr;
+            for (QAction* action : menu->actions()) {
+                if (action->objectName() == actionName) {
+                    requested = action;
+                    break;
+                }
+            }
+            if (!requested) {
+                menu->close();
+                return;
+            }
+            triggered = true;
+            requested->trigger();
+            menu->close();
+        });
+        menuTimer.start();
+        const QTextBlock block = pane->document()->findBlockByNumber(blockNumber);
+        QVERIFY(block.isValid());
+        const QPoint pos = pane->cursorRect(QTextCursor(block)).center();
+        emit pane->customContextMenuRequested(pos);
+        menuTimer.stop();
+        QVERIFY(triggered);
+    };
+
+    triggerBlockAction(dialog, rightPane, 1, QStringLiteral("diffInsertRemovedAbove"));
+    QCOMPARE(dialog.editedText(), QStringLiteral("alpha\nremoved\nadded\nomega"));
+    QVERIFY(undoButton->isEnabled());
+    undoButton->click();
+    QCOMPARE(dialog.editedText(), newText);
+
+    triggerBlockAction(dialog, rightPane, 1, QStringLiteral("diffInsertRemovedBelow"));
+    QCOMPARE(dialog.editedText(), QStringLiteral("alpha\nadded\nremoved\nomega"));
+    undoButton->click();
+    QCOMPARE(dialog.editedText(), newText);
+
+    triggerBlockAction(dialog, rightPane, 1, QStringLiteral("diffReplaceWithRemoved"));
+    QCOMPARE(dialog.editedText(), oldText);
+    QCOMPARE(dialog.hunkCount(), 0);
+    QVERIFY(leftPane->extraSelections().isEmpty());
+    QVERIFY(rightPane->extraSelections().isEmpty());
+    undoButton->click();
+    QCOMPARE(dialog.editedText(), newText);
+    QCOMPARE(dialog.hunkCount(), 1);
+
+    triggerBlockAction(dialog, rightPane, 1, QStringLiteral("diffDeleteAddedBlock"));
+    QCOMPARE(dialog.editedText(), QStringLiteral("alpha\nomega"));
+    QCOMPARE(dialog.hunkCount(), 1);
+    QVERIFY(!leftPane->extraSelections().isEmpty());
+    QVERIFY(rightPane->extraSelections().isEmpty());
+    undoButton->click();
+    QCOMPARE(dialog.editedText(), newText);
+    QVERIFY(redoButton->isEnabled());
+    redoButton->click();
+    QCOMPARE(dialog.editedText(), QStringLiteral("alpha\nomega"));
+    undoButton->click();
+    QCOMPARE(dialog.editedText(), newText);
+
+    QTextCursor editCursor(rightPane->document());
+    editCursor.select(QTextCursor::Document);
+    editCursor.insertText(oldText);
+    QCOMPARE(dialog.editedText(), oldText);
+    QCOMPARE(dialog.hunkCount(), 0);
+    undoButton->click();
+    QCOMPARE(dialog.editedText(), newText);
+    QCOMPARE(dialog.hunkCount(), 1);
+    QVERIFY(!leftPane->extraSelections().isEmpty());
+    QVERIFY(!rightPane->extraSelections().isEmpty());
+    redoButton->click();
+    QCOMPARE(dialog.editedText(), oldText);
+    QCOMPARE(dialog.hunkCount(), 0);
+    undoButton->click();
+    QCOMPARE(dialog.editedText(), newText);
+
+    DiffViewerDialog removedOnly(QStringLiteral("removed.cpp"),
+                                 QStringLiteral("alpha\nremoved\nomega"),
+                                 QStringLiteral("alpha\nomega"), QStringLiteral("cpp"));
+    auto* removedLeft = removedOnly.findChild<QPlainTextEdit*>(QStringLiteral("diffLeftPane"));
+    QVERIFY(removedLeft);
+    removedOnly.show();
+    QCoreApplication::processEvents();
+    triggerBlockAction(removedOnly, removedLeft, 1, QStringLiteral("diffInsertRemovedAbove"));
+    QCOMPARE(removedOnly.editedText(), QStringLiteral("alpha\nremoved\nomega"));
+    QCOMPARE(removedOnly.hunkCount(), 0);
 }
 
 void TestUiHelpers::promptResultStreamingModesAndSnippets() {

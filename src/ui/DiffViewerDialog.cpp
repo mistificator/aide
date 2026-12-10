@@ -3,10 +3,12 @@
 #include "../syntax/LexicalHighlighter.h"
 #include "../syntax/ColorScheme.h"
 #include "../core/ConfigManager.h"
+#include <QAction>
 #include <QDialogButtonBox>
 #include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QMenu>
 #include <QPainter>
 #include "../editor/SafeTextEdit.h"
 #include <QPushButton>
@@ -17,10 +19,109 @@
 #include <QStyle>
 #include <QStyleOptionSlider>
 #include <QTextBlock>
+#include <QTextDocument>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QVector>
 #include <algorithm>
+
+class DiffTextEdit : public SafePlainTextEdit {
+public:
+    explicit DiffTextEdit(QWidget* parent = nullptr);
+
+    int lineNumberAreaWidth() const;
+    void lineNumberAreaPaintEvent(QPaintEvent* event);
+    QWidget* lineNumberArea() const { return m_lineNumberArea; }
+    void setLineNumberColors(const QColor& background, const QColor& foreground);
+
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
+private:
+    void updateLineNumberAreaWidth();
+    void updateLineNumberArea(const QRect& rect, int dy);
+
+    QWidget* m_lineNumberArea = nullptr;
+    QColor m_lineNumberBackground;
+    QColor m_lineNumberForeground;
+};
+
+class DiffLineNumberArea : public QWidget {
+public:
+    explicit DiffLineNumberArea(DiffTextEdit* editor) : QWidget(editor), m_editor(editor) {}
+    QSize sizeHint() const override { return {m_editor->lineNumberAreaWidth(), 0}; }
+
+protected:
+    void paintEvent(QPaintEvent* event) override { m_editor->lineNumberAreaPaintEvent(event); }
+
+private:
+    DiffTextEdit* m_editor;
+};
+
+DiffTextEdit::DiffTextEdit(QWidget* parent)
+    : SafePlainTextEdit(parent), m_lineNumberArea(new DiffLineNumberArea(this)) {
+    connect(this, &QPlainTextEdit::blockCountChanged, this, [this](int) { updateLineNumberAreaWidth(); });
+    connect(this, &QPlainTextEdit::updateRequest, this, &DiffTextEdit::updateLineNumberArea);
+    updateLineNumberAreaWidth();
+}
+
+int DiffTextEdit::lineNumberAreaWidth() const {
+    int digits = 1;
+    int max = qMax(1, blockCount());
+    while (max >= 10) {
+        max /= 10;
+        ++digits;
+    }
+    return 16 + fontMetrics().horizontalAdvance(QLatin1Char('9')) * qMax(digits, 3);
+}
+
+void DiffTextEdit::setLineNumberColors(const QColor& background, const QColor& foreground) {
+    m_lineNumberBackground = background;
+    m_lineNumberForeground = foreground;
+    m_lineNumberArea->update();
+}
+
+void DiffTextEdit::updateLineNumberAreaWidth() {
+    setViewportMargins(lineNumberAreaWidth(), 0, 0, 0);
+    m_lineNumberArea->update();
+}
+
+void DiffTextEdit::updateLineNumberArea(const QRect& rect, int dy) {
+    if (dy) {
+        m_lineNumberArea->scroll(0, dy);
+    } else {
+        m_lineNumberArea->update(0, rect.y(), m_lineNumberArea->width(), rect.height());
+    }
+    if (rect.contains(viewport()->rect())) updateLineNumberAreaWidth();
+}
+
+void DiffTextEdit::resizeEvent(QResizeEvent* event) {
+    QPlainTextEdit::resizeEvent(event);
+    const QRect cr = contentsRect();
+    m_lineNumberArea->setGeometry(QRect(cr.left(), cr.top(), lineNumberAreaWidth(), cr.height()));
+}
+
+void DiffTextEdit::lineNumberAreaPaintEvent(QPaintEvent* event) {
+    QPainter painter(m_lineNumberArea);
+    painter.fillRect(event->rect(), m_lineNumberBackground);
+
+    QTextBlock block = firstVisibleBlock();
+    int blockNumber = block.blockNumber();
+    int top = qRound(blockBoundingGeometry(block).translated(contentOffset()).top());
+    int bottom = top + qRound(blockBoundingRect(block).height());
+
+    painter.setPen(m_lineNumberForeground);
+    while (block.isValid() && top <= event->rect().bottom()) {
+        if (block.isVisible() && bottom >= event->rect().top()) {
+            painter.drawText(0, top, m_lineNumberArea->width() - 6, fontMetrics().height(),
+                             Qt::AlignRight, QString::number(blockNumber + 1));
+        }
+        block = block.next();
+        top = bottom;
+        bottom = top + qRound(blockBoundingRect(block).height());
+        ++blockNumber;
+    }
+}
 
 class DiffMarkerScrollBar : public QScrollBar {
 public:
@@ -29,10 +130,12 @@ public:
 
     void setDiffMarkers(int totalRows,
                         const QVector<DiffViewerDialog::DiffHunk>& hunks,
-                        bool darkTheme) {
+                        bool darkTheme,
+                        bool rightSide) {
         m_totalRows = qMax(0, totalRows);
         m_hunks = hunks;
         m_darkTheme = darkTheme;
+        m_rightSide = rightSide;
         update();
     }
 
@@ -67,25 +170,20 @@ protected:
 
         const int leftX = groove.left() + 1;
         const int totalW = qMax(2, groove.width() - 2);
-        const int halfW = qMax(1, totalW / 2);
 
         for (int i = 0; i < m_hunks.size(); ++i) {
             const DiffViewerDialog::DiffHunk& hunk = m_hunks[i];
-            const int y1 = groove.top() + static_cast<int>((static_cast<qint64>(hunk.startRow) * groove.height()) / m_totalRows);
-            const int y2 = groove.top() + static_cast<int>((static_cast<qint64>(hunk.endRow + 1) * groove.height()) / m_totalRows);
+            if (m_rightSide ? !hunk.hasAdded : !hunk.hasRemoved) continue;
+            const int startRow = m_rightSide ? hunk.rightStartRow : hunk.startRow;
+            const int endRow = m_rightSide ? hunk.rightEndRow : hunk.endRow;
+            const int y1 = groove.top() + static_cast<int>((static_cast<qint64>(startRow) * groove.height()) / m_totalRows);
+            const int y2 = groove.top() + static_cast<int>((static_cast<qint64>(endRow + 1) * groove.height()) / m_totalRows);
             const int h = qMax(3, y2 - y1);
             const int maxY = qMax(groove.top(), groove.bottom() - h + 1);
             const int clampedY = qBound(groove.top(), y1, maxY);
 
-            if (hunk.hasRemoved && hunk.hasAdded) {
-                painter.fillRect(QRect(leftX, clampedY, halfW, h), removedColor);
-                painter.fillRect(QRect(leftX + halfW, clampedY, totalW - halfW, h), addedColor);
-            } else if (hunk.hasRemoved) {
-                painter.fillRect(QRect(leftX, clampedY, totalW, h), removedColor);
-            } else if (hunk.hasAdded) {
-                painter.fillRect(QRect(leftX, clampedY, totalW, h), addedColor);
-            }
-
+            painter.fillRect(QRect(leftX, clampedY, totalW, h),
+                             m_rightSide ? addedColor : removedColor);
             if (i == m_activeHunk) {
                 painter.setPen(activeBorder);
                 painter.setBrush(Qt::NoBrush);
@@ -104,6 +202,7 @@ private:
     int m_totalRows = 0;
     int m_activeHunk = -1;
     bool m_darkTheme = true;
+    bool m_rightSide = false;
     QVector<DiffViewerDialog::DiffHunk> m_hunks;
 };
 
@@ -287,6 +386,15 @@ DiffViewerDialog::DiffViewerDialog(const QString& fileTitle,
     m_nextDiffButton->setToolTip(QStringLiteral("Jump to next change (Alt+Down / F7)"));
     m_nextDiffButton->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Down));
 
+    m_undoButton = new QPushButton(QStringLiteral("Undo"), this);
+    m_undoButton->setObjectName(QStringLiteral("diffUndoButton"));
+    m_undoButton->setToolTip(QStringLiteral("Undo the last right-pane edit (Ctrl+Z)"));
+    m_undoButton->setEnabled(false);
+    m_redoButton = new QPushButton(QStringLiteral("Redo"), this);
+    m_redoButton->setObjectName(QStringLiteral("diffRedoButton"));
+    m_redoButton->setToolTip(QStringLiteral("Redo the last undone right-pane edit (Ctrl+Y)"));
+    m_redoButton->setEnabled(false);
+
     m_navLabel = new QLabel(QStringLiteral("No differences"), this);
     m_navLabel->setObjectName(QStringLiteral("diffNavLabel"));
     m_navLabel->setStyleSheet(QStringLiteral("font-weight: bold; padding: 0 8px;"));
@@ -299,6 +407,8 @@ DiffViewerDialog::DiffViewerDialog(const QString& fileTitle,
     navRow->addWidget(m_prevDiffButton);
     navRow->addWidget(m_nextDiffButton);
     navRow->addWidget(m_navLabel);
+    navRow->addWidget(m_undoButton);
+    navRow->addWidget(m_redoButton);
     navRow->addStretch();
     navRow->addWidget(legendLabel);
     mainLay->addLayout(navRow);
@@ -324,8 +434,14 @@ DiffViewerDialog::DiffViewerDialog(const QString& fileTitle,
     mainLay->addLayout(headerRow);
 
     auto* splitter = new QSplitter(Qt::Horizontal, this);
-    m_leftPane = new SafePlainTextEdit(splitter);
-    m_rightPane = new SafePlainTextEdit(splitter);
+    auto* leftPane = new DiffTextEdit(splitter);
+    auto* rightPane = new DiffTextEdit(splitter);
+    m_leftPane = leftPane;
+    m_rightPane = rightPane;
+    m_leftPane->setObjectName(QStringLiteral("diffLeftPane"));
+    m_rightPane->setObjectName(QStringLiteral("diffRightPane"));
+    leftPane->lineNumberArea()->setObjectName(QStringLiteral("diffLeftLineNumberArea"));
+    rightPane->lineNumberArea()->setObjectName(QStringLiteral("diffRightLineNumberArea"));
 
     m_leftScrollBar = new DiffMarkerScrollBar(Qt::Vertical, m_leftPane);
     m_leftScrollBar->setObjectName(QStringLiteral("diffLeftScrollBar"));
@@ -340,16 +456,21 @@ DiffViewerDialog::DiffViewerDialog(const QString& fileTitle,
     QString baseStyle = QString("QPlainTextEdit { background-color: %1; color: %2; }")
                             .arg(scheme.editorBg.name(), scheme.editorFg.name());
 
+    leftPane->setLineNumberColors(scheme.lineNumberBg, scheme.lineNumberFg);
+    rightPane->setLineNumberColors(scheme.lineNumberBg, scheme.lineNumberFg);
     for (auto* pane : {m_leftPane, m_rightPane}) {
-        pane->setReadOnly(true);
         pane->setFont(monoFont);
         pane->setLineWrapMode(QPlainTextEdit::NoWrap);
         pane->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOn);
         pane->setStyleSheet(baseStyle);
+        pane->setContextMenuPolicy(Qt::CustomContextMenu);
         auto* hl = new LexicalHighlighter(pane->document());
         hl->setColorScheme(scheme);
         hl->setLanguage(langId);
     }
+    m_leftPane->setReadOnly(true);
+    m_rightPane->setReadOnly(false);
+    m_rightPane->setUndoRedoEnabled(true);
 
     splitter->addWidget(m_leftPane);
     splitter->addWidget(m_rightPane);
@@ -364,11 +485,34 @@ DiffViewerDialog::DiffViewerDialog(const QString& fileTitle,
     connect(m_rightPane->horizontalScrollBar(), &QScrollBar::valueChanged,
             m_leftPane->horizontalScrollBar(), &QScrollBar::setValue);
 
-    computeAndRenderDiff(oldText, newText);
+    computeAndRenderDiff(oldText, newText, true);
+
+    connect(m_leftPane, &QWidget::customContextMenuRequested, this,
+            [this](const QPoint& pos) { showPaneContextMenu(m_leftPane, pos); });
+    connect(m_rightPane, &QWidget::customContextMenuRequested, this,
+            [this](const QPoint& pos) { showPaneContextMenu(m_rightPane, pos); });
+    connect(m_rightPane, &QPlainTextEdit::textChanged, this, [this] {
+        computeAndRenderDiff(m_originalText, editedText(), false);
+    });
+    connect(m_rightPane, &QPlainTextEdit::undoAvailable, m_undoButton, &QPushButton::setEnabled);
+    connect(m_rightPane, &QPlainTextEdit::redoAvailable, m_redoButton, &QPushButton::setEnabled);
+    connect(m_undoButton, &QPushButton::clicked, m_rightPane, &QPlainTextEdit::undo);
+    connect(m_redoButton, &QPushButton::clicked, m_rightPane, &QPlainTextEdit::redo);
+    auto* undoShortcut = new QShortcut(QKeySequence::Undo, this);
+    auto* redoShortcut = new QShortcut(QKeySequence::Redo, this);
+    connect(undoShortcut, &QShortcut::activated, m_rightPane, &QPlainTextEdit::undo);
+    connect(redoShortcut, &QShortcut::activated, m_rightPane, &QPlainTextEdit::redo);
+
+    auto* editHint = new QLabel(
+        QStringLiteral("The right pane is editable. Use Ctrl+Z / Ctrl+Y or Undo / Redo. "
+                       "Right-click a highlighted block to restore or remove changes."),
+        this);
+    editHint->setWordWrap(true);
+    mainLay->addWidget(editHint);
 
     if (approvalMode) {
         auto* note = new QLabel(
-            "Review the complete proposal. Apply changes only to the unsaved editor buffer; the source file on disk will not be modified.",
+            "Review or edit the proposal in the right pane. Apply changes only to the unsaved editor buffer; the source file on disk will not be modified.",
             this);
         note->setWordWrap(true);
         mainLay->addWidget(note);
@@ -389,11 +533,14 @@ void DiffViewerDialog::showEvent(QShowEvent* event) {
         m_initialScrollDone = true;
         QTimer::singleShot(0, this, [this]() {
             if (m_currentHunk >= 0 && m_currentHunk < m_hunks.size()) {
-                const DiffHunk& hunk = m_hunks[m_currentHunk];
-                scrollPanesToRow(hunk.startRow, hunk.endRow);
+                scrollPanesToHunk(m_hunks[m_currentHunk]);
             }
         });
     }
+}
+
+QString DiffViewerDialog::editedText() const {
+    return m_rightPane ? m_rightPane->toPlainText() : QString();
 }
 
 void DiffViewerDialog::goToPreviousHunk() {
@@ -410,7 +557,15 @@ void DiffViewerDialog::goToNextHunk() {
     navigateToHunk(nextIndex, true);
 }
 
-void DiffViewerDialog::computeAndRenderDiff(const QString& oldText, const QString& newText) {
+void DiffViewerDialog::computeAndRenderDiff(const QString& oldText, const QString& newText,
+                                            bool initializeDocuments) {
+    if (initializeDocuments) {
+        m_originalText = oldText;
+        m_leftPane->setPlainText(oldText);
+        m_rightPane->setPlainText(newText);
+        m_rightPane->document()->clearUndoRedoStacks();
+    }
+
     const QStringList oldLines = oldText.split('\n');
     const QStringList newLines = newText.split('\n');
     bool limited = false;
@@ -426,58 +581,55 @@ void DiffViewerDialog::computeAndRenderDiff(const QString& oldText, const QStrin
         m_limitedNoteLabel->hide();
     }
 
-    QStringList leftOut, rightOut;
+    const int previousHunk = m_currentHunk;
     m_removedRows.clear();
     m_addedRows.clear();
     m_hunks.clear();
-    int rowIdx = 0;
-    int oldLineNo = 1, newLineNo = 1;
+    int oldLine = 0;
+    int newLine = 0;
     bool inHunk = false;
 
     for (const DiffOp& op : ops) {
         if (op.type == DiffOpType::Equal) {
-            leftOut.append(QString("%1   %2").arg(oldLineNo++, 4).arg(oldLines[op.index]));
-            rightOut.append(QString("%1   %2").arg(newLineNo++, 4).arg(oldLines[op.index]));
+            ++oldLine;
+            ++newLine;
             inHunk = false;
-        } else {
-            if (!inHunk) {
-                m_hunks.append({rowIdx, rowIdx, false, false});
-                inHunk = true;
-            }
-            DiffHunk& current = m_hunks.last();
-            current.endRow = rowIdx;
-
-            if (op.type == DiffOpType::Added) {
-                leftOut.append(QString("       "));
-                rightOut.append(QString("%1 + %2").arg(newLineNo++, 4).arg(newLines[op.index]));
-                m_addedRows.append(rowIdx);
-                current.hasAdded = true;
-            } else {
-                leftOut.append(QString("%1 - %2").arg(oldLineNo++, 4).arg(oldLines[op.index]));
-                rightOut.append(QString("       "));
-                m_removedRows.append(rowIdx);
-                current.hasRemoved = true;
-            }
+            continue;
         }
-        ++rowIdx;
+
+        if (!inHunk) {
+            m_hunks.append({oldLine, oldLine - 1, newLine, newLine - 1, false, false});
+            inHunk = true;
+        }
+        DiffHunk& current = m_hunks.last();
+        if (op.type == DiffOpType::Added) {
+            current.hasAdded = true;
+            current.rightEndRow = op.index;
+            m_addedRows.append(op.index);
+            ++newLine;
+        } else {
+            current.hasRemoved = true;
+            current.endRow = op.index;
+            m_removedRows.append(op.index);
+            ++oldLine;
+        }
     }
 
-    m_totalRows = rowIdx;
-    m_leftPane->setPlainText(leftOut.join('\n'));
-    m_rightPane->setPlainText(rightOut.join('\n'));
+    m_leftScrollBar->setDiffMarkers(m_leftPane->blockCount(), m_hunks, m_isDarkTheme, false);
+    m_rightScrollBar->setDiffMarkers(m_rightPane->blockCount(), m_hunks, m_isDarkTheme, true);
 
-    m_leftScrollBar->setDiffMarkers(m_totalRows, m_hunks, m_isDarkTheme);
-    m_rightScrollBar->setDiffMarkers(m_totalRows, m_hunks, m_isDarkTheme);
-
-    if (!m_hunks.isEmpty()) {
-        navigateToHunk(0, true);
-    } else {
+    if (m_hunks.isEmpty()) {
         m_currentHunk = -1;
-        m_leftScrollBar->setActiveHunk(-1);
-        m_rightScrollBar->setActiveHunk(-1);
-        applyRowHighlights();
-        updateNavigationUi();
+    } else if (initializeDocuments) {
+        navigateToHunk(0, true);
+        return;
+    } else {
+        m_currentHunk = qBound(0, previousHunk, static_cast<int>(m_hunks.size()) - 1);
     }
+    m_leftScrollBar->setActiveHunk(m_currentHunk);
+    m_rightScrollBar->setActiveHunk(m_currentHunk);
+    applyRowHighlights();
+    updateNavigationUi();
 }
 
 void DiffViewerDialog::navigateToHunk(int index, bool scrollToView) {
@@ -488,28 +640,31 @@ void DiffViewerDialog::navigateToHunk(int index, bool scrollToView) {
     applyRowHighlights();
     updateNavigationUi();
     if (scrollToView) {
-        const DiffHunk& hunk = m_hunks[m_currentHunk];
-        scrollPanesToRow(hunk.startRow, hunk.endRow);
+        scrollPanesToHunk(m_hunks[m_currentHunk]);
     }
 }
 
-void DiffViewerDialog::scrollPanesToRow(int startRow, int endRow) {
-    auto moveCursorToBlock = [](QPlainTextEdit* pane, int row) {
+void DiffViewerDialog::scrollPanesToHunk(const DiffHunk& hunk) {
+    const int leftRow = hunk.hasRemoved
+                            ? hunk.startRow
+                            : qMin(hunk.rightStartRow, m_leftPane->blockCount() - 1);
+    const int rightRow = hunk.hasAdded
+                             ? hunk.rightStartRow
+                             : qMin(hunk.startRow, m_rightPane->blockCount() - 1);
+    auto positionPane = [](QPlainTextEdit* pane, int row, int endRow) {
+        row = qBound(0, row, pane->blockCount() - 1);
+        endRow = qBound(row, endRow, pane->blockCount() - 1);
         const QTextBlock block = pane->document()->findBlockByNumber(row);
-        if (block.isValid()) {
-            pane->setTextCursor(QTextCursor(block));
-        }
-    };
-    moveCursorToBlock(m_leftPane, startRow);
-    moveCursorToBlock(m_rightPane, startRow);
+        if (block.isValid()) pane->setTextCursor(QTextCursor(block));
 
-    QScrollBar* vbar = m_leftPane->verticalScrollBar();
-    const int page = qMax(1, vbar->pageStep());
-    const int hunkHeight = endRow - startRow + 1;
-    const int topMargin = (hunkHeight < page) ? qMax(2, (page - hunkHeight) / 3) : 2;
-    const int target = qBound(vbar->minimum(), startRow - topMargin, vbar->maximum());
-    vbar->setValue(target);
-    m_rightPane->verticalScrollBar()->setValue(target);
+        QScrollBar* bar = pane->verticalScrollBar();
+        const int page = qMax(1, bar->pageStep());
+        const int hunkHeight = endRow - row + 1;
+        const int topMargin = (hunkHeight < page) ? qMax(2, (page - hunkHeight) / 3) : 2;
+        bar->setValue(qBound(bar->minimum(), row - topMargin, bar->maximum()));
+    };
+    positionPane(m_leftPane, leftRow, hunk.hasRemoved ? hunk.endRow : leftRow);
+    positionPane(m_rightPane, rightRow, hunk.hasAdded ? hunk.rightEndRow : rightRow);
 }
 
 void DiffViewerDialog::applyRowHighlights() {
@@ -517,19 +672,16 @@ void DiffViewerDialog::applyRowHighlights() {
     const QColor activeRemovedBg = m_isDarkTheme ? QColor(QStringLiteral("#6e2c33")) : QColor(QStringLiteral("#fdb8c0"));
     const QColor addedBg = m_isDarkTheme ? QColor(QStringLiteral("#1e422b")) : QColor(QStringLiteral("#cdffd8"));
     const QColor activeAddedBg = m_isDarkTheme ? QColor(QStringLiteral("#2a5e3c")) : QColor(QStringLiteral("#acf2bd"));
-    const QColor activeCounterpartBg = m_isDarkTheme ? QColor(139, 233, 253, 24) : QColor(3, 102, 214, 20);
-
     const bool hasActive = (m_currentHunk >= 0 && m_currentHunk < m_hunks.size());
-    const int activeStart = hasActive ? m_hunks[m_currentHunk].startRow : -1;
-    const int activeEnd = hasActive ? m_hunks[m_currentHunk].endRow : -1;
 
     auto highlightPane = [&](QPlainTextEdit* edit,
                              const QList<int>& rows,
                              const QColor& baseBg,
-                             const QColor& activeBg) {
+                             const QColor& activeBg,
+                             int activeStart,
+                             int activeEnd) {
         QList<QTextEdit::ExtraSelection> sels;
-        sels.reserve(rows.size() + (hasActive ? qMin(500, activeEnd - activeStart + 1) : 0));
-
+        sels.reserve(rows.size());
         for (int r : rows) {
             const QTextBlock block = edit->document()->findBlockByNumber(r);
             if (!block.isValid()) continue;
@@ -540,25 +692,105 @@ void DiffViewerDialog::applyRowHighlights() {
             sel.cursor = QTextCursor(block);
             sels.append(sel);
         }
-
-        if (hasActive && (activeEnd - activeStart) < 500) {
-            for (int r = activeStart; r <= activeEnd; ++r) {
-                if (std::binary_search(rows.begin(), rows.end(), r)) continue;
-                const QTextBlock block = edit->document()->findBlockByNumber(r);
-                if (!block.isValid()) continue;
-                QTextEdit::ExtraSelection sel;
-                sel.format.setBackground(activeCounterpartBg);
-                sel.format.setProperty(QTextFormat::FullWidthSelection, true);
-                sel.cursor = QTextCursor(block);
-                sels.append(sel);
-            }
-        }
-
         edit->setExtraSelections(sels);
     };
 
-    highlightPane(m_leftPane, m_removedRows, removedBg, activeRemovedBg);
-    highlightPane(m_rightPane, m_addedRows, addedBg, activeAddedBg);
+    highlightPane(m_leftPane, m_removedRows, removedBg, activeRemovedBg,
+                  hasActive ? m_hunks[m_currentHunk].startRow : -1,
+                  hasActive ? m_hunks[m_currentHunk].endRow : -1);
+    highlightPane(m_rightPane, m_addedRows, addedBg, activeAddedBg,
+                  hasActive ? m_hunks[m_currentHunk].rightStartRow : -1,
+                  hasActive ? m_hunks[m_currentHunk].rightEndRow : -1);
+}
+
+int DiffViewerDialog::hunkIndexForBlock(const QPlainTextEdit* pane, int blockNumber) const {
+    const bool rightSide = pane == m_rightPane;
+    for (int i = 0; i < m_hunks.size(); ++i) {
+        const DiffHunk& hunk = m_hunks[i];
+        if (rightSide && hunk.hasAdded &&
+            blockNumber >= hunk.rightStartRow && blockNumber <= hunk.rightEndRow) {
+            return i;
+        }
+        if (!rightSide && hunk.hasRemoved &&
+            blockNumber >= hunk.startRow && blockNumber <= hunk.endRow) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void DiffViewerDialog::showPaneContextMenu(QPlainTextEdit* pane, const QPoint& pos) {
+    if (!pane) return;
+    QMenu* menu = pane->createStandardContextMenu();
+    const int blockNumber = pane->cursorForPosition(pos).blockNumber();
+    const int hunkIndex = hunkIndexForBlock(pane, blockNumber);
+    if (hunkIndex >= 0) {
+        const DiffHunk hunk = m_hunks[hunkIndex];
+        menu->addSeparator();
+        if (hunk.hasRemoved) {
+            auto addOperation = [&](const QString& text, const QString& objectName,
+                                    BlockEditOperation operation) {
+                QAction* action = menu->addAction(text);
+                action->setObjectName(objectName);
+                connect(action, &QAction::triggered, this,
+                        [this, hunkIndex, operation] { applyBlockOperation(hunkIndex, operation); });
+            };
+            addOperation(QStringLiteral("Insert removed block above new block"),
+                         QStringLiteral("diffInsertRemovedAbove"), BlockEditOperation::InsertRemovedAbove);
+            addOperation(QStringLiteral("Insert removed block below new block"),
+                         QStringLiteral("diffInsertRemovedBelow"), BlockEditOperation::InsertRemovedBelow);
+            addOperation(QStringLiteral("Replace new block with removed block"),
+                         QStringLiteral("diffReplaceWithRemoved"), BlockEditOperation::ReplaceWithRemoved);
+        }
+        if (hunk.hasAdded) {
+            QAction* deleteAction = menu->addAction(QStringLiteral("Delete new block"));
+            deleteAction->setObjectName(QStringLiteral("diffDeleteAddedBlock"));
+            connect(deleteAction, &QAction::triggered, this,
+                    [this, hunkIndex] { applyBlockOperation(hunkIndex, BlockEditOperation::DeleteAdded); });
+        }
+    }
+    menu->exec(pane->viewport()->mapToGlobal(pos));
+    delete menu;
+}
+
+void DiffViewerDialog::applyBlockOperation(int hunkIndex, BlockEditOperation operation) {
+    if (hunkIndex < 0 || hunkIndex >= m_hunks.size()) return;
+    const DiffHunk hunk = m_hunks[hunkIndex];
+    const bool needsRemoved = operation != BlockEditOperation::DeleteAdded;
+    if ((needsRemoved && !hunk.hasRemoved) ||
+        (operation == BlockEditOperation::DeleteAdded && !hunk.hasAdded)) {
+        return;
+    }
+
+    QStringList rightLines = editedText().split(QLatin1Char('\n'));
+    int insertAt = hunk.rightStartRow;
+    if (operation == BlockEditOperation::InsertRemovedBelow && hunk.hasAdded) {
+        insertAt = hunk.rightEndRow + 1;
+    }
+    if (operation == BlockEditOperation::ReplaceWithRemoved ||
+        operation == BlockEditOperation::DeleteAdded) {
+        const int removeCount = hunk.hasAdded ? hunk.rightEndRow - hunk.rightStartRow + 1 : 0;
+        if (hunk.rightStartRow >= 0 && hunk.rightStartRow < rightLines.size()) {
+            for (int i = 0; i < removeCount; ++i) rightLines.removeAt(hunk.rightStartRow);
+        }
+        insertAt = hunk.rightStartRow;
+    }
+
+    if (needsRemoved) {
+        const QStringList oldLines = m_originalText.split(QLatin1Char('\n'));
+        const QStringList removedLines = oldLines.mid(hunk.startRow, hunk.endRow - hunk.startRow + 1);
+        insertAt = qBound(0, insertAt, static_cast<int>(rightLines.size()));
+        for (int i = 0; i < removedLines.size(); ++i) {
+            rightLines.insert(insertAt + i, removedLines[i]);
+        }
+    }
+
+    const QString updatedText = rightLines.join(QLatin1Char('\n'));
+    if (updatedText == editedText()) return;
+    QTextCursor cursor(m_rightPane->document());
+    cursor.select(QTextCursor::Document);
+    cursor.insertText(updatedText);
+    m_rightPane->setFocus();
 }
 
 void DiffViewerDialog::updateNavigationUi() {
