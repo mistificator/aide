@@ -132,6 +132,8 @@ struct FileTypeRule {
     QString displayName;
     QString syntaxFile;
     QStringList extensions;
+    QString category = QStringLiteral("Other");
+    bool enabled = true;
 };
 
 class ConfigManager : public QObject {
@@ -230,6 +232,8 @@ public:
     // Подсветка синтаксиса
     QString syntaxBaseUrl() const { return m_syntaxBaseUrl; }
     void setSyntaxBaseUrl(const QString& url);
+    bool fileTypeTreeViewEnabled() const { return m_fileTypeTreeViewEnabled; }
+    void setFileTypeTreeViewEnabled(bool enabled);
 
     QVector<FileTypeRule> fileTypeRules() const { return m_fileTypes; }
     void setFileTypeRules(const QVector<FileTypeRule>& rules);
@@ -277,6 +281,7 @@ private:
     QByteArray m_windowGeometry;
     QByteArray m_windowState;
     bool m_projectExplorerFilterSupported = false;
+    bool m_fileTypeTreeViewEnabled = true;
     QString m_syntaxBaseUrl = "https://raw.githubusercontent.com/KDE/syntax-highlighting/master/data/syntax/";
     QVector<FileTypeRule> m_fileTypes;
     QJsonObject m_promptTemplates;

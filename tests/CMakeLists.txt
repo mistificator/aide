@@ -164,6 +164,12 @@ aide_add_qt_test(tst_syntax
 )
 target_link_libraries(tst_syntax PRIVATE aide_test_support)
 
+aide_add_qt_test(tst_editorpreferences
+    tst_editorpreferences.cpp
+    "${CMAKE_SOURCE_DIR}/src/ui/EditorPreferencesDialog.cpp"
+)
+target_link_libraries(tst_editorpreferences PRIVATE aide_test_support)
+
 aide_add_qt_test(tst_uihelpers
     tst_uihelpers.cpp
     "${CMAKE_SOURCE_DIR}/src/ui/AppIcon.cpp"

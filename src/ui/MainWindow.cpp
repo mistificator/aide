@@ -1847,6 +1847,7 @@ void MainWindow::populateSyntaxMenu() {
     });
 
     for (const auto& r : rules) {
+        if (!r.enabled) continue;
         QAction* act = m_langMenu->addAction(QString("%1 (%2)").arg(r.displayName, r.langId));
         if (auto* e = m_tabWidget->currentEditor()) {
             act->setCheckable(true);

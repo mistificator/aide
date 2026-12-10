@@ -17,6 +17,7 @@ private slots:
     void colorSchemeLoadingAndFallback();
     void syntaxMetadataAndLanguageRules();
     void lexicalFormattingAndMultilineComments();
+    void disabledSyntaxDoesNotHighlight();
     void downloadsSyntaxAndRegistersMetadata();
 
 private:
@@ -119,6 +120,20 @@ void TestSyntax::lexicalFormattingAndMultilineComments() {
     QVERIFY(python.firstBlock().next().userState() != 1);
 }
 
+void TestSyntax::disabledSyntaxDoesNotHighlight() {
+    ConfigManager& config = ConfigManager::instance();
+    config.setFileTypeRules({{QStringLiteral("disabled"), QStringLiteral("Disabled"),
+                              QStringLiteral("disabled.xml"), {QStringLiteral("disabled")},
+                              QStringLiteral("Other"), false}});
+    QTextDocument document;
+    LexicalHighlighter highlighter(&document);
+    highlighter.setLanguage(QStringLiteral("disabled"));
+    document.setPlainText(QStringLiteral("int value = 42; // no highlighting"));
+    highlighter.rehighlight();
+    QVERIFY(document.firstBlock().layout()->formats().isEmpty());
+    config.setFileTypeRules({});
+}
+
 void TestSyntax::downloadsSyntaxAndRegistersMetadata() {
     FakeLlmServer server;
     QVERIFY(server.start());
@@ -144,6 +159,8 @@ void TestSyntax::downloadsSyntaxAndRegistersMetadata() {
     QCOMPARE(TestUtils::readFile(local), valid.body);
     QVERIFY(config.hasFileTypeRule(QStringLiteral("demo")));
     QCOMPARE(config.ruleForLanguage(QStringLiteral("demo")).displayName, QStringLiteral("Downloaded Demo"));
+    QCOMPARE(config.ruleForLanguage(QStringLiteral("demo")).category, QStringLiteral("Tests"));
+    QVERIFY(config.ruleForLanguage(QStringLiteral("demo")).enabled);
     QVERIFY(config.ruleForLanguage(QStringLiteral("demo")).extensions.contains(QStringLiteral("demo")));
     QVERIFY(!QFileInfo::exists(config.syntaxDirPath() + "/missing.xml"));
 

@@ -432,12 +432,12 @@ void ConfigManager::setPromptHistoryLimit(int limit) {
 
 void ConfigManager::initDefaultFileTypes() {
     m_fileTypes = {
-        {"cpp",        "C++",        "cpp.xml",        {"cpp", "cxx", "cc", "hpp", "hxx", "hh", "h"}},
-        {"c",          "C",          "c.xml",          {"c"}},
-        {"python",     "Python",     "python.xml",     {"py", "pyw", "pyi"}},
-        {"bash",       "Bash",       "bash.xml",       {"sh", "bash", "zsh"}},
-        {"sql",        "SQL",        "sql.xml",        {"sql", "ddl", "dml"}},
-        {"javascript", "JavaScript", "javascript.xml", {"js", "mjs", "cjs", "jsx", "ts", "tsx"}}
+        {"cpp",        "C++",        "cpp.xml",        {"cpp", "cxx", "cc", "hpp", "hxx", "hh", "h"}, "Sources"},
+        {"c",          "C",          "c.xml",          {"c"}, "Sources"},
+        {"python",     "Python",     "python.xml",     {"py", "pyw", "pyi"}, "Scripts"},
+        {"bash",       "Bash",       "bash.xml",       {"sh", "bash", "zsh"}, "Scripts"},
+        {"sql",        "SQL",        "sql.xml",        {"sql", "ddl", "dml"}, "Database"},
+        {"javascript", "JavaScript", "javascript.xml", {"js", "mjs", "cjs", "jsx", "ts", "tsx"}, "Sources"}
     };
 }
 
@@ -502,6 +502,7 @@ void ConfigManager::loadConfig() {
         auto obj = QJsonDocument::fromJson(cfgFile.readAll()).object();
         m_activeTheme = obj["activeTheme"].toString("dracula");
         m_projectExplorerFilterSupported = obj["projectExplorerFilterSupported"].toBool(false);
+        m_fileTypeTreeViewEnabled = obj["fileTypeTreeViewEnabled"].toBool(true);
         m_lastProjectPath = obj["lastProjectPath"].toString();
         m_lastDialogDir = obj["lastDialogDir"].toString();
         m_lastCustomPrompt = obj["lastCustomPrompt"].toString();
@@ -648,6 +649,8 @@ void ConfigManager::loadConfig() {
                 r.langId = ro["langId"].toString();
                 r.displayName = ro["displayName"].toString(r.langId);
                 r.syntaxFile = ro["syntaxFile"].toString();
+                r.category = ro["category"].toString(QStringLiteral("Other"));
+                r.enabled = ro["enabled"].toBool(true);
                 for (const auto& ext : ro["extensions"].toArray())
                     r.extensions.append(ext.toString().toLower().trimmed());
                 if (!r.langId.isEmpty()) loadedRules.append(r);
@@ -835,8 +838,17 @@ void ConfigManager::repairFileTypeExtensions() {
                     r.displayName = meta.name;
                     modified = true;
                 }
+                if (!meta.section.trimmed().isEmpty() && r.category != meta.section.trimmed()) {
+                    r.category = meta.section.trimmed();
+                    modified = true;
+                }
                 resolvedExts = meta.extensions;
             }
+        }
+
+        if (r.category.trimmed().isEmpty()) {
+            r.category = QStringLiteral("Other");
+            modified = true;
         }
 
         if (resolvedExts.isEmpty()) {
@@ -927,13 +939,16 @@ void ConfigManager::saveConfig() {
             {"langId", r.langId},
             {"displayName", r.displayName},
             {"syntaxFile", r.syntaxFile},
-            {"extensions", exts}
+            {"extensions", exts},
+            {"category", r.category},
+            {"enabled", r.enabled}
         });
     }
 
     QJsonObject root{
         {"activeTheme", m_activeTheme},
         {"projectExplorerFilterSupported", m_projectExplorerFilterSupported},
+        {"fileTypeTreeViewEnabled", m_fileTypeTreeViewEnabled},
         {"lastProjectPath", m_lastProjectPath},
         {"lastDialogDir", m_lastDialogDir},
         {"recentProjects", recentArr},
@@ -1030,7 +1045,13 @@ QStringList ConfigManager::extensionsFromLoadedSyntaxes() const {
     }
 
     QSet<QString> uniqueExts;
+    QSet<QString> disabledSyntaxFiles;
     for (const auto& r : m_fileTypes) {
+        if (!r.enabled) {
+            disabledSyntaxFiles.insert(r.syntaxFile.trimmed().toLower());
+            disabledSyntaxFiles.insert((r.langId + ".xml").toLower());
+            continue;
+        }
         for (const QString& e : r.extensions) {
             QString clean = e.trimmed().toLower();
             if (clean.startsWith("*.")) clean = clean.mid(2);
@@ -1042,6 +1063,7 @@ QStringList ConfigManager::extensionsFromLoadedSyntaxes() const {
     QDir synDir(syntaxDirPath());
     const QStringList xmlFiles = synDir.entryList({"*.xml"}, QDir::Files);
     for (const QString& fn : xmlFiles) {
+        if (disabledSyntaxFiles.contains(fn.toLower())) continue;
         auto meta = LexicalHighlighter::inspectSyntaxXml(synDir.filePath(fn));
         if (meta.valid) {
             for (const QString& ext : meta.extensions) {
@@ -1072,6 +1094,7 @@ QStringList ConfigManager::supportedProjectFileNameFilters() const {
     };
 
     for (const auto& r : m_fileTypes) {
+        if (!r.enabled) continue;
         for (const QString& ext : r.extensions) {
             addExt(ext);
         }
@@ -1236,6 +1259,12 @@ void ConfigManager::setSyntaxBaseUrl(const QString& url) {
     saveConfig();
 }
 
+void ConfigManager::setFileTypeTreeViewEnabled(bool enabled) {
+    if (m_fileTypeTreeViewEnabled == enabled) return;
+    m_fileTypeTreeViewEnabled = enabled;
+    saveConfig();
+}
+
 void ConfigManager::setFileTypeRules(const QVector<FileTypeRule>& rules) {
     m_fileTypes = rules;
     invalidateSyntaxExtensionsCache();
@@ -1263,7 +1292,7 @@ QString ConfigManager::languageIdForFile(const QString& filePath) const {
     QString ext = QFileInfo(filePath).suffix().toLower();
     if (ext.isEmpty()) return "cpp";
     for (const auto& r : m_fileTypes) {
-        if (r.extensions.contains(ext)) return r.langId;
+        if (r.enabled && r.extensions.contains(ext)) return r.langId;
     }
     return ext;
 }

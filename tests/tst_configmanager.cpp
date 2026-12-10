@@ -12,6 +12,7 @@ private slots:
     void promptModesAndLanguage();
     void promptHistoryDeduplicationPinningAndLimit();
     void summaryFiltersAndFileTypes();
+    void disabledFileTypesArePersistedAndExcluded();
     void recentProjectsAndDialogPaths();
     void persistedUiSettings();
 
@@ -145,6 +146,31 @@ void TestConfigManager::summaryFiltersAndFileTypes() {
     QVERIFY(ConfigManager::knownExtensionsForLanguage(QStringLiteral("python")).contains(QStringLiteral("py")));
 }
 
+void TestConfigManager::disabledFileTypesArePersistedAndExcluded() {
+    ConfigManager& config = ConfigManager::instance();
+    FileTypeRule disabled{QStringLiteral("disabledlang"), QStringLiteral("Disabled Language"),
+                          QStringLiteral("disabledlang.xml"), {QStringLiteral("disabledext")},
+                          QStringLiteral("Markup"), false};
+    config.setFileTypeRules({disabled});
+
+    QVERIFY(config.hasFileTypeRule(QStringLiteral("disabledlang")));
+    QCOMPARE(config.languageIdForFile(QStringLiteral("sample.disabledext")), QStringLiteral("disabledext"));
+    QVERIFY(!config.supportedProjectFileNameFilters().contains(QStringLiteral("*.disabledext")));
+    QVERIFY(!config.extensionsFromLoadedSyntaxes().contains(QStringLiteral("disabledext")));
+
+    config.loadConfig();
+    FileTypeRule loaded = config.ruleForLanguage(QStringLiteral("disabledlang"));
+    QVERIFY(!loaded.enabled);
+    QCOMPARE(loaded.category, QStringLiteral("Markup"));
+
+    loaded.enabled = true;
+    config.upsertFileTypeRule(loaded);
+    QCOMPARE(config.languageIdForFile(QStringLiteral("sample.disabledext")), QStringLiteral("disabledlang"));
+    QVERIFY(config.supportedProjectFileNameFilters().contains(QStringLiteral("*.disabledext")));
+    config.loadConfig();
+    QVERIFY(config.ruleForLanguage(QStringLiteral("disabledlang")).enabled);
+}
+
 void TestConfigManager::recentProjectsAndDialogPaths() {
     ConfigManager& config = ConfigManager::instance();
     QTemporaryDir first;
@@ -174,6 +200,7 @@ void TestConfigManager::persistedUiSettings() {
     config.setLastCustomPrompt(QStringLiteral("Saved prompt"));
     config.setWindowGeometryAndState(QByteArray("geometry"), QByteArray("state"));
     config.setProjectExplorerFilterSupported(true);
+    config.setFileTypeTreeViewEnabled(false);
     config.setSyntaxBaseUrl(QStringLiteral("http://localhost/base"));
     QCOMPARE(themeChanged.size(), 1);
     config.loadConfig();
@@ -182,6 +209,7 @@ void TestConfigManager::persistedUiSettings() {
     QCOMPARE(config.windowGeometry(), QByteArray("geometry"));
     QCOMPARE(config.windowState(), QByteArray("state"));
     QVERIFY(config.projectExplorerFilterSupported());
+    QVERIFY(!config.fileTypeTreeViewEnabled());
     QCOMPARE(config.syntaxBaseUrl(), QStringLiteral("http://localhost/base/"));
 }
 
