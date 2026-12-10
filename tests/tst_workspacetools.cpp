@@ -1,8 +1,11 @@
 #include <QtTest>
 #include <QApplication>
 #include <QJsonObject>
+#include <QPlainTextEdit>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <algorithm>
 #include "agent/WorkspaceTools.h"
 #include "core/ProjectManager.h"
 #include "editor/EditorTabWidget.h"
@@ -21,6 +24,7 @@ private slots:
     void outlinesAndAsynchronousTextSearch();
     void readOnlyAndPatchValidation();
     void approvedPatchChangesOnlyUnsavedBuffer();
+    void createFileUsesEmptyDiffAndSupportsFollowupPatch();
     void numberedPatchFragmentIsNormalizedSafely();
     void patchMatchesTrailingWhitespaceAndAdjustsIndentation();
     void patchHandlesTabsAndInternalWhitespaceDifferences();
@@ -64,7 +68,8 @@ void TestWorkspaceTools::noProjectAndToolRegistry() {
     WorkspaceTools tools(&project, nullptr);
     QCOMPARE(WorkspaceTools::names(), (QStringList{QStringLiteral("search_files"), QStringLiteral("search_text"),
                                                    QStringLiteral("outline_file"), QStringLiteral("read_file"),
-                                                   QStringLiteral("apply_patch"), QStringLiteral("final")}));
+                                                   QStringLiteral("apply_patch"), QStringLiteral("create_file"),
+                                                   QStringLiteral("final")}));
     const WorkspaceToolResult noProject = execute(tools, QStringLiteral("read_file"), {{QStringLiteral("path"), QStringLiteral("a.cpp")}});
     QVERIFY(!noProject.success);
     QVERIFY(noProject.content.contains(QStringLiteral("No project")));
@@ -272,6 +277,113 @@ void TestWorkspaceTools::approvedPatchChangesOnlyUnsavedBuffer() {
     const WorkspaceToolResult limited = execute(tools, QStringLiteral("apply_patch"), patch);
     QVERIFY(!limited.success);
     QVERIFY(limited.content.contains(QStringLiteral("limit")));
+}
+
+void TestWorkspaceTools::createFileUsesEmptyDiffAndSupportsFollowupPatch() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/a.cpp"), "int a() { return 1; }\n"));
+    QVERIFY(TestUtils::writeFile(temp.filePath("docs/seed.txt"), "seed"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+
+    const QJsonObject proposal{{QStringLiteral("path"), QStringLiteral("docs/NEW.md")},
+                               {QStringLiteral("content"), QStringLiteral("# Draft\n\nCollected facts.\n")}};
+    tools.setAccessPolicy({QString(), {}, true, 0});
+    WorkspaceToolResult result = execute(tools, QStringLiteral("create_file"), proposal);
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("read-only")));
+
+    tools.setAccessPolicy({QString(), {}, false, 1});
+    QJsonObject invalid = proposal;
+    invalid.remove(QStringLiteral("content"));
+    result = execute(tools, QStringLiteral("create_file"), invalid);
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("requires a string content")));
+
+    invalid = proposal;
+    invalid.insert(QStringLiteral("path"), QStringLiteral("docs/missing/NEW.md"));
+    result = execute(tools, QStringLiteral("create_file"), invalid);
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("parent directory")));
+
+    invalid.insert(QStringLiteral("path"), QStringLiteral("src/a.cpp"));
+    result = execute(tools, QStringLiteral("create_file"), invalid);
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("already exists")));
+
+    const QString newPath = temp.filePath("docs/NEW.md");
+    QTimer dialogTimer;
+    dialogTimer.setInterval(50);
+    connect(&dialogTimer, &QTimer::timeout, &tools, [&] {
+        auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        auto panes = dialog->findChildren<QPlainTextEdit*>();
+        QCOMPARE(panes.size(), 2);
+        std::sort(panes.begin(), panes.end(), [dialog](const QPlainTextEdit* a, const QPlainTextEdit* b) {
+            return a->mapTo(dialog, QPoint(0, 0)).x() < b->mapTo(dialog, QPoint(0, 0)).x();
+        });
+        QString leftText = panes.constFirst()->toPlainText();
+        leftText.remove(QRegularExpression(QStringLiteral(R"((?m)^[ \t]*(?:\d+[ \t]+(?:[-+][ \t]+)?)?)")));
+        QVERIFY(leftText.trimmed().isEmpty());
+        QVERIFY(panes.constLast()->toPlainText().contains(QStringLiteral("# Draft")));
+        dialog->accept();
+    });
+    dialogTimer.start();
+    result = execute(tools, QStringLiteral("create_file"), proposal);
+    dialogTimer.stop();
+    QVERIFY2(result.success, qPrintable(result.content));
+    QVERIFY(result.data.value(QStringLiteral("created")).toBool());
+    QVERIFY(result.data.value(QStringLiteral("unsaved")).toBool());
+    QVERIFY(!QFileInfo::exists(newPath));
+    CodeEditor* editor = tabs.findEditorByPath(newPath);
+    QVERIFY(editor);
+    QCOMPARE(editor->toPlainText(), QStringLiteral("# Draft\n\nCollected facts.\n"));
+    QVERIFY(editor->document()->isModified());
+
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult patched = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("docs/NEW.md")},
+         {QStringLiteral("expected_sha256"), result.data.value(QStringLiteral("sha256_after"))},
+         {QStringLiteral("old_text"), QStringLiteral("Draft")},
+         {QStringLiteral("new_text"), QStringLiteral("Final")}});
+    QVERIFY2(patched.success, qPrintable(patched.content));
+    QCOMPARE(editor->toPlainText(), QStringLiteral("# Final\n\nCollected facts.\n"));
+    QVERIFY(!QFileInfo::exists(newPath));
+
+    result = execute(tools, QStringLiteral("create_file"), proposal);
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("open editor buffer")));
+
+    invalid = proposal;
+    invalid.insert(QStringLiteral("path"), QStringLiteral("src/other.txt"));
+    result = execute(tools, QStringLiteral("create_file"), invalid);
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("limit")));
+
+    QVERIFY(editor->saveFile());
+    QCOMPARE(QString::fromUtf8(TestUtils::readFile(newPath)).replace("\r\n", "\n"),
+             QStringLiteral("# Final\n\nCollected facts.\n"));
+
+    WorkspaceTools rejectionTools(&project, &tabs);
+    rejectionTools.setAccessPolicy({QString(), {}, false, 2});
+    invalid.insert(QStringLiteral("path"), QStringLiteral("docs/REJECTED.md"));
+    dialogTimer.disconnect();
+    connect(&dialogTimer, &QTimer::timeout, &rejectionTools, [] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) {
+            dialog->reject();
+        }
+    });
+    dialogTimer.start();
+    result = execute(rejectionTools, QStringLiteral("create_file"), invalid);
+    dialogTimer.stop();
+    QVERIFY(!result.success);
+    QVERIFY(result.userRejected);
+    QVERIFY(!QFileInfo::exists(temp.filePath("docs/REJECTED.md")));
+    QVERIFY(!tabs.findEditorByPath(temp.filePath("docs/REJECTED.md")));
 }
 
 void TestWorkspaceTools::numberedPatchFragmentIsNormalizedSafely() {

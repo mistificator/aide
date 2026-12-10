@@ -124,6 +124,7 @@ private:
                                const QString& fatalReason,
                                const QString& thought = {});
     bool validateTargetFile(const QString& relativePath, QString* error = nullptr) const;
+    bool targetFileNeedsCreation() const;
     QString buildSystemPrompt(const QString& skillsContext) const;
     QString buildWorkspaceFilesSection() const;
     QString progressReport(const QString& reason) const;

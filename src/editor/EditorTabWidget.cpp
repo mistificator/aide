@@ -435,6 +435,32 @@ CodeEditor* EditorTabWidget::newDocument() {
     return ed;
 }
 
+CodeEditor* EditorTabWidget::openNewFile(const QString& filePath, const QString& content) {
+    const QString cleanPath = QDir::cleanPath(filePath);
+    if (cleanPath.isEmpty() || QFileInfo::exists(cleanPath) || findEditorByPath(cleanPath)) {
+        return nullptr;
+    }
+
+    CodeEditor* ed = nullptr;
+    if (count() == 1) {
+        auto* first = editorAt(0);
+        if (first && first->filePath().isEmpty() && !first->document()->isModified() && first->toPlainText().isEmpty()) {
+            ed = first;
+        }
+    }
+    if (!ed) ed = newDocument();
+
+    ed->setFilePathAfterRename(cleanPath);
+    ed->replaceContentUnsaved(content);
+    ed->document()->setModified(true);
+    updateTabTitle(ed);
+    refreshEditorModeBar(ed);
+    ConfigManager::instance().setLastDialogDir(cleanPath);
+    if (ed == currentEditor()) emit activeEditorChanged(ed);
+    ed->setFocus();
+    return ed;
+}
+
 CodeEditor* EditorTabWidget::openFile(const QString& filePath) {
     if (auto* existing = findEditorByPath(filePath)) {
         int idx = indexOfEditor(existing);

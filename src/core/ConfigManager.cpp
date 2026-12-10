@@ -225,15 +225,15 @@ QJsonObject ConfigManager::defaultPromptTemplates() {
         {"AgentRefactorSafely",
          "Perform a behavior-preserving refactor within the stated scope. Avoid unrelated cleanup and public API changes unless explicitly required. Explain compatibility risks and leave build/test validation to the user."},
         {"AgentDocumentation",
-         "Create or improve documentation based on verified source. Use clear Markdown, correct file references, and avoid inventing behavior. In edit mode modify only existing files through approved patches."},
+         "Create or improve documentation based on verified source. Use clear Markdown, correct file references, and avoid inventing behavior. In edit mode use approved patches for existing files and create_file only when a new document is needed."},
         {"AgentDraftTests",
          "Draft useful focused tests for the stated behavior, following frameworks already present in the project. Return complete test code and setup notes in the final answer; do not claim to create files or run tests."},
         {"AgentDocumentEdit",
          "Work on the document as prose, not source code. Preserve facts, established terminology and authorial voice. In edit mode propose only focused changes to the existing document through diff approval."},
         {"AgentSummaryCrawler",
          "Search the project within the stated scope to gather all information relevant to the given topic. "
-         "Inspect the existing target file first, synthesize the findings into a structured overview with project-relative source references, "
-         "and update only that single existing target file through approved patches."},
+         "If the target file exists, inspect it first and update it through approved patches; if it does not exist, synthesize the complete structured overview and use create_file. "
+         "Include project-relative source references and write only that single target file."},
         {"ExplainText",
          "Explain the meaning, structure, central ideas or events, and notable details of the following text clearly and concisely. "
          "Do not rewrite the source text; provide the explanation in Markdown:"},

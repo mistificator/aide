@@ -1057,7 +1057,8 @@ QString WorkspaceTools::searchScope(const QJsonObject& arguments, QString* error
 QStringList WorkspaceTools::names() {
     return {QStringLiteral("search_files"), QStringLiteral("search_text"),
             QStringLiteral("outline_file"), QStringLiteral("read_file"),
-            QStringLiteral("apply_patch"), QStringLiteral("final")};
+            QStringLiteral("apply_patch"), QStringLiteral("create_file"),
+            QStringLiteral("final")};
 }
 
 QString WorkspaceTools::resolveExistingFile(const QString& path, QString* error) const {
@@ -1088,9 +1089,15 @@ QString WorkspaceTools::resolveExistingFile(const QString& path, QString* error)
         return {};
     }
     QFileInfo info(absolute);
-    if (!info.exists() || !info.isFile()) {
+    const bool hasOpenBuffer = m_tabs && m_tabs->findEditorByPath(absolute);
+    if ((!info.exists() || !info.isFile()) && !hasOpenBuffer) {
         if (error) {
-            QString message = QStringLiteral("File does not exist: %1. Use an exact project-relative path returned by search_files or read_file.").arg(path);
+            QString message = info.exists()
+                                  ? QStringLiteral("Path is not a regular file: %1.").arg(path)
+                                  : QStringLiteral("File does not exist: %1. Use an exact project-relative path returned by search_files or read_file.").arg(path);
+            if (!info.exists() && !m_accessPolicy.readOnly && isPathAllowedForWrite(cleanRelative)) {
+                message += QStringLiteral(" If this is intended as a new output file, use create_file instead.");
+            }
             const QString fileName = QFileInfo(cleanRelative).fileName();
             QStringList suggestions;
             for (const QString& rel : m_projectManager->allProjectFileRelPaths()) {
@@ -1105,9 +1112,56 @@ QString WorkspaceTools::resolveExistingFile(const QString& path, QString* error)
         return {};
     }
     const QString canonicalRoot = QFileInfo(root).canonicalFilePath();
-    if (!isAllowedProjectRelPath(root, canonicalRoot, cleanRelative)) {
+    const bool allowed = info.exists()
+                             ? isAllowedProjectRelPath(root, canonicalRoot, cleanRelative)
+                             : (cleanRelative != QStringLiteral(".") &&
+                                (cleanRelative.lastIndexOf(QLatin1Char('/')) <= 0 ||
+                                 isAllowedProjectRelDir(root, canonicalRoot,
+                                                        cleanRelative.left(cleanRelative.lastIndexOf(QLatin1Char('/'))))));
+    if (!allowed) {
         if (error) {
             *error = QStringLiteral("Symbolic link is not allowed (resolves inside the project root or creates a directory cycle).");
+        }
+        return {};
+    }
+    return absolute;
+}
+
+QString WorkspaceTools::resolveNewFile(const QString& path, QString* error) const {
+    if (!m_projectManager || !m_projectManager->hasOpenProject()) {
+        if (error) *error = QStringLiteral("No project is open.");
+        return {};
+    }
+
+    QString cleanRelative = QDir::cleanPath(path.trimmed()).replace('\\', '/');
+    while (cleanRelative.startsWith(QStringLiteral("./"))) cleanRelative.remove(0, 2);
+    if (path.trimmed().isEmpty() || QDir::isAbsolutePath(path) || cleanRelative.isEmpty() ||
+        cleanRelative == QStringLiteral(".") || cleanRelative == QStringLiteral("..") ||
+        cleanRelative.startsWith(QStringLiteral("../")) || cleanRelative.startsWith(QLatin1Char('/')) ||
+        !isPathAllowedForWrite(cleanRelative)) {
+        if (error) {
+            *error = QStringLiteral("New file path must be a project-relative path inside the task-authorized write scope without '..'.");
+        }
+        return {};
+    }
+
+    const QString root = QDir::cleanPath(m_projectManager->projectRootPath());
+    const QString absolute = QDir::cleanPath(m_projectManager->toAbsolutePath(cleanRelative));
+    if (!pathInsideRoot(absolute, root)) {
+        if (error) *error = QStringLiteral("New file path escapes the project root.");
+        return {};
+    }
+    if (QFileInfo::exists(absolute) || (m_tabs && m_tabs->findEditorByPath(absolute))) {
+        if (error) *error = QStringLiteral("File already exists or has an open editor buffer: %1. Use apply_patch instead of create_file.").arg(cleanRelative);
+        return {};
+    }
+
+    const int slashIdx = cleanRelative.lastIndexOf(QLatin1Char('/'));
+    if (slashIdx > 0 &&
+        !isAllowedProjectRelDir(root, QFileInfo(root).canonicalFilePath(), cleanRelative.left(slashIdx))) {
+        if (error) {
+            *error = QStringLiteral("The parent directory must already exist and must not use a disallowed symbolic link: %1.")
+                         .arg(cleanRelative.left(slashIdx));
         }
         return {};
     }
@@ -1831,6 +1885,83 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
     return result;
 }
 
+WorkspaceToolResult WorkspaceTools::createFile(const QJsonObject& arguments) {
+    if (m_accessPolicy.readOnly) {
+        return failure(QStringLiteral("create_file is disabled by the task's read-only/plan-only access mode."));
+    }
+
+    QString error;
+    const QString absolute = resolveNewFile(arguments.value(QStringLiteral("path")).toString(), &error);
+    if (absolute.isEmpty()) return failure(error);
+    const QString rel = m_projectManager->toRelativePath(absolute);
+
+    const QString pathKey = normalizedRelKey(rel);
+    if (!m_changedPaths.contains(pathKey) && m_changedPaths.size() >= m_accessPolicy.maxChangedFiles) {
+        return failure(QString("The task limit of %1 unique changed file(s) has been reached. Finish with the current changes or ask the user to start a broader task.")
+                           .arg(m_accessPolicy.maxChangedFiles));
+    }
+    if (!arguments.contains(QStringLiteral("content")) || !arguments.value(QStringLiteral("content")).isString()) {
+        return failure(QStringLiteral("create_file requires a string content field (pass \"\" explicitly for an empty file)."));
+    }
+
+    const QString content = normalizeLineEndings(arguments.value(QStringLiteral("content")).toString());
+    if (content.size() > 200000) {
+        return failure(QStringLiteral("New file content exceeds the 200000-character safety limit."));
+    }
+    if (!m_tabs) return failure(QStringLiteral("Editor tabs are unavailable."));
+
+    QPointer<WorkspaceTools> self(this);
+    QPointer<EditorTabWidget> tabs(m_tabs);
+    const quint64 policyGen = m_policyGeneration;
+    m_activeRequestCancelled = false;
+
+    DiffViewerDialog dialog(rel, QString(), content,
+                            ConfigManager::instance().languageIdForFile(absolute),
+                            m_tabs,
+                            QStringLiteral("NEW FILE (No Existing Content)"),
+                            QStringLiteral("PROPOSED FILE CONTENT"),
+                            true);
+    m_activeDiffDialog = &dialog;
+    const int execResult = dialog.exec();
+    if (!self) {
+        return failure(QStringLiteral("Workspace tools were destroyed during new-file approval."), true);
+    }
+    if (m_activeDiffDialog == &dialog) {
+        m_activeDiffDialog.clear();
+    }
+    if (m_activeRequestCancelled || m_policyGeneration != policyGen) {
+        return failure(QStringLiteral("New-file approval was cancelled because the agent session ended."), true);
+    }
+    if (execResult != QDialog::Accepted) {
+        WorkspaceToolResult rejected = failure(
+            QStringLiteral("User rejected the proposed new file %1. No editor buffer or disk file was created. "
+                           "Do not repeat the same file proposal; adjust your approach or finish with final.")
+                .arg(rel));
+        rejected.userRejected = true;
+        return rejected;
+    }
+    if (!tabs) return failure(QStringLiteral("Editor tabs are unavailable."));
+    if (QFileInfo::exists(absolute) || tabs->findEditorByPath(absolute)) {
+        return failure(QStringLiteral("The target file appeared or was opened while the diff was open. No changes were applied; inspect it and use apply_patch if appropriate."));
+    }
+
+    CodeEditor* editor = tabs->openNewFile(absolute, content);
+    if (!editor) return failure(QStringLiteral("Could not create the new unsaved editor buffer."));
+
+    const QString shaAfter = ProjectManager::computeSha256(content.toUtf8());
+    WorkspaceToolResult result;
+    result.success = true;
+    result.content = QString("NEW FILE PREPARED IN UNSAVED EDITOR BUFFER: %1\nSHA256 AFTER: %2\nThe user must review and save the tab; AIDE did not write the file to disk. Use apply_patch with this SHA256 for subsequent changes.")
+                         .arg(rel, shaAfter);
+    result.data["path"] = rel;
+    result.data["sha256_before"] = ProjectManager::computeSha256(QByteArray());
+    result.data["sha256_after"] = shaAfter;
+    result.data["created"] = true;
+    result.data["unsaved"] = true;
+    m_changedPaths.insert(pathKey);
+    return result;
+}
+
 void WorkspaceTools::startTextSearch(const QString& requestId, const QJsonObject& arguments) {
     const QString query = arguments["query"].toString();
     if (query.size() < 2) {
@@ -2005,6 +2136,7 @@ void WorkspaceTools::execute(const QString& requestId, const QString& name, cons
     else if (name == QStringLiteral("read_file")) result = readFile(arguments);
     else if (name == QStringLiteral("outline_file")) result = outlineFile(arguments);
     else if (name == QStringLiteral("apply_patch")) result = applyPatch(arguments);
+    else if (name == QStringLiteral("create_file")) result = createFile(arguments);
     else result = failure(QStringLiteral("Unknown tool: %1").arg(name));
     if (self) emit toolFinished(requestId, result);
 }

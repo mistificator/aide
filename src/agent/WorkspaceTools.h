@@ -44,6 +44,7 @@ signals:
 
 private:
     QString resolveExistingFile(const QString& path, QString* error = nullptr) const;
+    QString resolveNewFile(const QString& path, QString* error = nullptr) const;
     QString searchScope(const QJsonObject& arguments, QString* error = nullptr) const;
     bool isPathInScope(const QString& relativePath) const;
     bool isTargetFile(const QString& relativePath) const;
@@ -54,6 +55,7 @@ private:
     WorkspaceToolResult readFile(const QJsonObject& arguments);
     WorkspaceToolResult outlineFile(const QJsonObject& arguments);
     WorkspaceToolResult applyPatch(const QJsonObject& arguments);
+    WorkspaceToolResult createFile(const QJsonObject& arguments);
     void startTextSearch(const QString& requestId, const QJsonObject& arguments);
     void cancelActiveSearch();
 

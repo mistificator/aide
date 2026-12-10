@@ -41,6 +41,7 @@ private:
     void applyTemplateDefaults();
     void updateModeDependentUi();
     void updateMissingSkillsWarning();
+    void updateTargetFileStatus();
     void updatePreview();
     void updateAdvancedToggleLabel();
     void onBrowseTargetFileClicked();
@@ -62,6 +63,7 @@ private:
     QLineEdit* m_targetFileEdit = nullptr;
     QPushButton* m_targetUseActiveBtn = nullptr;
     QPushButton* m_targetBrowseBtn = nullptr;
+    QLabel* m_targetFileStatusLabel = nullptr;
     QCompleter* m_targetCompleter = nullptr;
     QSpinBox* m_maxStepsSpin = nullptr;
     QSpinBox* m_maxChangedFilesSpin = nullptr;

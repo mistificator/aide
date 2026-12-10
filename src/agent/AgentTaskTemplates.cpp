@@ -38,7 +38,7 @@ QVector<AgentTaskTemplate> AgentTaskTemplates::all() {
              prompts[QStringLiteral("AgentDocumentEdit")].toString(),
              AgentTaskAccessMode::EditWithDiffApproval, 20, 1},
             {QStringLiteral("summary"), QStringLiteral("Summary Crawler"),
-             QStringLiteral("Gather and summarize information across the scope into a single existing target file."),
+             QStringLiteral("Gather and summarize information across the scope into a single new or existing target file."),
              prompts[QStringLiteral("AgentSummaryCrawler")].toString(),
              AgentTaskAccessMode::EditTargetFile, 40, 1},
             };
@@ -107,7 +107,7 @@ QString AgentTaskTemplates::buildGoal(const AgentTaskRequest& request) {
         const QString target = request.targetFile.trimmed();
         sections.append(QStringLiteral("TARGET FILE TO PATCH: %1")
                             .arg(target.isEmpty() ? QStringLiteral("(not specified)") : target));
-        sections.append(QStringLiteral("You may read and search across the authorized read scope, and you may patch ONLY the single existing target file (%1) through individually approved unsaved-buffer diffs. Do not patch any other file and do not save files to disk.")
+        sections.append(QStringLiteral("You may read and search across the authorized read scope. Patch ONLY the single target file (%1) when it exists, or create it with create_file when it does not. Every change requires an individually approved unsaved-buffer diff. Do not write any other file and do not save files to disk.")
                             .arg(target.isEmpty() ? QStringLiteral("specified target file") : target));
     } else {
         sections.append(QStringLiteral("AUTHORIZED SCOPE: %1").arg(scopeLabel));
@@ -115,7 +115,7 @@ QString AgentTaskTemplates::buildGoal(const AgentTaskRequest& request) {
             sections.append(QStringLiteral("You may change at most %1 unique file(s), only through individually approved unsaved-buffer diffs. Do not save files to disk.")
                                 .arg(request.maxChangedFiles));
         } else {
-            sections.append(QStringLiteral("Do not use apply_patch. Return findings and, when useful, a concrete ordered plan in the final response."));
+            sections.append(QStringLiteral("Do not use apply_patch or create_file. Return findings and, when useful, a concrete ordered plan in the final response."));
         }
     }
     return sections.join(QStringLiteral("\n\n"));

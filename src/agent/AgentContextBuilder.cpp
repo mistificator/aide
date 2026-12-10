@@ -434,7 +434,9 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
     lines.append(QString("Goal and constraints (pinned, never compacted): %1").arg(state.goal));
     if (!state.activeFileRel.isEmpty()) lines.append(QString("Initially active file: %1").arg(state.activeFileRel));
     if (!state.targetFileRel.isEmpty()) {
-        lines.append(QString("Target file to patch (ONLY file allowed for apply_patch): %1").arg(state.targetFileRel));
+        lines.append(state.targetFileNeedsCreation
+                         ? QString("Target file to create (ONLY file allowed for create_file/apply_patch; currently missing): %1").arg(state.targetFileRel)
+                         : QString("Target file to patch (ONLY file allowed for apply_patch): %1").arg(state.targetFileRel));
     }
     lines.append(QString("Current step: %1 of %2").arg(state.step).arg(state.maxSteps));
     lines.append(QString("Changed unsaved files: %1")
@@ -449,8 +451,11 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
     lines.append(QStringLiteral("=== COMPACT EVENT STATE (FULL RESULTS REMAIN IN THE DISK JOURNAL) ==="));
     if (state.events.isEmpty()) {
         if (!state.targetFileRel.isEmpty()) {
-            lines.append(QString("No actions yet. Inspect the target file (%1) first with read_file to see its current structure and SHA-256, then gather data across the authorized scope.")
-                             .arg(state.targetFileRel));
+            lines.append(state.targetFileNeedsCreation
+                             ? QString("No actions yet. The target file (%1) is new. Gather data across the authorized scope, then create it with create_file; do not try to read it first.")
+                                   .arg(state.targetFileRel)
+                             : QString("No actions yet. Inspect the target file (%1) first with read_file to see its current structure and SHA-256, then gather data across the authorized scope.")
+                                   .arg(state.targetFileRel));
         } else {
             lines.append(QStringLiteral("No actions yet. Start with a targeted search_text/outline_file for relevant symbols or inspect the active file."));
         }
@@ -507,8 +512,10 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
                                   : state.forceFinalReason));
     } else if (state.forcePatchOrFinalStep) {
         const QString patchInstruction = state.targetFileRel.isEmpty()
-        ? QStringLiteral("Call apply_patch now with the minimal fix (using the exact sha256 from KNOWN FILES)")
-        : QString("Call apply_patch on %1 now with the gathered updates (using its exact sha256 from KNOWN FILES)").arg(state.targetFileRel);
+        ? QStringLiteral("Call apply_patch now with the minimal fix (using the exact sha256 from KNOWN FILES), or create_file if a new file is required")
+        : (state.targetFileNeedsCreation
+               ? QString("Call create_file on %1 now with the complete gathered output").arg(state.targetFileRel)
+               : QString("Call apply_patch on %1 now with the gathered updates (using its exact sha256 from KNOWN FILES)").arg(state.targetFileRel));
         lines.append(QStringLiteral(
                          "=== NEXT ACTION ===\n"
                          "PATCH OR FINAL STEP (SEARCH/READ DISABLED): %1 You already inspected source files listed in KNOWN FILES. "
@@ -538,12 +545,21 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
         } else if (state.editMode && state.changedFiles.isEmpty() && state.step >= 3 &&
                    (stepsRemaining <= 6 || state.step * 2 >= state.maxSteps)) {
             if (!state.targetFileRel.isEmpty()) {
-                lines.append(QString(
-                                 "EDIT BUDGET REMINDER: %1 step(s) remain before FINAL STEP (when tools are disabled) and target file %2 has not been patched yet. "
-                                 "Synthesize the findings you already collected and call apply_patch on %2 now (ensure you have read %2 first so you have its current SHA-256). "
-                                 "If %2 does not exist or cannot be updated, finish with final and explain why.")
-                                 .arg(stepsRemaining)
-                                 .arg(state.targetFileRel));
+                if (state.targetFileNeedsCreation) {
+                    lines.append(QString(
+                                     "EDIT BUDGET REMINDER: %1 step(s) remain before FINAL STEP (when tools are disabled) and new target file %2 has not been created yet. "
+                                     "Synthesize the findings you already collected and call create_file on %2 now with the complete output. "
+                                     "If %2 cannot be created, finish with final and explain why.")
+                                     .arg(stepsRemaining)
+                                     .arg(state.targetFileRel));
+                } else {
+                    lines.append(QString(
+                                     "EDIT BUDGET REMINDER: %1 step(s) remain before FINAL STEP (when tools are disabled) and target file %2 has not been patched yet. "
+                                     "Synthesize the findings you already collected and call apply_patch on %2 now (ensure you have read %2 first so you have its current SHA-256). "
+                                     "If %2 cannot be updated, finish with final and explain why.")
+                                     .arg(stepsRemaining)
+                                     .arg(state.targetFileRel));
+                }
             } else {
                 lines.append(QStringLiteral(
                                  "EDIT BUDGET REMINDER: %1 step(s) remain before FINAL STEP (when tools are disabled) and no patches have been applied yet. "

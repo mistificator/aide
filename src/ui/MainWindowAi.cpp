@@ -1068,13 +1068,7 @@ void MainWindow::onAgentStart(const QString& goal,
     if (request.accessMode == AgentTaskAccessMode::EditTargetFile) {
         if (!isValidProjectRelativePath(request.targetFile)) {
             QMessageBox::warning(this, QStringLiteral("Agent Task Wizard"),
-                                 QStringLiteral("Target file must be an existing project-relative file: %1").arg(request.targetFile));
-            return;
-        }
-        const QFileInfo targetInfo(m_projectMgr->toAbsolutePath(request.targetFile));
-        if (!targetInfo.exists() || !targetInfo.isFile()) {
-            QMessageBox::warning(this, QStringLiteral("Agent Task Wizard"),
-                                 QStringLiteral("The designated target file does not exist: %1").arg(request.targetFile));
+                                 QStringLiteral("Target file must be a project-relative file path: %1").arg(request.targetFile));
             return;
         }
     }

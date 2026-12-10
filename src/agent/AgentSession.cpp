@@ -492,7 +492,8 @@ bool tryNormalizeFlatArguments(const QString& action, const QJsonObject& root, Q
         {QStringLiteral("search_text"), {QStringLiteral("query"), QStringLiteral("path"), QStringLiteral("file_glob"), QStringLiteral("files_only"), QStringLiteral("max_matches_per_file"), QStringLiteral("case_sensitive"), QStringLiteral("regex"), QStringLiteral("limit")}},
         {QStringLiteral("outline_file"), {QStringLiteral("path")}},
         {QStringLiteral("read_file"), {QStringLiteral("path"), QStringLiteral("start_line"), QStringLiteral("end_line")}},
-        {QStringLiteral("apply_patch"), {QStringLiteral("path"), QStringLiteral("expected_sha256"), QStringLiteral("old_text"), QStringLiteral("new_text"), QStringLiteral("start_line"), QStringLiteral("position")}}
+        {QStringLiteral("apply_patch"), {QStringLiteral("path"), QStringLiteral("expected_sha256"), QStringLiteral("old_text"), QStringLiteral("new_text"), QStringLiteral("start_line"), QStringLiteral("position")}},
+        {QStringLiteral("create_file"), {QStringLiteral("path"), QStringLiteral("content")}}
     };
     const QStringList keys = kKnownKeys.value(action);
     if (keys.isEmpty()) return false;
@@ -527,6 +528,9 @@ QString exampleSchemaForAction(const QString& action) {
     }
     if (action == QStringLiteral("apply_patch")) {
         return QStringLiteral("{\"thought\":\"...\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"...\",\"old_text\":\"...\",\"new_text\":\"...\"}}");
+    }
+    if (action == QStringLiteral("create_file")) {
+        return QStringLiteral("{\"thought\":\"...\",\"action\":\"create_file\",\"arguments\":{\"path\":\"docs/NEW.md\",\"content\":\"complete new file content\"}}");
     }
     return QStringLiteral("{\"action\":\"final\",\"answer\":\"concise final report\"}");
 }
@@ -677,7 +681,7 @@ bool AgentSession::validateTargetFile(const QString& relativePath, QString* erro
     }
     const QString clean = cleanRelativePathOrEmpty(relativePath);
     if (clean.isEmpty()) {
-        if (error) *error = QStringLiteral("Target file mode requires an existing project-relative file path.");
+        if (error) *error = QStringLiteral("Target file mode requires a project-relative file path.");
         return false;
     }
     const QString root = QDir::cleanPath(m_projectManager->projectRootPath());
@@ -687,17 +691,42 @@ bool AgentSession::validateTargetFile(const QString& relativePath, QString* erro
         return false;
     }
     const QFileInfo info(absolute);
-    if (!info.exists() || !info.isFile()) {
-        if (error) *error = QStringLiteral("Target file does not exist: %1").arg(clean);
+    if (info.exists()) {
+        if (!info.isFile()) {
+            if (error) *error = QStringLiteral("Target path is not a file: %1").arg(clean);
+            return false;
+        }
+        const QString canonicalRoot = QFileInfo(root).canonicalFilePath();
+        const QString canonicalFile = info.canonicalFilePath();
+        if (!canonicalRoot.isEmpty() && !canonicalFile.isEmpty() && !pathInsideRoot(canonicalFile, canonicalRoot)) {
+            if (error) *error = QStringLiteral("Target file symbolic link resolves outside the project root: %1").arg(clean);
+            return false;
+        }
+        return true;
+    }
+    if (info.isSymLink()) {
+        if (error) *error = QStringLiteral("Target file must not be a broken symbolic link: %1").arg(clean);
         return false;
     }
-    const QString canonicalRoot = QFileInfo(root).canonicalFilePath();
-    const QString canonicalFile = info.canonicalFilePath();
-    if (!canonicalRoot.isEmpty() && !canonicalFile.isEmpty() && !pathInsideRoot(canonicalFile, canonicalRoot)) {
-        if (error) *error = QStringLiteral("Target file symbolic link resolves outside the project root: %1").arg(clean);
+    const QFileInfo parentInfo(info.absolutePath());
+    if (!parentInfo.exists() || !parentInfo.isDir()) {
+        if (error) *error = QStringLiteral("Target file parent directory does not exist: %1").arg(parentInfo.absoluteFilePath());
         return false;
     }
     return true;
+}
+
+bool AgentSession::targetFileNeedsCreation() const {
+    if (m_accessMode != AgentTaskAccessMode::EditTargetFile || m_targetFile.isEmpty() || !m_projectManager) {
+        return false;
+    }
+    const QString targetKey = normalizedPathKey(m_targetFile);
+    for (const auto& value : m_changedFiles) {
+        if (normalizedPathKey(value.toObject().value(QStringLiteral("path")).toString()) == targetKey) {
+            return false;
+        }
+    }
+    return !QFileInfo::exists(m_projectManager->toAbsolutePath(m_targetFile));
 }
 
 QStringList AgentSession::allowedActionNames() const {
@@ -705,7 +734,12 @@ QStringList AgentSession::allowedActionNames() const {
         return {QStringLiteral("final")};
     }
     if (m_forcePatchOrFinalStep) {
-        return {QStringLiteral("apply_patch"), QStringLiteral("final")};
+        QStringList names{QStringLiteral("apply_patch")};
+        if (m_accessMode == AgentTaskAccessMode::EditWithDiffApproval || targetFileNeedsCreation()) {
+            names.append(QStringLiteral("create_file"));
+        }
+        names.append(QStringLiteral("final"));
+        return names;
     }
     QStringList names{
         QStringLiteral("search_files"),
@@ -715,6 +749,7 @@ QStringList AgentSession::allowedActionNames() const {
     };
     if (AgentTaskTemplates::isEditMode(m_accessMode)) {
         names.append(QStringLiteral("apply_patch"));
+        names.append(QStringLiteral("create_file"));
     }
     names.append(QStringLiteral("final"));
     return names;
@@ -851,7 +886,7 @@ bool AgentSession::detectHypothesisStagnation() const {
     const int startIdx = qMax(0, m_lastHypothesisResetEventIndex);
     for (int i = m_events.size() - 1; i >= startIdx; --i) {
         const AgentEvent& ev = m_events[i];
-        if (ev.success && ev.action == QStringLiteral("apply_patch")) {
+        if (ev.success && (ev.action == QStringLiteral("apply_patch") || ev.action == QStringLiteral("create_file"))) {
             break;
         }
         const QString thought = ev.thought.simplified();
@@ -926,7 +961,7 @@ void AgentSession::rebuildTrackingFromEvents() {
             if (!readKey.isEmpty()) {
                 m_patchRecoveryRereadAllowed.remove(readKey);
             }
-        } else if (ev.success && ev.action == QStringLiteral("apply_patch")) {
+        } else if (ev.success && (ev.action == QStringLiteral("apply_patch") || ev.action == QStringLiteral("create_file"))) {
             const QString patchedKey = normalizedPathKey(ev.arguments.value(QStringLiteral("path")).toString());
             if (!patchedKey.isEmpty()) {
                 m_readCoverage.remove(patchedKey);
@@ -1125,8 +1160,11 @@ QString AgentSession::buildWorkspaceFilesSection() const {
 
     if (!m_targetFile.isEmpty() && !targetIncludedInScope) {
         if (!section.isEmpty()) section += QLatin1Char('\n');
-        section += QStringLiteral("DESIGNATED TARGET FILE TO PATCH (outside read scope; readable and patchable): %1")
-                       .arg(m_targetFile);
+        section += targetFileNeedsCreation()
+                       ? QStringLiteral("DESIGNATED NEW TARGET FILE (does not exist; use create_file; not readable until created): %1")
+                             .arg(m_targetFile)
+                       : QStringLiteral("DESIGNATED TARGET FILE TO PATCH (outside read scope; readable and patchable): %1")
+                             .arg(m_targetFile);
     }
     return section;
 }
@@ -1157,7 +1195,8 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         "{\"thought\":\"one short sentence\",\"action\":\"read_file\",\"arguments\":{\"path\":\"src/main.cpp\",\"start_line\":1,\"end_line\":120}}\n");
     if (AgentTaskTemplates::isEditMode(m_accessMode)) {
         actionSchemas += QStringLiteral(
-            "{\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short 3-8 line exact fragment\",\"new_text\":\"replacement fragment\",\"start_line\":10}}\n");
+            "{\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short 3-8 line exact fragment\",\"new_text\":\"replacement fragment\",\"start_line\":10}}\n"
+            "{\"thought\":\"one short sentence\",\"action\":\"create_file\",\"arguments\":{\"path\":\"docs/NEW.md\",\"content\":\"complete new file content\"}}\n");
     }
     actionSchemas += QStringLiteral(
         "{\"thought\":\"one short sentence\",\"action\":\"final\",\"answer\":\"concise final report with files and line references\"}\n");
@@ -1174,7 +1213,7 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
             "1. LOCATE FIRST: use exact paths from WORKSPACE FILES / DIRECTORY MAP (never invent prefixes like src/). Use search_text (automatically supports literal substrings, * / ? wildcards, and regex like a.*b|c — omit \"regex\" unless you specifically need \"regex\":false for literal regex metacharacters) or outline_file on UI strings, signal/slot names, and state fields to pinpoint exact files and line numbers before calling read_file. On large or deeply nested repositories, pass \"files_only\":true (and optional \"file_glob\" like \"*.cpp,*.h\" or narrowed \"path\") to get all matching files first, and use search_files with \"dirs_only\":true to inspect deeper directory trees.\n"
             "2. TARGETED READS: call read_file with focused windows (60-180 lines centered around matched lines; max 400) instead of reading large files sequentially from line 1. If a read result was clipped in the prompt, read only the uncovered lines starting after the last visible line.\n"
             "3. FULL-PATH VERIFICATION: for two-step or state bugs (action A followed by action B), inspect the exact implementation of BOTH actions A and B, and use search_text to find ALL reads, writes, AND resets of shared state variables (search by the raw member variable name, not only getter methods). If source code disproves a hypothesis, discard it immediately instead of repeating it.\n"
-            "4. ACT OR REPORT: never re-read lines already visible in recent steps. In edit mode, as soon as you have read the target lines and verified the change, call apply_patch immediately instead of running more speculative searches. Finish with final as soon as the goal is satisfied or explain the concrete blocker.\n"
+            "4. ACT OR REPORT: never re-read lines already visible in recent steps. In edit mode, as soon as the change is verified, call apply_patch for an existing file or create_file for a necessary new file instead of running more speculative searches. Finish with final as soon as the goal is satisfied or explain the concrete blocker.\n"
             "Rules: the path src/main.cpp above is only a schema example. The outline is heuristic, so inspect exact source lines before relying on details. "
             "read_file adds display prefixes such as '     10: ' to source lines; omit those prefixes when quoting or patching source and preserve actual source whitespace and newlines. "
             "Never return partial JSON; complete the entire action within the response. "
@@ -1183,22 +1222,34 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
     if (m_accessMode == AgentTaskAccessMode::EditTargetFile) {
         sections.append(QStringLiteral(
                             "AUTHORIZED READ SCOPE: %1. Search and read project files inside this scope. "
-                            "You are also authorized to read, outline, and patch the single designated target file: %2 (even if it lies outside the read scope). "
-                            "Attempts to read outside the authorized scope/target file or to patch any file other than %2 are rejected by the workspace layer.")
+                            "You are also authorized to read, outline, and patch the single designated target file when it exists, or create it when missing: %2 (even if it lies outside the read scope). "
+                            "Attempts to read outside the authorized scope/target file or to write any file other than %2 are rejected by the workspace layer.")
                             .arg(m_scope.isEmpty() ? QStringLiteral("project root") : m_scope, m_targetFile));
-        sections.append(QStringLiteral(
-                            "EDIT ACTION (TARGET FILE ONLY): {\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"%1\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short 3-8 line exact fragment\",\"new_text\":\"replacement fragment\"}}\n"
-                            "Collect & Patch workflow:\n"
-                            "1. Inspect the existing target file (%1) first with read_file to see its current content, formatting, and whole-file SHA256.\n"
-                            "2. Search and read relevant files inside the authorized read scope to gather verified facts and exact project-relative source references.\n"
-                            "3. Synthesize the gathered data and apply focused patches ONLY to %1 using apply_patch.\n"
-                            "Edit rules: apply_patch requires the current whole-file SHA256 returned by read_file (or KNOWN FILES) and a short unique old_text fragment (3-8 lines; optional \"start_line\" helps disambiguate duplicates). "
-                            "To prepend at the very beginning or append at the very end of a file (or write into an empty file), you may pass \"old_text\":\"\" together with \"position\":\"start\" or \"position\":\"end\". "
-                            "Omit read_file display prefixes from both old_text and new_text and preserve the actual source whitespace and newlines. "
-                            "If apply_patch fails and returns ACTUAL FILE TEXT, copy directly from ACTUAL FILE TEXT into old_text and retry apply_patch without calling read_file. "
-                            "Always set \"path\" to \"%1\". Patching any other file is blocked by the workspace layer. "
-                            "Every patch requires separate user diff approval and modifies only an unsaved editor buffer; never claim it was saved to disk.")
-                            .arg(m_targetFile));
+        if (targetFileNeedsCreation()) {
+            sections.append(QStringLiteral(
+                                "TARGET FILE DOES NOT EXIST YET: %1. Do not call read_file or apply_patch for it before creation.\n"
+                                "CREATE ACTION (TARGET FILE ONLY): {\"thought\":\"one short sentence\",\"action\":\"create_file\",\"arguments\":{\"path\":\"%1\",\"content\":\"complete synthesized file content\"}}\n"
+                                "Collect & Create workflow:\n"
+                                "1. Search and read relevant files inside the authorized read scope to gather verified facts and exact project-relative source references.\n"
+                                "2. Synthesize the complete output and call create_file ONLY for %1. No SHA-256 is required for a new file.\n"
+                                "3. After creation is approved, use apply_patch with the returned SHA256 AFTER for any subsequent changes.\n"
+                                "The parent directory must already exist. Every creation or patch requires separate user diff approval and modifies only an unsaved editor buffer; never claim it was saved to disk.")
+                                .arg(m_targetFile));
+        } else {
+            sections.append(QStringLiteral(
+                                "EDIT ACTION (TARGET FILE ONLY): {\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"%1\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short 3-8 line exact fragment\",\"new_text\":\"replacement fragment\"}}\n"
+                                "Collect & Patch workflow:\n"
+                                "1. Inspect the existing target file (%1) first with read_file to see its current content, formatting, and whole-file SHA256.\n"
+                                "2. Search and read relevant files inside the authorized read scope to gather verified facts and exact project-relative source references.\n"
+                                "3. Synthesize the gathered data and apply focused patches ONLY to %1 using apply_patch.\n"
+                                "Edit rules: apply_patch requires the current whole-file SHA256 returned by read_file (or KNOWN FILES) and a short unique old_text fragment (3-8 lines; optional \"start_line\" helps disambiguate duplicates). "
+                                "To prepend at the very beginning or append at the very end of a file (or write into an empty file), you may pass \"old_text\":\"\" together with \"position\":\"start\" or \"position\":\"end\". "
+                                "Omit read_file display prefixes from both old_text and new_text and preserve the actual source whitespace and newlines. "
+                                "If apply_patch fails and returns ACTUAL FILE TEXT, copy directly from ACTUAL FILE TEXT into old_text and retry apply_patch without calling read_file. "
+                                "Always set \"path\" to \"%1\". Patching any other file is blocked by the workspace layer. "
+                                "Every patch requires separate user diff approval and modifies only an unsaved editor buffer; never claim it was saved to disk.")
+                                .arg(m_targetFile));
+        }
     } else if (m_accessMode == AgentTaskAccessMode::EditWithDiffApproval) {
         sections.append(QStringLiteral("AUTHORIZED PROJECT SCOPE: %1. Every read, search and edit must stay inside this scope; attempts outside it are rejected by the workspace layer.")
                             .arg(m_scope.isEmpty() ? QStringLiteral("project root") : m_scope));
@@ -1211,13 +1262,14 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
                             "Use the smallest unique contiguous old_text fragment; never resend the whole file or a large function. Split broad refactoring into several small patch actions. "
                             "If apply_patch fails and returns ACTUAL FILE TEXT, copy directly from ACTUAL FILE TEXT into old_text and retry apply_patch instead of calling read_file. "
                             "Always include path in every apply_patch call, including retries, and copy it from the FILE line returned by read_file. "
-                            "You may modify at most %1 unique file(s). Every patch requires separate user diff approval and modifies only an unsaved editor buffer; never claim it was saved to disk.")
+                            "When the task genuinely requires a new file, call create_file with its project-relative path and complete content; no SHA-256 is needed. create_file rejects existing paths and open buffers, and its parent directory must already exist. After approval, use apply_patch with the returned SHA256 AFTER for subsequent changes. "
+                            "You may modify at most %1 unique file(s), including new files. Every creation or patch requires separate user diff approval and modifies only an unsaved editor buffer; never claim it was saved to disk.")
                             .arg(m_maxChangedFiles));
     } else {
         sections.append(QStringLiteral("AUTHORIZED PROJECT SCOPE: %1. Every read, search and edit must stay inside this scope; attempts outside it are rejected by the workspace layer.")
                             .arg(m_scope.isEmpty() ? QStringLiteral("project root") : m_scope));
         sections.append(QStringLiteral(
-            "READ-ONLY / PLAN-ONLY TASK: apply_patch is unavailable and is rejected by the workspace layer. Do not attempt edits; return findings, a plan or a draft in the final response."));
+            "READ-ONLY / PLAN-ONLY TASK: apply_patch and create_file are unavailable and are rejected by the workspace layer. Do not attempt edits; return findings, a plan or a draft in the final response."));
     }
 
     const QString workspaceFiles = buildWorkspaceFilesSection();
@@ -1358,7 +1410,12 @@ void AgentSession::enqueueNextStep() {
         if (AgentTaskTemplates::isEditMode(m_accessMode) &&
             m_changedFiles.isEmpty() && !m_readCoverage.isEmpty()) {
             if (m_accessMode == AgentTaskAccessMode::EditTargetFile && !m_targetFile.isEmpty()) {
-                if (m_readCoverage.contains(normalizedPathKey(m_targetFile))) {
+                if (targetFileNeedsCreation()) {
+                    hypothesisResetHint = QStringLiteral(
+                                              "Your last three thoughts repeated the same idea without creating the new target file %1. "
+                                              "Stop searching and call create_file on %1 NOW with the complete gathered output, or return final explaining the exact blocker.")
+                                              .arg(m_targetFile);
+                } else if (m_readCoverage.contains(normalizedPathKey(m_targetFile))) {
                     hypothesisResetHint = QStringLiteral(
                                               "Your last three thoughts repeated the same idea without patching %1. "
                                               "Stop searching and re-reading files. Call apply_patch on %1 NOW with the gathered updates using its exact sha256 from KNOWN FILES, "
@@ -1391,6 +1448,7 @@ void AgentSession::enqueueNextStep() {
     state.goal = m_goal;
     state.activeFileRel = m_activeFileRel;
     state.targetFileRel = m_targetFile;
+    state.targetFileNeedsCreation = targetFileNeedsCreation();
     state.step = m_step;
     state.maxSteps = m_maxSteps;
     state.editMode = AgentTaskTemplates::isEditMode(m_accessMode);
@@ -1629,7 +1687,7 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
     if (m_forcePatchOrFinalStep) {
         m_forcePatchOrFinalStep = false;
         m_forcePatchOrFinalReason.clear();
-        if (action != QStringLiteral("apply_patch")) {
+        if (action != QStringLiteral("apply_patch") && action != QStringLiteral("create_file")) {
             const QString signature = actionSignature(action, arguments);
             m_forceFinalStep = true;
             m_forceFinalReason = QStringLiteral("Repeated search/read action ignored patch-or-final restriction (%1).")
@@ -1648,6 +1706,13 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
             QTimer::singleShot(0, this, &AgentSession::enqueueNextStep);
             return;
         }
+    }
+
+    if (action == QStringLiteral("create_file") &&
+        m_accessMode == AgentTaskAccessMode::EditTargetFile &&
+        arguments.value(QStringLiteral("path")).toString().trimmed().isEmpty()) {
+        arguments.insert(QStringLiteral("path"), m_targetFile);
+        emit traceAppended(QString("Step %1: restored missing create_file path '%2'.").arg(m_step).arg(m_targetFile));
     }
 
     if (action == QStringLiteral("apply_patch")) {
@@ -1697,7 +1762,8 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
         }
         if (m_loopWarnings >= 2) {
             const bool hasTargetShaReady = (m_accessMode == AgentTaskAccessMode::EditTargetFile)
-            ? (!m_targetFile.isEmpty() && m_readCoverage.contains(normalizedPathKey(m_targetFile)))
+            ? (!m_targetFile.isEmpty() &&
+               (targetFileNeedsCreation() || m_readCoverage.contains(normalizedPathKey(m_targetFile))))
             : !m_readCoverage.isEmpty();
             const bool canForcePatchOrFinal =
                 AgentTaskTemplates::isEditMode(m_accessMode) &&
@@ -1886,7 +1952,7 @@ void AgentSession::onToolFinished(const QString& requestId, const WorkspaceToolR
     }
     if (action == QStringLiteral("read_file") && result.success) {
         recordSuccessfulReadCoverage(result.content, m_step);
-    } else if (action == QStringLiteral("apply_patch") && result.success) {
+    } else if ((action == QStringLiteral("apply_patch") || action == QStringLiteral("create_file")) && result.success) {
         const QString path = result.data["path"].toString();
         bool updated = false;
         for (int i = 0; i < m_changedFiles.size(); ++i) {

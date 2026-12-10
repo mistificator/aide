@@ -150,7 +150,8 @@ bool isAllowedProjectRelPath(const QString& rootPath,
     if (slashIdx > 0 && !isAllowedProjectRelDir(rootPath, canonicalRoot, cleanRel.left(slashIdx))) {
         return false;
     }
-    return isAllowedProjectFile(QFileInfo(QDir(rootPath).filePath(cleanRel)), canonicalRoot);
+    const QFileInfo fileInfo(QDir(rootPath).filePath(cleanRel));
+    return fileInfo.exists() ? isAllowedProjectFile(fileInfo, canonicalRoot) : !fileInfo.isSymLink();
 }
 
 QString resolveSelectedTargetToProjectRel(const QString& selectedPath,
@@ -286,7 +287,7 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     auto* outerLayout = new QVBoxLayout(this);
     auto* intro = new QLabel(
         QStringLiteral("Choose a workflow, enter a focused goal, adjust execution limits if needed, then start. "
-                       "Read-only and plan-only modes technically disable patches. Edits affect unsaved buffers only after diff approval."),
+                       "Read-only and plan-only modes technically disable patches. Edits and new files affect unsaved buffers only after diff approval."),
         this);
     intro->setWordWrap(true);
     outerLayout->addWidget(intro);
@@ -386,19 +387,22 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
                          static_cast<int>(AgentTaskAccessMode::PlanOnly));
     m_modeCombo->addItem(QStringLiteral("Edit with diff approval — unsaved buffers only"),
                          static_cast<int>(AgentTaskAccessMode::EditWithDiffApproval));
-    m_modeCombo->addItem(QStringLiteral("Collect & patch target file — read scope, patch 1 existing file"),
+    m_modeCombo->addItem(QStringLiteral("Collect & write target file — read scope, create or patch 1 file"),
                          static_cast<int>(AgentTaskAccessMode::EditTargetFile));
     executionForm->addRow(QStringLiteral("Access mode:"), m_modeCombo);
 
-    m_targetFileLabel = new QLabel(QStringLiteral("Target file to patch:"), executionGroup);
+    m_targetFileLabel = new QLabel(QStringLiteral("Target file to create or patch:"), executionGroup);
     m_targetFileRowWidget = new QWidget(executionGroup);
     m_targetFileRowWidget->setObjectName(QStringLiteral("targetFileRowWidget"));
-    auto* targetRow = new QHBoxLayout(m_targetFileRowWidget);
+    auto* targetColumn = new QVBoxLayout(m_targetFileRowWidget);
+    targetColumn->setContentsMargins(0, 0, 0, 0);
+    targetColumn->setSpacing(4);
+    auto* targetRow = new QHBoxLayout();
     targetRow->setContentsMargins(0, 0, 0, 0);
     targetRow->setSpacing(6);
     m_targetFileEdit = new QLineEdit(m_targetFileRowWidget);
     m_targetFileEdit->setObjectName(QStringLiteral("targetFileEdit"));
-    m_targetFileEdit->setPlaceholderText(QStringLiteral("Existing project-relative file to patch (e.g. docs/OVERVIEW.md)"));
+    m_targetFileEdit->setPlaceholderText(QStringLiteral("New or existing project-relative file (e.g. docs/OVERVIEW.md)"));
     m_targetUseActiveBtn = new QPushButton(QStringLiteral("Use Active File"), m_targetFileRowWidget);
     m_targetUseActiveBtn->setObjectName(QStringLiteral("targetFileUseActiveButton"));
     m_targetUseActiveBtn->setEnabled(!activeFileRel.isEmpty());
@@ -406,10 +410,16 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     m_targetBrowseBtn = new QPushButton(QStringLiteral("Browse..."), m_targetFileRowWidget);
     m_targetBrowseBtn->setObjectName(QStringLiteral("targetFileBrowseButton"));
     m_targetBrowseBtn->setEnabled(false);
-    m_targetBrowseBtn->setToolTip(QStringLiteral("Choose an existing file inside the project"));
+    m_targetBrowseBtn->setToolTip(QStringLiteral("Choose a new or existing file inside the project"));
     targetRow->addWidget(m_targetFileEdit, 1);
     targetRow->addWidget(m_targetUseActiveBtn);
     targetRow->addWidget(m_targetBrowseBtn);
+    targetColumn->addLayout(targetRow);
+    m_targetFileStatusLabel = new QLabel(m_targetFileRowWidget);
+    m_targetFileStatusLabel->setObjectName(QStringLiteral("targetFileStatusLabel"));
+    m_targetFileStatusLabel->setWordWrap(true);
+    m_targetFileStatusLabel->setVisible(false);
+    targetColumn->addWidget(m_targetFileStatusLabel);
     executionForm->addRow(m_targetFileLabel, m_targetFileRowWidget);
 
     m_maxStepsSpin = new QSpinBox(executionGroup);
@@ -495,7 +505,7 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
             QString normalizedTarget;
             if (!isValidRelativeScopeInput(m_targetFileEdit->text(), &normalizedTarget) || normalizedTarget.isEmpty()) {
                 QMessageBox::warning(this, QStringLiteral("Agent Task Wizard"),
-                                     QStringLiteral("Specify an existing project-relative target file (without leading '/' or '..') to patch."));
+                                     QStringLiteral("Specify a project-relative target file (without leading '/' or '..') to create or patch."));
                 m_targetFileEdit->setFocus();
                 return;
             }
@@ -505,7 +515,7 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
                     QMessageBox::warning(
                         this,
                         QStringLiteral("Agent Task Wizard"),
-                        QStringLiteral("Target file does not exist inside the current project or is a disallowed symlink:\n%1")
+                        QStringLiteral("Target must be an existing file or a new file path with an existing parent directory inside the current project. Disallowed symlinks are not accepted:\n%1")
                             .arg(normalizedTarget));
                     m_targetFileEdit->setFocus();
                     return;
@@ -531,6 +541,7 @@ void AgentTaskWizard::setProjectRootPath(const QString& projectRootPath) {
     if (m_targetBrowseBtn) {
         m_targetBrowseBtn->setEnabled(!m_projectRootPath.isEmpty());
     }
+    updateTargetFileStatus();
 }
 
 void AgentTaskWizard::setProjectFiles(const QStringList& projectFiles) {
@@ -629,13 +640,13 @@ void AgentTaskWizard::onBrowseTargetFileClicked() {
             startDir = currentFi.absoluteFilePath();
         }
     }
-    const QString selected = QFileDialog::getOpenFileName(
+    const QString selected = QFileDialog::getSaveFileName(
         this,
-        QStringLiteral("Select Existing Target File to Patch"),
+        QStringLiteral("Select New or Existing Target File"),
         startDir,
         QString(),
         nullptr,
-        QFileDialog::DontResolveSymlinks);
+        QFileDialog::DontResolveSymlinks | QFileDialog::DontConfirmOverwrite);
     if (selected.isEmpty()) return;
 
     QStringList knownProjectFiles;
@@ -655,11 +666,51 @@ void AgentTaskWizard::onBrowseTargetFileClicked() {
         QMessageBox::warning(
             this,
             QStringLiteral("Agent Task Wizard"),
-            QStringLiteral("The target file must be an existing file inside the current project root (external symlinks inside the project are allowed)."));
+            QStringLiteral("The target must be an existing file or a new file path with an existing parent directory inside the current project root (external symlinks inside the project are allowed)."));
         return;
     }
 
     m_targetFileEdit->setText(rel);
+}
+
+void AgentTaskWizard::updateTargetFileStatus() {
+    if (!m_targetFileStatusLabel || !m_targetFileEdit) return;
+    m_targetFileStatusLabel->clear();
+    m_targetFileStatusLabel->setVisible(false);
+    m_targetFileEdit->setStyleSheet(QString());
+
+    const auto mode = static_cast<AgentTaskAccessMode>(m_modeCombo->currentData().toInt());
+    if (mode != AgentTaskAccessMode::EditTargetFile || m_projectRootPath.isEmpty()) return;
+
+    QString normalizedTarget;
+    if (!isValidRelativeScopeInput(m_targetFileEdit->text(), &normalizedTarget) || normalizedTarget.isEmpty()) {
+        return;
+    }
+    const QString absolute = QDir(m_projectRootPath).filePath(normalizedTarget);
+    if (QFileInfo::exists(absolute)) return;
+
+    const bool canCreate = isAllowedProjectRelPath(
+        m_projectRootPath, QFileInfo(m_projectRootPath).canonicalFilePath(), normalizedTarget);
+    if (canCreate) {
+        m_targetFileStatusLabel->setText(
+            QStringLiteral("New file: %1 does not exist yet. It will appear in an unsaved editor tab only after you approve the agent's diff; nothing is written to disk automatically.")
+                .arg(normalizedTarget));
+        m_targetFileStatusLabel->setStyleSheet(
+            QStringLiteral("QLabel { color: #ffb86c; background-color: rgba(255, 184, 108, 24); "
+                           "border: 1px solid #ffb86c; border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
+        m_targetFileEdit->setStyleSheet(
+            QStringLiteral("QLineEdit { border: 1px solid #ffb86c; background-color: rgba(255, 184, 108, 18); }"));
+    } else {
+        m_targetFileStatusLabel->setText(
+            QStringLiteral("Cannot create %1: its parent directory must already exist and symbolic links must be allowed.")
+                .arg(normalizedTarget));
+        m_targetFileStatusLabel->setStyleSheet(
+            QStringLiteral("QLabel { color: #ff7777; background-color: rgba(255, 85, 85, 24); "
+                           "border: 1px solid #ff5555; border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
+        m_targetFileEdit->setStyleSheet(
+            QStringLiteral("QLineEdit { border: 1px solid #ff5555; background-color: rgba(255, 85, 85, 18); }"));
+    }
+    m_targetFileStatusLabel->setVisible(true);
 }
 
 void AgentTaskWizard::updateAdvancedToggleLabel() {
@@ -759,6 +810,7 @@ void AgentTaskWizard::applyTemplateDefaults() {
 
 void AgentTaskWizard::updatePreview() {
     if (m_updatingDefaults) return;
+    updateTargetFileStatus();
     const AgentTaskRequest req = buildRequest();
     const bool validScope = isValidRelativeScopeInput(m_scopeEdit->text());
     const QString scopeLabel = !validScope
@@ -774,10 +826,12 @@ void AgentTaskWizard::updatePreview() {
         QString normalizedTarget;
         const bool validTarget = isValidRelativeScopeInput(m_targetFileEdit->text(), &normalizedTarget) &&
                                  !normalizedTarget.isEmpty();
+        const bool isNewTarget = validTarget && !m_projectRootPath.isEmpty() &&
+                                 !QFileInfo::exists(QDir(m_projectRootPath).filePath(normalizedTarget));
         const QString targetLabel = validTarget
-                                        ? normalizedTarget
-                                        : QStringLiteral("REQUIRED (specify an existing project-relative file)");
-        policyLines.append(QStringLiteral("Target file to patch: %1").arg(targetLabel));
+                                        ? normalizedTarget + (isNewTarget ? QStringLiteral(" (NEW FILE — create after diff approval)") : QString())
+                                        : QStringLiteral("REQUIRED (specify a new or existing project-relative file)");
+        policyLines.append(QStringLiteral("Target file to create or patch: %1").arg(targetLabel));
     }
     policyLines.append(QStringLiteral("Max steps: %1 | Max changed files: %2")
                            .arg(req.maxSteps)

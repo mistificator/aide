@@ -47,6 +47,7 @@ private slots:
     void latestSessionFilePicksNewestUnfinishedWithTimeOrdering();
     void supportsRegexAndWildcardsInSearchTools();
     void collectAndPatchTargetFileModeEnforcesScopeAndResumes();
+    void summaryCrawlerCreatesNewTargetFile();
     void sessionBrowserApiListsInspectsResumesAndDeletes();
 
 private:
@@ -1794,21 +1795,21 @@ void TestAgentSession::collectAndPatchTargetFileModeEnforcesScopeAndResumes() {
     AgentSession session(&project, &queue, &tools);
     queue.setLlmConnected(true);
 
-    // 1. Non-existent target file must be rejected immediately before calling the LLM
+    // 1. A new target is valid only when its parent directory already exists
     {
         QSignalSpy failedStart(&session, &AgentSession::finished);
         AgentTaskRequest missingTarget;
         missingTarget.taskType = QStringLiteral("summary");
         missingTarget.goal = QStringLiteral("Collect info");
         missingTarget.scope = QStringLiteral("src");
-        missingTarget.targetFile = QStringLiteral("docs/DOES_NOT_EXIST.md");
+        missingTarget.targetFile = QStringLiteral("docs/missing/DOES_NOT_EXIST.md");
         missingTarget.accessMode = AgentTaskAccessMode::EditTargetFile;
         missingTarget.maxSteps = 4;
         missingTarget.maxChangedFiles = 1;
         session.start(missingTarget);
         QCOMPARE(failedStart.size(), 1);
         QVERIFY(!failedStart.first().at(0).toBool());
-        QVERIFY(failedStart.first().at(1).toString().contains(QStringLiteral("does not exist")));
+        QVERIFY(failedStart.first().at(1).toString().contains(QStringLiteral("parent directory")));
         QVERIFY(!session.isRunning());
         QCOMPARE(server.requestCount(), 0);
     }
@@ -1919,7 +1920,7 @@ void TestAgentSession::collectAndPatchTargetFileModeEnforcesScopeAndResumes() {
     QVERIFY(overviewEditor->toPlainText().contains(QStringLiteral("- `alpha()` in `src/a.cpp:1`")));
     QCOMPARE(TestUtils::readFile(overviewPath), overviewBefore);
 
-    // 4. Resuming a paused EditTargetFile session whose targetFile no longer exists must fail cleanly
+    // 4. Resuming a paused EditTargetFile session whose target parent directory no longer exists must fail cleanly
     const QString brokenJournalPath = QDir(resumed.sessionsDirectoryPath()).filePath(QStringLiteral("broken_target.json"));
     const QJsonObject brokenRoot{
         {QStringLiteral("version"), 1},
@@ -1928,7 +1929,7 @@ void TestAgentSession::collectAndPatchTargetFileModeEnforcesScopeAndResumes() {
         {QStringLiteral("goal"), QStringLiteral("Update missing target")},
         {QStringLiteral("task_type"), QStringLiteral("summary")},
         {QStringLiteral("scope"), QStringLiteral("src")},
-        {QStringLiteral("target_file"), QStringLiteral("docs/REMOVED.md")},
+        {QStringLiteral("target_file"), QStringLiteral("missing-dir/REMOVED.md")},
         {QStringLiteral("access_mode"), static_cast<int>(AgentTaskAccessMode::EditTargetFile)},
         {QStringLiteral("max_changed_files"), 1},
         {QStringLiteral("status"), QStringLiteral("paused")},
@@ -1942,6 +1943,93 @@ void TestAgentSession::collectAndPatchTargetFileModeEnforcesScopeAndResumes() {
     QVERIFY(TestUtils::writeFile(brokenJournalPath, QJsonDocument(brokenRoot).toJson(QJsonDocument::Indented)));
     QVERIFY(!resumed.resumeSession(brokenJournalPath));
     QVERIFY(!resumed.isRunning());
+}
+
+void TestAgentSession::summaryCrawlerCreatesNewTargetFile() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/a.cpp"), "int alpha() { return 1; }\n"));
+    QVERIFY(QDir(temp.path()).mkpath(QStringLiteral("docs")));
+    const QString targetPath = temp.filePath("docs/NEW_SUMMARY.md");
+    const QString targetRel = QStringLiteral("docs/NEW_SUMMARY.md");
+    const QString content = QStringLiteral("# New Summary\n\n- `alpha()` in `src/a.cpp:1`\n");
+
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("read_file")},
+                              {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/a.cpp")}}}
+                          });
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("create_file")},
+                              {QStringLiteral("arguments"), QJsonObject{
+                                                                        {QStringLiteral("path"), targetRel},
+                                                                        {QStringLiteral("content"), content}}}
+                          });
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("final")},
+                              {QStringLiteral("answer"), QStringLiteral("Created the new summary as an unsaved editor buffer.")}
+                          });
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    AgentSession session(&project, &queue, &tools);
+    queue.setLlmConnected(true);
+
+    AgentTaskRequest targetReq;
+    targetReq.taskType = QStringLiteral("summary");
+    targetReq.goal = QStringLiteral("Collect functions from src into docs/NEW_SUMMARY.md");
+    targetReq.scope = QStringLiteral("src");
+    targetReq.targetFile = targetRel;
+    targetReq.accessMode = AgentTaskAccessMode::EditTargetFile;
+    targetReq.maxSteps = 6;
+    targetReq.maxChangedFiles = 1;
+
+    QTimer dialogTimer;
+    dialogTimer.setInterval(50);
+    connect(&dialogTimer, &QTimer::timeout, &session, [] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
+    });
+    dialogTimer.start();
+    QSignalSpy finished(&session, &AgentSession::finished);
+    session.start(targetReq);
+    QVERIFY(finished.wait(15000));
+    dialogTimer.stop();
+
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(session.status(), QStringLiteral("completed"));
+    QCOMPARE(session.changedFilesCount(), 1);
+    QCOMPARE(session.changedFilePaths(), QStringList{targetRel});
+    QVERIFY(!QFileInfo::exists(targetPath));
+
+    CodeEditor* editor = tabs.findEditorByPath(targetPath);
+    QVERIFY(editor);
+    QCOMPARE(editor->toPlainText(), content);
+    QVERIFY(editor->document()->isModified());
+
+    const QString systemPrompt = QJsonDocument::fromJson(server.requests().at(0).body).object()
+                                     .value(QStringLiteral("system")).toString();
+    QVERIFY(systemPrompt.contains(QStringLiteral("TARGET FILE DOES NOT EXIST YET")));
+    QVERIFY(systemPrompt.contains(QStringLiteral("CREATE ACTION (TARGET FILE ONLY)")));
+    QVERIFY(systemPrompt.contains(QStringLiteral("create_file")));
+    QVERIFY(!systemPrompt.contains(QStringLiteral("Inspect the existing target file")));
+
+    const QString firstUserPrompt = QJsonDocument::fromJson(server.requests().at(0).body).object()
+                                        .value(QStringLiteral("prompt")).toString();
+    QVERIFY(firstUserPrompt.contains(QStringLiteral("The target file (docs/NEW_SUMMARY.md) is new")));
+    QVERIFY(firstUserPrompt.contains(QStringLiteral("do not try to read it first")));
+
+    const QJsonArray events = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object()
+                                  .value(QStringLiteral("events")).toArray();
+    QCOMPARE(events.size(), 3);
+    QCOMPARE(events.at(1).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("create_file"));
+    QVERIFY(events.at(1).toObject().value(QStringLiteral("success")).toBool());
 }
 
 void TestAgentSession::sessionBrowserApiListsInspectsResumesAndDeletes() {

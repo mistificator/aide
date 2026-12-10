@@ -329,6 +329,23 @@ void TestAgentContext::targetFileModeAdaptsContextPrompts() {
     state.forcePatchOrFinalReason = QStringLiteral("Loop detected.");
     const QString patchOrFinalPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
     QVERIFY(patchOrFinalPrompt.contains(QStringLiteral("Call apply_patch on docs/SUMMARY.md now")));
+
+    state.targetFileNeedsCreation = true;
+    state.forcePatchOrFinalStep = false;
+    state.step = 1;
+    const QString createInitialPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
+    QVERIFY(createInitialPrompt.contains(QStringLiteral("Target file to create (ONLY file allowed for create_file/apply_patch; currently missing): docs/SUMMARY.md")));
+    QVERIFY(createInitialPrompt.contains(QStringLiteral("then create it with create_file; do not try to read it first")));
+    QVERIFY(!createInitialPrompt.contains(QStringLiteral("Inspect the target file (docs/SUMMARY.md) first")));
+
+    state.step = 15;
+    const QString createReminderPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
+    QVERIFY(createReminderPrompt.contains(QStringLiteral("new target file docs/SUMMARY.md has not been created yet")));
+    QVERIFY(createReminderPrompt.contains(QStringLiteral("call create_file on docs/SUMMARY.md now")));
+
+    state.forcePatchOrFinalStep = true;
+    const QString createOrFinalPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
+    QVERIFY(createOrFinalPrompt.contains(QStringLiteral("Call create_file on docs/SUMMARY.md now")));
 }
 
 void TestAgentContext::failedPatchUpdatesKnownFilesShaAndInjectsRecoveryHint() {

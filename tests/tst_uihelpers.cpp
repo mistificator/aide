@@ -333,10 +333,11 @@ void TestUiHelpers::wizardSupportsCollectAndPatchTargetFileMode() {
     auto* targetRow = wizard.findChild<QWidget*>(QStringLiteral("targetFileRowWidget"));
     auto* targetEdit = wizard.findChild<QLineEdit*>(QStringLiteral("targetFileEdit"));
     auto* targetBrowseBtn = wizard.findChild<QPushButton*>(QStringLiteral("targetFileBrowseButton"));
+    auto* targetStatus = wizard.findChild<QLabel*>(QStringLiteral("targetFileStatusLabel"));
     auto* scopeEdit = wizard.findChild<QLineEdit*>(QStringLiteral("scopeEdit"));
     auto* maxFilesSpin = wizard.findChild<QSpinBox*>(QStringLiteral("maxChangedFilesSpin"));
     auto* modeCombo = wizard.findChild<QComboBox*>(QStringLiteral("accessModeCombo"));
-    QVERIFY(targetRow && targetEdit && targetBrowseBtn && scopeEdit && maxFilesSpin && modeCombo);
+    QVERIFY(targetRow && targetEdit && targetBrowseBtn && targetStatus && scopeEdit && maxFilesSpin && modeCombo);
 
     QVERIFY(targetRow->isHidden());
     QVERIFY(targetBrowseBtn->isEnabled());
@@ -368,6 +369,26 @@ void TestUiHelpers::wizardSupportsCollectAndPatchTargetFileMode() {
     QCOMPARE(req.maxChangedFiles, 1);
     QVERIFY(req.goal.contains(QStringLiteral("AUTHORIZED READ SCOPE: src")));
     QVERIFY(req.goal.contains(QStringLiteral("TARGET FILE TO PATCH: docs/SUMMARY.md")));
+    QVERIFY(targetStatus->isHidden());
+
+    targetEdit->setText(QStringLiteral("docs/NEW_SUMMARY.md"));
+    QVERIFY(!targetStatus->isHidden());
+    QVERIFY(targetStatus->text().contains(QStringLiteral("New file")));
+    QVERIFY(targetStatus->text().contains(QStringLiteral("docs/NEW_SUMMARY.md")));
+    QVERIFY(targetEdit->styleSheet().contains(QStringLiteral("#ffb86c")));
+    const AgentTaskRequest newFileReq = wizard.request();
+    QCOMPARE(newFileReq.targetFile, QStringLiteral("docs/NEW_SUMMARY.md"));
+    QVERIFY(newFileReq.goal.contains(QStringLiteral("create_file")));
+    QVERIFY(!QFileInfo::exists(projectDir.filePath("docs/NEW_SUMMARY.md")));
+
+    QPushButton* startButton = nullptr;
+    for (QPushButton* button : wizard.findChildren<QPushButton*>()) {
+        if (button->text() == QStringLiteral("Start Task")) startButton = button;
+    }
+    QVERIFY(startButton);
+    startButton->click();
+    QCOMPARE(wizard.result(), static_cast<int>(QDialog::Accepted));
+    QVERIFY(!QFileInfo::exists(projectDir.filePath("docs/NEW_SUMMARY.md")));
 
     // setInitialRequest prefills goal, scope, targetFile, and advanced fields and expands advanced section
     AgentTaskWizard prefilled(QString(), QStringLiteral("src/a.cpp"), {}, {});

@@ -32,6 +32,7 @@ struct AgentContextState {
     QString goal;
     QString activeFileRel;
     QString targetFileRel;
+    bool targetFileNeedsCreation = false;
     int step = 0;
     int maxSteps = 24;
     bool editMode = false;
