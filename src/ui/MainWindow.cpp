@@ -457,6 +457,7 @@ MainWindow::MainWindow(QWidget* parent)
     m_agentSession = new AgentSession(m_projectMgr, m_taskQueue, m_workspaceTools, this);
     setupMenus();
     setupConnections();
+    refreshAgentSessionUi();
 
     const QByteArray savedGeom = ConfigManager::instance().windowGeometry();
     if (!savedGeom.isEmpty()) {
@@ -892,7 +893,7 @@ void MainWindow::setupMenus() {
         QKeySequence("Ctrl+Shift+A"),
         this,
         [this]() { onAgentStart({}, {}); });
-    m_actAgentSession->setToolTip("Task Wizard with guided workflows, scoped project tools, session memory and diff-approved patches");
+    m_actAgentSession->setToolTip("Task Wizard with guided workflows, scoped project tools, session memory and configurable change review");
 
     m_actAgentSessions = projectAiMenu->addAction(
         "Browse Agent Sessions...",
@@ -1032,6 +1033,8 @@ void MainWindow::setupConnections() {
         refreshAgentSessionUi();
     });
     connect(m_agentSession, &AgentSession::finished, this, &MainWindow::onAgentFinished);
+    connect(&ConfigManager::instance(), &ConfigManager::aiBehaviorChanged, this,
+            [this](const AiBehaviorConfig&) { refreshAgentSessionUi(); });
     connect(m_projectMgr, &ProjectManager::projectClosed, this, [this]() {
         m_skillRegistry->setProjectRootPath({});
         m_agentDock->clearSessionView();

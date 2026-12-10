@@ -225,14 +225,14 @@ QJsonObject ConfigManager::defaultPromptTemplates() {
         {"AgentRefactorSafely",
          "Perform a behavior-preserving refactor within the stated scope. Avoid unrelated cleanup and public API changes unless explicitly required. Explain compatibility risks and leave build/test validation to the user."},
         {"AgentDocumentation",
-         "Create or improve documentation based on verified source. Use clear Markdown, correct file references, and avoid inventing behavior. In edit mode use approved patches for existing files and create_file only when a new document is needed."},
+         "Create or improve documentation based on verified source. Use clear Markdown, correct file references, and avoid inventing behavior. In edit mode use apply_patch for existing files and create_file only when a new document is needed."},
         {"AgentDraftTests",
          "Draft useful focused tests for the stated behavior, following frameworks already present in the project. Return complete test code and setup notes in the final answer; do not claim to create files or run tests."},
         {"AgentDocumentEdit",
-         "Work on the document as prose, not source code. Preserve facts, established terminology and authorial voice. In edit mode propose only focused changes to the existing document through diff approval."},
+         "Work on the document as prose, not source code. Preserve facts, established terminology and authorial voice. In edit mode make only focused changes to the existing document with apply_patch."},
         {"AgentSummaryCrawler",
          "Search the project within the stated scope to gather all information relevant to the given topic. "
-         "If the target file exists, inspect it first and update it through approved patches; if it does not exist, synthesize the complete structured overview and use create_file. "
+         "If the target file exists, inspect it first and update it through apply_patch; if it does not exist, synthesize the complete structured overview and use create_file. "
          "Include project-relative source references and write only that single target file."},
         {"ExplainText",
          "Explain the meaning, structure, central ideas or events, and notable details of the following text clearly and concisely. "
@@ -554,6 +554,9 @@ void ConfigManager::loadConfig() {
         m_aiBehavior = defaultAiBehavior();
         if (obj.contains("aiBehavior") && obj["aiBehavior"].isObject()) {
             auto beh = obj["aiBehavior"].toObject();
+            const int agentModeVal = beh["agentExecutionMode"].toInt(
+                static_cast<int>(AgentExecutionMode::ConfirmEachChange));
+            m_aiBehavior.agentExecutionMode = static_cast<AgentExecutionMode>(qBound(0, agentModeVal, 1));
             int modeVal = beh["autoSummaryMode"].toInt(static_cast<int>(AutoSummaryMode::None));
             m_aiBehavior.autoSummaryMode = static_cast<AutoSummaryMode>(qBound(0, modeVal, 2));
             m_aiBehavior.includeDocumentSummaryInPrompt = beh["includeDocumentSummaryInPrompt"].toBool(true);
@@ -886,6 +889,7 @@ void ConfigManager::saveConfig() {
 
     QJsonObject behaviorObj{
         {"responseLocale", m_aiBehavior.responseLocale},
+        {"agentExecutionMode", static_cast<int>(m_aiBehavior.agentExecutionMode)},
         {"autoSummaryMode", static_cast<int>(m_aiBehavior.autoSummaryMode)},
         {"includeDocumentSummaryInPrompt", m_aiBehavior.includeDocumentSummaryInPrompt},
         {"includeProjectSummaryInPrompt", m_aiBehavior.includeProjectSummaryInPrompt},
@@ -1020,6 +1024,8 @@ void ConfigManager::setActiveAiProfile(const QString& profileName) {
 
 void ConfigManager::setAiBehavior(const AiBehaviorConfig& behavior) {
     m_aiBehavior = behavior;
+    m_aiBehavior.agentExecutionMode = static_cast<AgentExecutionMode>(
+        qBound(0, static_cast<int>(m_aiBehavior.agentExecutionMode), 1));
     m_aiBehavior.promptHistoryLimit = qBound(5, m_aiBehavior.promptHistoryLimit, 1000);
     enforcePromptHistoryLimit();
     saveConfig();

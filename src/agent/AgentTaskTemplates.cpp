@@ -68,13 +68,18 @@ QString AgentTaskTemplates::accessModeName(AgentTaskAccessMode mode) {
     switch (mode) {
     case AgentTaskAccessMode::ReadOnly: return QStringLiteral("Read only");
     case AgentTaskAccessMode::PlanOnly: return QStringLiteral("Plan only");
-    case AgentTaskAccessMode::EditWithDiffApproval: return QStringLiteral("Edit with diff approval");
+    case AgentTaskAccessMode::EditWithDiffApproval: return QStringLiteral("Edit project files");
     case AgentTaskAccessMode::EditTargetFile: return QStringLiteral("Collect & patch target file");
     }
     return QStringLiteral("Read only");
 }
 
 QString AgentTaskTemplates::buildGoal(const AgentTaskRequest& request) {
+    const bool diffApprovalRequired =
+        ConfigManager::instance().aiBehavior().agentExecutionMode == AgentExecutionMode::ConfirmEachChange;
+    const QString changeHandlingRule = diffApprovalRequired
+        ? QStringLiteral("Every change requires an individually approved unsaved-buffer diff.")
+        : QStringLiteral("Run-to-completion mode applies changes automatically to unsaved editor buffers without diff prompts.");
     const AgentTaskTemplate taskTemplate = byId(request.taskType);
     const QString workflow = ConfigManager::instance()
                                  .promptTemplate(promptKeyForTaskType(taskTemplate.id))
@@ -107,13 +112,15 @@ QString AgentTaskTemplates::buildGoal(const AgentTaskRequest& request) {
         const QString target = request.targetFile.trimmed();
         sections.append(QStringLiteral("TARGET FILE TO PATCH: %1")
                             .arg(target.isEmpty() ? QStringLiteral("(not specified)") : target));
-        sections.append(QStringLiteral("You may read and search across the authorized read scope. Patch ONLY the single target file (%1) when it exists, or create it with create_file when it does not. Every change requires an individually approved unsaved-buffer diff. Do not write any other file and do not save files to disk.")
-                            .arg(target.isEmpty() ? QStringLiteral("specified target file") : target));
+        sections.append(QStringLiteral("You may read and search across the authorized read scope. Patch ONLY the single target file (%1) when it exists, or create it with create_file when it does not. %2 Do not write any other file and do not save files to disk.")
+                            .arg(target.isEmpty() ? QStringLiteral("specified target file") : target,
+                                 changeHandlingRule));
     } else {
         sections.append(QStringLiteral("AUTHORIZED SCOPE: %1").arg(scopeLabel));
         if (request.accessMode == AgentTaskAccessMode::EditWithDiffApproval) {
-            sections.append(QStringLiteral("You may change at most %1 unique file(s), only through individually approved unsaved-buffer diffs. Do not save files to disk.")
-                                .arg(request.maxChangedFiles));
+            sections.append(QStringLiteral("You may change at most %1 unique file(s). %2 Do not save files to disk.")
+                                .arg(request.maxChangedFiles)
+                                .arg(changeHandlingRule));
         } else {
             sections.append(QStringLiteral("Do not use apply_patch or create_file. Return findings and, when useful, a concrete ordered plan in the final response."));
         }

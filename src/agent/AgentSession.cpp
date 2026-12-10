@@ -1170,6 +1170,11 @@ QString AgentSession::buildWorkspaceFilesSection() const {
 }
 
 QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
+    const bool diffApprovalRequired =
+        ConfigManager::instance().aiBehavior().agentExecutionMode == AgentExecutionMode::ConfirmEachChange;
+    const QString changeHandlingRule = diffApprovalRequired
+        ? QStringLiteral("Every creation or patch requires separate user diff approval and modifies only an unsaved editor buffer; never claim it was saved to disk.")
+        : QStringLiteral("Run-to-completion mode is enabled: creations and patches are applied automatically to unsaved editor buffers without diff prompts. Continue until the task is complete or blocked, then return final; never claim files were saved to disk.");
     QString instructions;
     if (m_projectManager) {
         const QString targetRel = !m_scope.isEmpty()
@@ -1232,9 +1237,9 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
                                 "Collect & Create workflow:\n"
                                 "1. Search and read relevant files inside the authorized read scope to gather verified facts and exact project-relative source references.\n"
                                 "2. Synthesize the complete output and call create_file ONLY for %1. No SHA-256 is required for a new file.\n"
-                                "3. After creation is approved, use apply_patch with the returned SHA256 AFTER for any subsequent changes.\n"
-                                "The parent directory must already exist. Every creation or patch requires separate user diff approval and modifies only an unsaved editor buffer; never claim it was saved to disk.")
-                                .arg(m_targetFile));
+                                "3. After creation, use apply_patch with the returned SHA256 AFTER for any subsequent changes.\n"
+                                "The parent directory must already exist. %2")
+                                .arg(m_targetFile, changeHandlingRule));
         } else {
             sections.append(QStringLiteral(
                                 "EDIT ACTION (TARGET FILE ONLY): {\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"%1\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short 3-8 line exact fragment\",\"new_text\":\"replacement fragment\"}}\n"
@@ -1247,8 +1252,8 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
                                 "Omit read_file display prefixes from both old_text and new_text and preserve the actual source whitespace and newlines. "
                                 "If apply_patch fails and returns ACTUAL FILE TEXT, copy directly from ACTUAL FILE TEXT into old_text and retry apply_patch without calling read_file. "
                                 "Always set \"path\" to \"%1\". Patching any other file is blocked by the workspace layer. "
-                                "Every patch requires separate user diff approval and modifies only an unsaved editor buffer; never claim it was saved to disk.")
-                                .arg(m_targetFile));
+                                "%2")
+                                .arg(m_targetFile, changeHandlingRule));
         }
     } else if (m_accessMode == AgentTaskAccessMode::EditWithDiffApproval) {
         sections.append(QStringLiteral("AUTHORIZED PROJECT SCOPE: %1. Every read, search and edit must stay inside this scope; attempts outside it are rejected by the workspace layer.")
@@ -1262,9 +1267,10 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
                             "Use the smallest unique contiguous old_text fragment; never resend the whole file or a large function. Split broad refactoring into several small patch actions. "
                             "If apply_patch fails and returns ACTUAL FILE TEXT, copy directly from ACTUAL FILE TEXT into old_text and retry apply_patch instead of calling read_file. "
                             "Always include path in every apply_patch call, including retries, and copy it from the FILE line returned by read_file. "
-                            "When the task genuinely requires a new file, call create_file with its project-relative path and complete content; no SHA-256 is needed. create_file rejects existing paths and open buffers, and its parent directory must already exist. After approval, use apply_patch with the returned SHA256 AFTER for subsequent changes. "
-                            "You may modify at most %1 unique file(s), including new files. Every creation or patch requires separate user diff approval and modifies only an unsaved editor buffer; never claim it was saved to disk.")
-                            .arg(m_maxChangedFiles));
+                            "When the task genuinely requires a new file, call create_file with its project-relative path and complete content; no SHA-256 is needed. create_file rejects existing paths and open buffers, and its parent directory must already exist. After creation, use apply_patch with the returned SHA256 AFTER for subsequent changes. "
+                            "You may modify at most %1 unique file(s), including new files. %2")
+                            .arg(m_maxChangedFiles)
+                            .arg(changeHandlingRule));
     } else {
         sections.append(QStringLiteral("AUTHORIZED PROJECT SCOPE: %1. Every read, search and edit must stay inside this scope; attempts outside it are rejected by the workspace layer.")
                             .arg(m_scope.isEmpty() ? QStringLiteral("project root") : m_scope));
@@ -1374,7 +1380,7 @@ QString AgentSession::progressReport(const QString& reason) const {
         lines.append(QStringLiteral("Approved file changes: none."));
     } else {
         const QStringList paths = changedFilePaths();
-        lines.append(QStringLiteral("Approved changes remain in unsaved editor buffers:\n- ") + paths.join(QStringLiteral("\n- ")));
+        lines.append(QStringLiteral("File changes remain in unsaved editor buffers:\n- ") + paths.join(QStringLiteral("\n- ")));
     }
     for (int i = m_events.size() - 1; i >= 0; --i) {
         const AgentEvent& event = m_events[i];
@@ -1387,7 +1393,7 @@ QString AgentSession::progressReport(const QString& reason) const {
                          .arg(event.action, compactActionArguments(event.arguments), clip(event.result, 1200)));
         break;
     }
-    lines.append(QStringLiteral("The task is not complete. Use Resume to continue from this journal; no unapproved changes were applied."));
+    lines.append(QStringLiteral("The task is not complete. Use Resume to continue from this journal; existing unsaved changes are preserved."));
     return lines.join(QStringLiteral("\n\n"));
 }
 

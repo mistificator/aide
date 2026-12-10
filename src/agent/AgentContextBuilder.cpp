@@ -506,7 +506,7 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
         lines.append(QStringLiteral(
                          "=== NEXT ACTION ===\n"
                          "FINAL STEP (TOOLS DISABLED): %1 Return ONLY {\"action\":\"final\",\"answer\":\"...\"} now (you may omit \"thought\"). "
-                         "Summarize verified findings with file:line references, approved unsaved edits (if any), and any remaining gaps. Do not call another tool.")
+                         "Summarize verified findings with file:line references, unsaved edits (if any), and any remaining gaps. Do not call another tool.")
                          .arg(state.forceFinalReason.isEmpty()
                                   ? QStringLiteral("Graceful finalization triggered.")
                                   : state.forceFinalReason));
@@ -541,7 +541,7 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
 
         if (state.step >= state.maxSteps) {
             lines.append(QStringLiteral(
-                "FINAL STEP: return {\"action\":\"final\",\"answer\":\"...\"} now with a useful result. Summarize verified findings, approved unsaved edits and any remaining work. Do not call another tool."));
+                "FINAL STEP: return {\"action\":\"final\",\"answer\":\"...\"} now with a useful result. Summarize verified findings, unsaved edits and any remaining work. Do not call another tool."));
         } else if (state.editMode && state.changedFiles.isEmpty() && state.step >= 3 &&
                    (stepsRemaining <= 6 || state.step * 2 >= state.maxSteps)) {
             if (!state.targetFileRel.isEmpty()) {

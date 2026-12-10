@@ -35,6 +35,8 @@ public:
     ~WorkspaceTools() override;
 
     void setAccessPolicy(const WorkspaceAccessPolicy& policy, const QStringList& alreadyChangedFiles = {});
+    void setDiffApprovalRequired(bool required) { m_diffApprovalRequired = required; }
+    bool diffApprovalRequired() const { return m_diffApprovalRequired; }
     void cancelPending();
     void execute(const QString& requestId, const QString& name, const QJsonObject& arguments);
     static QStringList names();
@@ -64,6 +66,7 @@ private:
     WorkspaceAccessPolicy m_accessPolicy;
     QSet<QString> m_changedPaths;
     QPointer<QDialog> m_activeDiffDialog;
+    bool m_diffApprovalRequired = true;
     std::shared_ptr<std::atomic<bool>> m_activeSearchCancelFlag;
     quint64 m_policyGeneration = 0;
     bool m_activeRequestCancelled = false;

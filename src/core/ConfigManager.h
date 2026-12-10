@@ -16,6 +16,11 @@ enum class AutoSummaryMode {
     FilesAndProject = 2
 };
 
+enum class AgentExecutionMode {
+    ConfirmEachChange = 0,
+    RunToCompletion = 1
+};
+
 enum class ProjectCustomPromptContextMode {
     ProjectSummaryOnly = 0,
     IndexedSourcesMarkdownOnly = 1,
@@ -64,6 +69,7 @@ struct AiConnectionConfig {
 
 struct AiBehaviorConfig {
     QString responseLocale = "default";
+    AgentExecutionMode agentExecutionMode = AgentExecutionMode::ConfirmEachChange;
     AutoSummaryMode autoSummaryMode = AutoSummaryMode::FilesAndProject;
     bool includeDocumentSummaryInPrompt = true;
     bool includeProjectSummaryInPrompt = true;

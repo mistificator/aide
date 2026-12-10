@@ -1815,36 +1815,40 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
         return failure(QStringLiteral("old_text and new_text produced no change."));
     }
 
-    QPointer<WorkspaceTools> self(this);
     QPointer<EditorTabWidget> tabs(m_tabs);
-    const quint64 policyGen = m_policyGeneration;
-    m_activeRequestCancelled = false;
+    QString appliedContent = after;
+    if (m_diffApprovalRequired) {
+        QPointer<WorkspaceTools> self(this);
+        const quint64 policyGen = m_policyGeneration;
+        m_activeRequestCancelled = false;
 
-    DiffViewerDialog dialog(rel, before, after,
-                            ConfigManager::instance().languageIdForFile(absolute),
-                            m_tabs,
-                            QStringLiteral("BEFORE (Current Buffer)"),
-                            QStringLiteral("AFTER (Agent Proposal)"),
-                            true);
-    m_activeDiffDialog = &dialog;
-    const int execResult = dialog.exec();
-    if (!self) {
-        return failure(QStringLiteral("Workspace tools were destroyed during patch approval."), true);
-    }
-    if (m_activeDiffDialog == &dialog) {
-        m_activeDiffDialog.clear();
-    }
-    if (m_activeRequestCancelled || m_policyGeneration != policyGen) {
-        return failure(QStringLiteral("Patch approval was cancelled because the agent session ended."), true);
-    }
-    if (execResult != QDialog::Accepted) {
-        WorkspaceToolResult rejected = failure(
-            QStringLiteral("User rejected the proposed patch for %1. No changes were applied. "
-                           "Do not repeat the same patch; adjust your approach or finish with final.")
-                .arg(rel),
-            false);
-        rejected.userRejected = true;
-        return rejected;
+        DiffViewerDialog dialog(rel, before, after,
+                                ConfigManager::instance().languageIdForFile(absolute),
+                                m_tabs,
+                                QStringLiteral("BEFORE (Current Buffer)"),
+                                QStringLiteral("AFTER (Agent Proposal)"),
+                                true);
+        m_activeDiffDialog = &dialog;
+        const int execResult = dialog.exec();
+        if (!self) {
+            return failure(QStringLiteral("Workspace tools were destroyed during patch approval."), true);
+        }
+        if (m_activeDiffDialog == &dialog) {
+            m_activeDiffDialog.clear();
+        }
+        if (m_activeRequestCancelled || m_policyGeneration != policyGen) {
+            return failure(QStringLiteral("Patch approval was cancelled because the agent session ended."), true);
+        }
+        if (execResult != QDialog::Accepted) {
+            WorkspaceToolResult rejected = failure(
+                QStringLiteral("User rejected the proposed patch for %1. No changes were applied. "
+                               "Do not repeat the same patch; adjust your approach or finish with final.")
+                    .arg(rel),
+                false);
+            rejected.userRejected = true;
+            return rejected;
+        }
+        appliedContent = normalizeLineEndings(dialog.editedText());
     }
 
     if (!tabs) return failure(QStringLiteral("Editor tabs are unavailable."));
@@ -1856,10 +1860,9 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
                                    (latestSha != actualSha) &&
                                    (ProjectManager::computeSha256((bomPrefix + latestText).toUtf8()) == actualSha);
     if (latestSha != actualSha && !editorStrippedBom) {
-        return failure(QStringLiteral("The editor changed while the diff was open. No changes were applied; re-read and retry."));
+        return failure(QStringLiteral("The editor changed before the patch could be applied. No changes were applied; re-read and retry."));
     }
 
-    QString appliedContent = normalizeLineEndings(dialog.editedText());
     if (editorStrippedBom && appliedContent.startsWith(QChar(0xFEFF))) appliedContent.remove(0, 1);
     editor->replaceContentUnsaved(appliedContent);
 
@@ -1911,42 +1914,45 @@ WorkspaceToolResult WorkspaceTools::createFile(const QJsonObject& arguments) {
     }
     if (!m_tabs) return failure(QStringLiteral("Editor tabs are unavailable."));
 
-    QPointer<WorkspaceTools> self(this);
     QPointer<EditorTabWidget> tabs(m_tabs);
-    const quint64 policyGen = m_policyGeneration;
-    m_activeRequestCancelled = false;
+    QString approvedContent = content;
+    if (m_diffApprovalRequired) {
+        QPointer<WorkspaceTools> self(this);
+        const quint64 policyGen = m_policyGeneration;
+        m_activeRequestCancelled = false;
 
-    DiffViewerDialog dialog(rel, QString(), content,
-                            ConfigManager::instance().languageIdForFile(absolute),
-                            m_tabs,
-                            QStringLiteral("NEW FILE (No Existing Content)"),
-                            QStringLiteral("PROPOSED FILE CONTENT"),
-                            true);
-    m_activeDiffDialog = &dialog;
-    const int execResult = dialog.exec();
-    if (!self) {
-        return failure(QStringLiteral("Workspace tools were destroyed during new-file approval."), true);
-    }
-    if (m_activeDiffDialog == &dialog) {
-        m_activeDiffDialog.clear();
-    }
-    if (m_activeRequestCancelled || m_policyGeneration != policyGen) {
-        return failure(QStringLiteral("New-file approval was cancelled because the agent session ended."), true);
-    }
-    if (execResult != QDialog::Accepted) {
-        WorkspaceToolResult rejected = failure(
-            QStringLiteral("User rejected the proposed new file %1. No editor buffer or disk file was created. "
-                           "Do not repeat the same file proposal; adjust your approach or finish with final.")
-                .arg(rel));
-        rejected.userRejected = true;
-        return rejected;
+        DiffViewerDialog dialog(rel, QString(), content,
+                                ConfigManager::instance().languageIdForFile(absolute),
+                                m_tabs,
+                                QStringLiteral("NEW FILE (No Existing Content)"),
+                                QStringLiteral("PROPOSED FILE CONTENT"),
+                                true);
+        m_activeDiffDialog = &dialog;
+        const int execResult = dialog.exec();
+        if (!self) {
+            return failure(QStringLiteral("Workspace tools were destroyed during new-file approval."), true);
+        }
+        if (m_activeDiffDialog == &dialog) {
+            m_activeDiffDialog.clear();
+        }
+        if (m_activeRequestCancelled || m_policyGeneration != policyGen) {
+            return failure(QStringLiteral("New-file approval was cancelled because the agent session ended."), true);
+        }
+        if (execResult != QDialog::Accepted) {
+            WorkspaceToolResult rejected = failure(
+                QStringLiteral("User rejected the proposed new file %1. No editor buffer or disk file was created. "
+                               "Do not repeat the same file proposal; adjust your approach or finish with final.")
+                    .arg(rel));
+            rejected.userRejected = true;
+            return rejected;
+        }
+        approvedContent = normalizeLineEndings(dialog.editedText());
     }
     if (!tabs) return failure(QStringLiteral("Editor tabs are unavailable."));
     if (QFileInfo::exists(absolute) || tabs->findEditorByPath(absolute)) {
-        return failure(QStringLiteral("The target file appeared or was opened while the diff was open. No changes were applied; inspect it and use apply_patch if appropriate."));
+        return failure(QStringLiteral("The target file appeared or was opened before the new file could be created. No changes were applied; inspect it and use apply_patch if appropriate."));
     }
 
-    const QString approvedContent = normalizeLineEndings(dialog.editedText());
     if (approvedContent.size() > 200000) {
         return failure(QStringLiteral("New file content exceeds the 200000-character safety limit."));
     }

@@ -1074,6 +1074,29 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     auto* behPage = new QWidget(tabs);
     auto* behLay = new QVBoxLayout(behPage);
 
+    auto* agentGroup = new QGroupBox("Agent Execution", behPage);
+    auto* agentLay = new QVBoxLayout(agentGroup);
+    auto* agentModeRow = new QHBoxLayout();
+    agentModeRow->addWidget(new QLabel("Change Handling:", agentGroup));
+    m_agentExecutionModeCombo = new QComboBox(agentGroup);
+    m_agentExecutionModeCombo->setObjectName(QStringLiteral("agentExecutionModeCombo"));
+    m_agentExecutionModeCombo->addItem(
+        "Review each change with a diff before applying it",
+        static_cast<int>(AgentExecutionMode::ConfirmEachChange));
+    m_agentExecutionModeCombo->addItem(
+        "Run to completion and open all changed documents",
+        static_cast<int>(AgentExecutionMode::RunToCompletion));
+    m_agentExecutionModeCombo->setCurrentIndex(
+        qBound(0, static_cast<int>(behCfg.agentExecutionMode), 1));
+    agentModeRow->addWidget(m_agentExecutionModeCombo, 1);
+    agentLay->addLayout(agentModeRow);
+    auto* agentModeHint = new QLabel(
+        "Run to Completion skips per-change diff prompts. Patches and new files are applied to unsaved editor buffers only; all changed documents open in the main editor and must be reviewed and saved manually.",
+        agentGroup);
+    agentModeHint->setWordWrap(true);
+    agentLay->addWidget(agentModeHint);
+    behLay->addWidget(agentGroup);
+
     auto* localeGroup = new QGroupBox("Localization (Markdown && Code Comments Language)", behPage);
     auto* localeLay = new QHBoxLayout(localeGroup);
     localeLay->addWidget(new QLabel("Output Language:", localeGroup));
@@ -1993,6 +2016,10 @@ AiConnectionConfig AiPreferencesDialog::resultConfig() const {
 
 AiBehaviorConfig AiPreferencesDialog::resultBehavior() const {
     AiBehaviorConfig b;
+    b.agentExecutionMode = static_cast<AgentExecutionMode>(
+        m_agentExecutionModeCombo
+            ? m_agentExecutionModeCombo->currentData().toInt()
+            : static_cast<int>(AgentExecutionMode::ConfirmEachChange));
     b.responseLocale = m_localeCombo ? m_localeCombo->currentData().toString().trimmed() : QStringLiteral("default");
     if (b.responseLocale.isEmpty()) b.responseLocale = QStringLiteral("default");
     b.autoSummaryMode = static_cast<AutoSummaryMode>(m_autoSummaryModeCombo->currentData().toInt());

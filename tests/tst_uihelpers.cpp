@@ -38,6 +38,7 @@
 #include "editor/SafeTextEdit.h"
 #include "ui/AgentDock.h"
 #include "ui/AgentSessionBrowserDialog.h"
+#include "ui/AiPreferencesDialog.h"
 #include "ui/AgentTaskWizard.h"
 #include "ui/AppIcon.h"
 #include "ui/DiffViewerDialog.h"
@@ -69,6 +70,7 @@ private slots:
     void skillComboOpensOnFirstClickAndTogglesByMouse();
     void wizardBuildsCompleteRequest();
     void wizardSupportsCollectAndPatchTargetFileMode();
+    void aiPreferencesSelectAgentExecutionMode();
     void pasteGuardsHandleInvalidAndRegularMimeData();
     void agentWizardHasDistinctIcon();
     void taskWizardAcceptsEmptyGoal();
@@ -420,6 +422,38 @@ void TestUiHelpers::wizardSupportsCollectAndPatchTargetFileMode() {
     QCOMPARE(prefilled.request().scope, QStringLiteral("src"));
 
     ConfigManager::instance().setLastAgentTaskType({});
+}
+
+void TestUiHelpers::aiPreferencesSelectAgentExecutionMode() {
+    auto& config = ConfigManager::instance();
+    const AgentExecutionMode previousMode = config.aiBehavior().agentExecutionMode;
+    const auto restoreMode = qScopeGuard([&config, previousMode] {
+        AiBehaviorConfig behavior = config.aiBehavior();
+        behavior.agentExecutionMode = previousMode;
+        config.setAiBehavior(behavior);
+    });
+
+    AiBehaviorConfig behavior = config.aiBehavior();
+    behavior.agentExecutionMode = AgentExecutionMode::ConfirmEachChange;
+    config.setAiBehavior(behavior);
+    AiProvider provider;
+    AiPreferencesDialog dialog(&provider);
+    auto* modeCombo = dialog.findChild<QComboBox*>(QStringLiteral("agentExecutionModeCombo"));
+    QVERIFY(modeCombo);
+    QCOMPARE(modeCombo->count(), 2);
+    QCOMPARE(modeCombo->currentData().toInt(), static_cast<int>(AgentExecutionMode::ConfirmEachChange));
+    QCOMPARE(dialog.resultBehavior().agentExecutionMode, AgentExecutionMode::ConfirmEachChange);
+
+    modeCombo->setCurrentIndex(modeCombo->findData(static_cast<int>(AgentExecutionMode::RunToCompletion)));
+    QCOMPARE(dialog.resultBehavior().agentExecutionMode, AgentExecutionMode::RunToCompletion);
+
+    behavior = config.aiBehavior();
+    behavior.agentExecutionMode = AgentExecutionMode::RunToCompletion;
+    config.setAiBehavior(behavior);
+    AiPreferencesDialog reopened(&provider);
+    auto* reopenedCombo = reopened.findChild<QComboBox*>(QStringLiteral("agentExecutionModeCombo"));
+    QVERIFY(reopenedCombo);
+    QCOMPARE(reopenedCombo->currentData().toInt(), static_cast<int>(AgentExecutionMode::RunToCompletion));
 }
 
 void TestUiHelpers::pasteGuardsHandleInvalidAndRegularMimeData() {

@@ -1,6 +1,7 @@
 // src/ui/AgentTaskWizard.cpp
 #include "AgentTaskWizard.h"
 #include "SkillSelectionComboBox.h"
+#include "../core/ConfigManager.h"
 #include "../core/SkillRegistry.h"
 #include <QAbstractItemModel>
 #include <QComboBox>
@@ -287,7 +288,7 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     auto* outerLayout = new QVBoxLayout(this);
     auto* intro = new QLabel(
         QStringLiteral("Choose a workflow, enter a focused goal, adjust execution limits if needed, then start. "
-                       "Read-only and plan-only modes technically disable patches. Edits and new files affect unsaved buffers only after diff approval."),
+                       "Read-only and plan-only modes technically disable patches. Edits and new files affect unsaved buffers only; AI Preferences controls whether each change requires diff approval or the agent runs to completion."),
         this);
     intro->setWordWrap(true);
     outerLayout->addWidget(intro);
@@ -385,7 +386,7 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
                          static_cast<int>(AgentTaskAccessMode::ReadOnly));
     m_modeCombo->addItem(QStringLiteral("Plan only — produce a plan or draft"),
                          static_cast<int>(AgentTaskAccessMode::PlanOnly));
-    m_modeCombo->addItem(QStringLiteral("Edit with diff approval — unsaved buffers only"),
+    m_modeCombo->addItem(QStringLiteral("Edit project files — unsaved buffers only"),
                          static_cast<int>(AgentTaskAccessMode::EditWithDiffApproval));
     m_modeCombo->addItem(QStringLiteral("Collect & write target file — read scope, create or patch 1 file"),
                          static_cast<int>(AgentTaskAccessMode::EditTargetFile));
@@ -692,8 +693,12 @@ void AgentTaskWizard::updateTargetFileStatus() {
     const bool canCreate = isAllowedProjectRelPath(
         m_projectRootPath, QFileInfo(m_projectRootPath).canonicalFilePath(), normalizedTarget);
     if (canCreate) {
+        const bool diffApprovalRequired =
+            ConfigManager::instance().aiBehavior().agentExecutionMode == AgentExecutionMode::ConfirmEachChange;
         m_targetFileStatusLabel->setText(
-            QStringLiteral("New file: %1 does not exist yet. It will appear in an unsaved editor tab only after you approve the agent's diff; nothing is written to disk automatically.")
+            (diffApprovalRequired
+                 ? QStringLiteral("New file: %1 does not exist yet. It will appear in an unsaved editor tab after you approve the agent's diff; nothing is written to disk automatically.")
+                 : QStringLiteral("New file: %1 does not exist yet. Run-to-completion mode will open it in an unsaved editor tab without a diff prompt; nothing is written to disk automatically."))
                 .arg(normalizedTarget));
         m_targetFileStatusLabel->setStyleSheet(
             QStringLiteral("QLabel { color: #ffb86c; background-color: rgba(255, 184, 108, 24); "
@@ -822,6 +827,12 @@ void AgentTaskWizard::updatePreview() {
         QStringLiteral("Access mode: %1").arg(AgentTaskTemplates::accessModeName(req.accessMode)),
         QStringLiteral("Authorized read scope: %1").arg(scopeLabel)
     };
+    if (AgentTaskTemplates::isEditMode(req.accessMode)) {
+        policyLines.append(
+            ConfigManager::instance().aiBehavior().agentExecutionMode == AgentExecutionMode::ConfirmEachChange
+                ? QStringLiteral("Change handling: review each diff before applying")
+                : QStringLiteral("Change handling: run to completion and open all changed documents"));
+    }
     if (req.accessMode == AgentTaskAccessMode::EditTargetFile) {
         QString normalizedTarget;
         const bool validTarget = isValidRelativeScopeInput(m_targetFileEdit->text(), &normalizedTarget) &&
@@ -829,7 +840,7 @@ void AgentTaskWizard::updatePreview() {
         const bool isNewTarget = validTarget && !m_projectRootPath.isEmpty() &&
                                  !QFileInfo::exists(QDir(m_projectRootPath).filePath(normalizedTarget));
         const QString targetLabel = validTarget
-                                        ? normalizedTarget + (isNewTarget ? QStringLiteral(" (NEW FILE — create after diff approval)") : QString())
+                                        ? normalizedTarget + (isNewTarget ? QStringLiteral(" (NEW FILE)") : QString())
                                         : QStringLiteral("REQUIRED (specify a new or existing project-relative file)");
         policyLines.append(QStringLiteral("Target file to create or patch: %1").arg(targetLabel));
     }

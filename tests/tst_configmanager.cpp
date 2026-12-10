@@ -202,6 +202,9 @@ void TestConfigManager::persistedUiSettings() {
     config.setProjectExplorerFilterSupported(true);
     config.setFileTypeTreeViewEnabled(false);
     config.setSyntaxBaseUrl(QStringLiteral("http://localhost/base"));
+    AiBehaviorConfig behavior = config.aiBehavior();
+    behavior.agentExecutionMode = AgentExecutionMode::RunToCompletion;
+    config.setAiBehavior(behavior);
     QCOMPARE(themeChanged.size(), 1);
     config.loadConfig();
     QCOMPARE(config.activeTheme(), QStringLiteral("test-theme"));
@@ -211,6 +214,7 @@ void TestConfigManager::persistedUiSettings() {
     QVERIFY(config.projectExplorerFilterSupported());
     QVERIFY(!config.fileTypeTreeViewEnabled());
     QCOMPARE(config.syntaxBaseUrl(), QStringLiteral("http://localhost/base/"));
+    QCOMPARE(config.aiBehavior().agentExecutionMode, AgentExecutionMode::RunToCompletion);
 }
 
 QTEST_GUILESS_MAIN(TestConfigManager)

@@ -8,6 +8,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSet>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTimer>
 #include "agent/AgentSession.h"
@@ -28,6 +29,7 @@ private slots:
     void continuesIncompleteJsonWithinSameStep();
     void retriesTruncatedModelResponse();
     void infersMissingPatchPathFromReadHash();
+    void runToCompletionSkipsApprovalsAndOpensAllChangedFiles();
     void rejectsAmbiguousMissingPatchPath();
     void allowsOneRecoveryReadAfterFailedPatchAndBlocksSecondRedundantRead();
     void autoCorrectsMinorPatchShaTypoAndRejectsUnrelatedSha();
@@ -366,6 +368,92 @@ void TestAgentSession::infersMissingPatchPathFromReadHash() {
     QVERIFY(patchEvent.value(QStringLiteral("success")).toBool());
     QCOMPARE(patchEvent.value(QStringLiteral("arguments")).toObject().value(QStringLiteral("path")).toString(),
              QStringLiteral("src/main.cpp"));
+}
+
+void TestAgentSession::runToCompletionSkipsApprovalsAndOpensAllChangedFiles() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/main.cpp");
+    const QString newPath = temp.filePath("docs/NEW.md");
+    const QByteArray before("int main() { return 0; }\n");
+    const QString newContent = QStringLiteral("# Collected\n\nRun to completion.\n");
+    QVERIFY(TestUtils::writeFile(path, before));
+    QVERIFY(QDir(temp.path()).mkpath(QStringLiteral("docs")));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+
+    const auto restoreMode = qScopeGuard([] {
+        AiBehaviorConfig behavior = ConfigManager::instance().aiBehavior();
+        behavior.agentExecutionMode = AgentExecutionMode::ConfirmEachChange;
+        ConfigManager::instance().setAiBehavior(behavior);
+    });
+    AiBehaviorConfig behavior = ConfigManager::instance().aiBehavior();
+    behavior.agentExecutionMode = AgentExecutionMode::RunToCompletion;
+    ConfigManager::instance().setAiBehavior(behavior);
+
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_file")},
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("apply_patch")},
+                           {QStringLiteral("arguments"), QJsonObject{
+                                                                     {QStringLiteral("path"), QStringLiteral("src/main.cpp")},
+                                                                     {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before)},
+                                                                     {QStringLiteral("old_text"), QStringLiteral("return 0")},
+                                                                     {QStringLiteral("new_text"), QStringLiteral("return 42")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("create_file")},
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("docs/NEW.md")},
+                                                                      {QStringLiteral("content"), newContent}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Changed both documents without stopping")}});
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setDiffApprovalRequired(false);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    bool dialogOpened = false;
+    QTimer dialogTimer;
+    dialogTimer.setInterval(50);
+    connect(&dialogTimer, &QTimer::timeout, &session, [&] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) {
+            dialogOpened = true;
+            dialog->reject();
+        }
+    });
+    AgentTaskRequest editRequest = request();
+    editRequest.scope.clear();
+    editRequest.accessMode = AgentTaskAccessMode::EditWithDiffApproval;
+    editRequest.maxChangedFiles = 2;
+    queue.setLlmConnected(true);
+    dialogTimer.start();
+    session.start(editRequest);
+    QVERIFY(finished.wait(15000));
+    dialogTimer.stop();
+
+    QVERIFY(!dialogOpened);
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("Changed both documents without stopping"));
+    QCOMPARE(session.status(), QStringLiteral("completed"));
+    QCOMPARE(server.requestCount(), 4);
+    QCOMPARE(session.changedFilePaths(), (QStringList{QStringLiteral("src/main.cpp"), QStringLiteral("docs/NEW.md")}));
+    CodeEditor* patchedEditor = tabs.findEditorByPath(path);
+    CodeEditor* createdEditor = tabs.findEditorByPath(newPath);
+    QVERIFY(patchedEditor && createdEditor);
+    QCOMPARE(patchedEditor->toPlainText(), QStringLiteral("int main() { return 42; }\n"));
+    QCOMPARE(createdEditor->toPlainText(), newContent);
+    QVERIFY(patchedEditor->document()->isModified());
+    QVERIFY(createdEditor->document()->isModified());
+    QCOMPARE(tabs.currentEditor(), createdEditor);
+    QCOMPARE(TestUtils::readFile(path), before);
+    QVERIFY(!QFileInfo::exists(newPath));
+    const QString systemPrompt = QJsonDocument::fromJson(server.requests().at(0).body).object()
+                                     .value(QStringLiteral("system")).toString();
+    QVERIFY(systemPrompt.contains(QStringLiteral("Run-to-completion mode is enabled")));
+    QVERIFY(!systemPrompt.contains(QStringLiteral("requires separate user diff approval")));
 }
 
 void TestAgentSession::rejectsAmbiguousMissingPatchPath() {

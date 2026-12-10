@@ -20,6 +20,7 @@
 #include "../ai/SummaryWorker.h"
 #include "../ai/ContextBroker.h"
 #include "../agent/AgentSession.h"
+#include "../agent/WorkspaceTools.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -890,6 +891,10 @@ void MainWindow::refreshAgentSessionUi() {
     if (!m_agentDock || !m_agentSession) return;
     const bool hasProject = m_projectMgr && m_projectMgr->hasOpenProject();
     const bool running = m_agentSession->isRunning();
+    const bool diffApprovalRequired =
+        ConfigManager::instance().aiBehavior().agentExecutionMode == AgentExecutionMode::ConfirmEachChange;
+    m_workspaceTools->setDiffApprovalRequired(diffApprovalRequired);
+    m_agentDock->setDiffApprovalRequired(diffApprovalRequired);
     const bool hasResult = hasProject && !running &&
                            hasSubstantiveAgentAnswer(m_agentSession->finalAnswer(), m_agentSession->status());
     m_agentDock->setProjectAvailable(hasProject);
@@ -1003,6 +1008,15 @@ void MainWindow::onAgentFinished(bool success, const QString& message) {
     m_agentDock->setResumable(m_agentSession->hasResumableSession());
     const bool hasResult = hasSubstantiveAgentAnswer(message, m_agentSession->status());
     m_agentDock->setResultAvailable(hasResult);
+
+    const bool runToCompletion =
+        ConfigManager::instance().aiBehavior().agentExecutionMode == AgentExecutionMode::RunToCompletion;
+    if (runToCompletion && AgentTaskTemplates::isEditMode(m_agentSession->accessMode())) {
+        for (const QString& relativePath : m_agentSession->changedFilePaths()) {
+            m_tabWidget->openFile(m_projectMgr->toAbsolutePath(relativePath));
+        }
+        if (m_agentSession->changedFilesCount() > 0) updateCentralViewState();
+    }
 
     const bool shouldAutoOpenResult =
         success && hasResult &&

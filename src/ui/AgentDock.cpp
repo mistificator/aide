@@ -105,7 +105,11 @@ void AgentDock::updateButtons() {
     if (m_sessionsButton) {
         m_sessionsButton->setEnabled(m_projectAvailable);
     }
-    if (m_running) m_statusLabel->setText(QStringLiteral("Agent is running. Patch proposals require diff approval."));
+    if (m_running) {
+        m_statusLabel->setText(m_diffApprovalRequired
+                                   ? QStringLiteral("Agent is running. Patch proposals require diff approval.")
+                                   : QStringLiteral("Agent is running to completion. Changes are applied to unsaved editor buffers without diff prompts."));
+    }
     else if (!m_projectAvailable) m_statusLabel->setText(QStringLiteral("Open a project to start an agent session."));
     else if (!m_completionStatus.isEmpty()) m_statusLabel->setText(m_completionStatus);
     else m_statusLabel->setText(m_resumable ? QStringLiteral("Ready. The last unfinished session can be resumed.")
@@ -123,6 +127,12 @@ void AgentDock::setRunning(bool running) {
         m_completionStatus.clear();
         m_resultAvailable = false;
     }
+    updateButtons();
+}
+
+void AgentDock::setDiffApprovalRequired(bool required) {
+    if (m_diffApprovalRequired == required) return;
+    m_diffApprovalRequired = required;
     updateButtons();
 }
 

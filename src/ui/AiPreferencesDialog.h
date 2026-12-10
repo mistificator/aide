@@ -195,6 +195,7 @@ private:
     QSpinBox* m_summaryIntervalSpin = nullptr;
 
     // Вкладка 2: Behavior & Summary Rules
+    QComboBox* m_agentExecutionModeCombo = nullptr;
     QComboBox* m_localeCombo = nullptr;
     QLineEdit* m_gitExecutablePathEdit = nullptr;
     QComboBox* m_autoSummaryModeCombo = nullptr;
