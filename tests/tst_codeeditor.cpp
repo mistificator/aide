@@ -1,6 +1,14 @@
 #include <QtTest>
+#include <QApplication>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QLabel>
+#include <QPushButton>
+#include <QScopeGuard>
 #include <QTemporaryDir>
+#include <QTimer>
 #include "editor/CodeEditor.h"
+#include "ui/SkillSelectionComboBox.h"
 #include "testutils.h"
 
 class TestCodeEditor : public QObject {
@@ -8,6 +16,7 @@ class TestCodeEditor : public QObject {
 private slots:
     void initTestCase();
     void actionMetadataAndSignals();
+    void customPromptDialogSelectsSkillsWarnsMissingAndSavesHistory();
     void utf8LoadSaveAsAndRename();
     void unsavedReplacementAndSyntax();
     void busyStateAndConversationContinuation();
@@ -25,8 +34,8 @@ void TestCodeEditor::initTestCase() {
 
 void TestCodeEditor::actionMetadataAndSignals() {
     const QVector<AiEditAction> actions{AiEditAction::ExplainCode, AiEditAction::RefactorCode,
-        AiEditAction::FindBugs, AiEditAction::OptimizePerformance, AiEditAction::AddDocumentation,
-        AiEditAction::GenerateUnitTests, AiEditAction::CompleteCode, AiEditAction::CustomPrompt};
+                                        AiEditAction::FindBugs, AiEditAction::OptimizePerformance, AiEditAction::AddDocumentation,
+                                        AiEditAction::GenerateUnitTests, AiEditAction::CompleteCode, AiEditAction::CustomPrompt};
     for (const AiEditAction action : actions) {
         QVERIFY(!aiEditActionKey(action).isEmpty());
         QVERIFY(!aiEditActionLabel(action, ProjectMode::Code).isEmpty());
@@ -56,6 +65,82 @@ void TestCodeEditor::actionMetadataAndSignals() {
     QCOMPARE(actionRequested.size(), 1);
     editor.triggerAiAction(AiEditAction::CompleteCode);
     QCOMPARE(actionRequested.size(), 2);
+}
+
+void TestCodeEditor::customPromptDialogSelectsSkillsWarnsMissingAndSavesHistory() {
+    auto& cfg = ConfigManager::instance();
+    const auto historyGuard = qScopeGuard([&cfg]() {
+        cfg.setPromptHistory({});
+    });
+    cfg.setPromptHistory({});
+
+    const QString refactorSkillName = QStringLiteral("test-editor-refactor-skill");
+    const QString docsSkillName = QStringLiteral("test-editor-documentation-skill");
+    const QString missingSkillName = QStringLiteral("test-missing-removed-editor-skill");
+
+    SkillDefinition refactorSkill;
+    refactorSkill.name = refactorSkillName;
+    refactorSkill.description = QStringLiteral("Refactor guidelines for editor");
+    refactorSkill.instructions = QStringLiteral("Keep functions concise.");
+    refactorSkill.scope = SkillScope::User;
+
+    SkillDefinition docsSkill;
+    docsSkill.name = docsSkillName;
+    docsSkill.description = QStringLiteral("Documentation guidelines for editor");
+    docsSkill.instructions = QStringLiteral("Add Doxygen comments.");
+    docsSkill.scope = SkillScope::Project;
+
+    const QString promptText = QStringLiteral("Improve clarity in helper function");
+    PromptHistoryAdvancedFields adv;
+    adv.constraints = QStringLiteral("Preserve signature");
+    cfg.addPromptToHistory(promptText, adv, {refactorSkillName, missingSkillName}, true, true);
+
+    CodeEditor editor;
+    editor.setPlainText(QStringLiteral("int helper() { return 1; }\n"));
+    editor.setAvailableSkills({refactorSkill, docsSkill});
+
+    QSignalSpy actionRequested(&editor, &CodeEditor::aiActionRequested);
+
+    bool dialogSeen = false;
+    bool warningVisible = false;
+    QString warningText;
+    QStringList initialChecked;
+
+    QTimer::singleShot(30, &editor, [&]() {
+        auto* dlg = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dlg) return;
+        dialogSeen = true;
+
+        auto* combo = dlg->findChild<SkillSelectionComboBox*>(QStringLiteral("customPromptSkillCombo"));
+        auto* warnLbl = dlg->findChild<QLabel*>(QStringLiteral("missingSkillsWarningLabel"));
+        if (warnLbl) {
+            warningVisible = !warnLbl->isHidden();
+            warningText = warnLbl->text();
+        }
+        if (combo) {
+            initialChecked = combo->selectedSkillNames();
+            combo->setSelectedSkillNames({refactorSkillName, docsSkillName});
+        }
+        dlg->accept();
+    });
+
+    editor.triggerCustomPromptWithText(promptText, {refactorSkillName, missingSkillName});
+
+    QVERIFY(dialogSeen);
+    QVERIFY(warningVisible);
+    QVERIFY(warningText.contains(missingSkillName));
+    QCOMPARE(initialChecked, QStringList{refactorSkillName});
+
+    QCOMPARE(actionRequested.size(), 1);
+    QCOMPARE(actionRequested.first().at(1).value<AiEditAction>(), AiEditAction::CustomPrompt);
+    QCOMPARE(actionRequested.first().at(3).toString(), promptText);
+    QCOMPARE(actionRequested.first().at(4).toStringList(), (QStringList{refactorSkillName, docsSkillName}));
+
+    // History stores updated skills while preserving previously saved Advanced fields
+    QCOMPARE(cfg.promptHistory().size(), 1);
+    QCOMPARE(cfg.promptHistory().first().text, promptText);
+    QCOMPARE(cfg.promptHistory().first().selectedSkills, (QStringList{refactorSkillName, docsSkillName}));
+    QCOMPARE(cfg.promptHistory().first().advanced, adv);
 }
 
 void TestCodeEditor::utf8LoadSaveAsAndRename() {

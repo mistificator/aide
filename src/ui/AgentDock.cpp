@@ -4,7 +4,7 @@
 #include <QColor>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QPlainTextEdit>
+#include "../editor/SafeTextEdit.h"
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollBar>
@@ -39,10 +39,14 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
     m_openResultButton = new QPushButton(QStringLiteral("Open Result"), page);
     m_openResultButton->setObjectName(QStringLiteral("agentOpenResultButton"));
     m_openResultButton->setToolTip(QStringLiteral("Open the agent's final report in a Markdown window"));
+    m_sessionsButton = new QPushButton(QStringLiteral("Sessions..."), page);
+    m_sessionsButton->setObjectName(QStringLiteral("agentSessionsButton"));
+    m_sessionsButton->setToolTip(QStringLiteral("Browse, inspect, resume, or delete saved agent sessions for this project"));
     buttonRow->addWidget(m_startButton);
     buttonRow->addWidget(m_resumeButton);
     buttonRow->addWidget(m_cancelButton);
     buttonRow->addWidget(m_openResultButton);
+    buttonRow->addWidget(m_sessionsButton);
     buttonRow->addStretch();
     layout->addLayout(buttonRow);
 
@@ -60,12 +64,12 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
     layout->addWidget(m_progressBar);
 
     m_tabs = new QTabWidget(page);
-    m_activityView = new QPlainTextEdit(m_tabs);
+    m_activityView = new SafePlainTextEdit(m_tabs);
     m_activityView->setObjectName(QStringLiteral("agentActivityView"));
     m_activityView->setReadOnly(true);
     m_activityView->document()->setMaximumBlockCount(3000);
     m_activityView->setLineWrapMode(QPlainTextEdit::WidgetWidth);
-    m_stateView = new QPlainTextEdit(m_tabs);
+    m_stateView = new SafePlainTextEdit(m_tabs);
     m_stateView->setObjectName(QStringLiteral("agentStateView"));
     m_stateView->setReadOnly(true);
     m_stateView->setLineWrapMode(QPlainTextEdit::WidgetWidth);
@@ -84,6 +88,10 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
         if (m_running || !m_resultAvailable) return;
         emit openResultRequested();
     });
+    connect(m_sessionsButton, &QPushButton::clicked, this, [this]() {
+        if (!m_projectAvailable) return;
+        emit sessionsRequested();
+    });
     updateButtons();
 }
 
@@ -94,7 +102,14 @@ void AgentDock::updateButtons() {
     if (m_openResultButton) {
         m_openResultButton->setEnabled(!m_running && m_resultAvailable);
     }
-    if (m_running) m_statusLabel->setText(QStringLiteral("Agent is running. Patch proposals require diff approval."));
+    if (m_sessionsButton) {
+        m_sessionsButton->setEnabled(m_projectAvailable);
+    }
+    if (m_running) {
+        m_statusLabel->setText(m_diffApprovalRequired
+                                   ? QStringLiteral("Agent is running. Patch proposals require diff approval.")
+                                   : QStringLiteral("Agent is running to completion. Changes are applied to unsaved editor buffers without diff prompts."));
+    }
     else if (!m_projectAvailable) m_statusLabel->setText(QStringLiteral("Open a project to start an agent session."));
     else if (!m_completionStatus.isEmpty()) m_statusLabel->setText(m_completionStatus);
     else m_statusLabel->setText(m_resumable ? QStringLiteral("Ready. The last unfinished session can be resumed.")
@@ -112,6 +127,12 @@ void AgentDock::setRunning(bool running) {
         m_completionStatus.clear();
         m_resultAvailable = false;
     }
+    updateButtons();
+}
+
+void AgentDock::setDiffApprovalRequired(bool required) {
+    if (m_diffApprovalRequired == required) return;
+    m_diffApprovalRequired = required;
     updateButtons();
 }
 

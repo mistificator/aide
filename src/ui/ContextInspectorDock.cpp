@@ -7,7 +7,7 @@
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QPlainTextEdit>
+#include "../editor/SafeTextEdit.h"
 #include <QTextEdit>
 #include <QTextDocument>
 #include <QTextCharFormat>
@@ -93,7 +93,7 @@ ContextInspectorDock::ContextInspectorDock(ProjectManager* projMgr, QWidget* par
     docSumHdr->addWidget(m_removeFileBtn);
     docSumHdr->addWidget(m_rebuildFileBtn);
 
-    m_fileSummaryView = new QTextEdit(docTop);
+    m_fileSummaryView = new SafeTextEdit(docTop);
     m_fileSummaryView->setMinimumWidth(0);
     m_fileSummaryView->setReadOnly(true);
     m_fileSummaryView->setPlaceholderText("AI summary will be generated automatically on first open...");
@@ -111,7 +111,7 @@ ContextInspectorDock::ContextInspectorDock(ProjectManager* projMgr, QWidget* par
     auto* docPromptLbl = new QLabel("Document Prompt / Instructions:", docBot);
     docPromptLbl->setMinimumWidth(0);
     docPromptLbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    m_filePromptEdit = new QPlainTextEdit(docBot);
+    m_filePromptEdit = new SafePlainTextEdit(docBot);
     m_filePromptEdit->setMinimumWidth(0);
     m_filePromptEdit->setPlaceholderText("Enter specific AI instructions for this file...");
     docBotLay->addWidget(docPromptLbl);
@@ -173,7 +173,7 @@ ContextInspectorDock::ContextInspectorDock(ProjectManager* projMgr, QWidget* par
     projSumHdr->addWidget(m_continueProjBtn);
     projSumHdr->addWidget(m_rebuildProjBtn);
 
-    m_projectSummaryView = new QTextEdit(projTop);
+    m_projectSummaryView = new SafeTextEdit(projTop);
     m_projectSummaryView->setMinimumWidth(0);
     m_projectSummaryView->setReadOnly(true);
     m_projectSummaryView->setPlaceholderText("Synthesized project architecture summary...");
@@ -191,7 +191,7 @@ ContextInspectorDock::ContextInspectorDock(ProjectManager* projMgr, QWidget* par
     auto* projPromptLbl = new QLabel("Project / Subproject System Prompt:", projBot);
     projPromptLbl->setMinimumWidth(0);
     projPromptLbl->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    m_projectPromptEdit = new QPlainTextEdit(projBot);
+    m_projectPromptEdit = new SafePlainTextEdit(projBot);
     m_projectPromptEdit->setMinimumWidth(0);
     m_projectPromptEdit->setPlaceholderText("Global or subproject-specific instructions (e.g. Use C++20, Qt6 style)...");
     projBotLay->addWidget(projPromptLbl);
@@ -212,7 +212,7 @@ ContextInspectorDock::ContextInspectorDock(ProjectManager* projMgr, QWidget* par
     m_tokenEstimateLabel = new QLabel("Estimated size: 0 chars (~0 tokens)", effPage);
     m_tokenEstimateLabel->setMinimumWidth(0);
     m_tokenEstimateLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    m_effectiveContextPreview = new QTextEdit(effPage);
+    m_effectiveContextPreview = new SafeTextEdit(effPage);
     m_effectiveContextPreview->setMinimumWidth(0);
     m_effectiveContextPreview->setReadOnly(true);
     setupMarkdownViewerStyle(m_effectiveContextPreview);

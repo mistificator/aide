@@ -280,6 +280,39 @@ void SkillRegistry::rebuildWatchPaths() {
     }
 }
 
+QStringList SkillRegistry::missingSkillNames(const QVector<SkillDefinition>& availableSkills,
+                                             const QStringList& selectedSkillNames) {
+    QSet<QString> availableKeys;
+    availableKeys.reserve(availableSkills.size());
+    for (const SkillDefinition& skill : availableSkills) {
+        const QString key = skill.name.trimmed().toLower();
+        if (!key.isEmpty()) availableKeys.insert(key);
+    }
+
+    QStringList missing;
+    QSet<QString> seenMissing;
+    for (const QString& rawName : selectedSkillNames) {
+        const QString clean = rawName.trimmed();
+        const QString key = clean.toLower();
+        if (key.isEmpty() || availableKeys.contains(key) || seenMissing.contains(key)) {
+            continue;
+        }
+        seenMissing.insert(key);
+        missing.append(clean);
+    }
+    return missing;
+}
+
+QStringList SkillRegistry::missingSkillNames(const QStringList& selectedSkillNames) const {
+    return missingSkillNames(m_skills, selectedSkillNames);
+}
+
+QString SkillRegistry::formatMissingSkillsWarning(const QStringList& missingSkills) {
+    if (missingSkills.isEmpty()) return {};
+    return QStringLiteral("Warning: saved skill(s) not found in current user/project skills: %1 (skipped).")
+        .arg(missingSkills.join(QStringLiteral(", ")));
+}
+
 QString SkillRegistry::buildContext(const QStringList& selectedSkillNames) const {
     QStringList sections;
     QSet<QString> includedKeys;

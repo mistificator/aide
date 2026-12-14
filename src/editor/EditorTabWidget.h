@@ -16,6 +16,7 @@ public:
 
     CodeEditor* newDocument();
     CodeEditor* openFile(const QString& filePath);
+    CodeEditor* openNewFile(const QString& filePath, const QString& content);
     CodeEditor* currentEditor() const;
     CodeEditor* editorAt(int index) const;
     CodeEditor* findEditorByPath(const QString& filePath) const;

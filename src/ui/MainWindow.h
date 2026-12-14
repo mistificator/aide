@@ -6,6 +6,7 @@
 #include <QStringList>
 #include <QPointer>
 #include <QTimer>
+#include "../core/ConfigManager.h"
 #include "../editor/CodeEditor.h"
 
 class QTreeView;
@@ -64,11 +65,17 @@ private slots:
     void onRecursiveProjectSummary(const QString& startDir = {});
     void onRebuildProjectSummary(const QString& subprojectRel = {});
     void onContinueProjectSummary(const QString& subprojectRel = {});
-    void onProjectCustomPrompt(const QString& initialPromptText = {});
+    void onProjectCustomPrompt(const QString& initialPromptText = {},
+                               const QStringList& initialSelectedSkills = {});
     void onGitReview();
-    void onAgentStart(const QString& goal, const QStringList& selectedSkills);
+    void onAgentStart(const QString& goal,
+                      const QStringList& selectedSkills,
+                      const PromptHistoryAdvancedFields& advanced = {},
+                      const QString& initialScope = {},
+                      const QString& initialTargetFile = {});
     void onAgentResume();
     void onAgentOpenResult();
+    void onAgentBrowseSessions();
     void onAgentFinished(bool success, const QString& message);
     void onProjectTreeContextMenu(const QPoint& pos);
     void onRenameProjectFile(const QString& filePath);
@@ -107,14 +114,19 @@ private:
     void applyProjectExplorerFilter();
     void revealProjectFileInTree(const QString& relFilePath);
     void refreshAgentSessionUi();
+    void resumeAgentSessionFile(const QString& filePath);
     void showAgentResultWindow(const QString& message);
+    void showAgentResultWindowForFile(const QString& sessionFilePath);
     void refreshGitAvailability();
     ProjectPromptResultDialog* presentProjectPromptResult(const QString& promptTitle,
                                                           const QString& taskId,
                                                           const QString& systemPrompt,
                                                           const QString& userPrompt,
                                                           bool appendProjectPromptTemplate,
-                                                          bool allowFollowUp = true);
+                                                          bool allowFollowUp = true,
+                                                          bool allowAgentFollowUp = false,
+                                                          const QString& agentScope = {},
+                                                          const QString& continueTaskLabel = {});
 
     void refreshProfileSelectors();
     void startLlmConnectionCheck(bool allowLocalStartupRetries = false);
@@ -185,6 +197,7 @@ private:
     QAction* m_actProjCustomPrompt = nullptr;
     QAction* m_actGitReview = nullptr;
     QAction* m_actAgentSession = nullptr;
+    QAction* m_actAgentSessions = nullptr;
     QAction* m_actProjSummaryRebuild = nullptr;
     QAction* m_actProjRecursiveSummary = nullptr;
     QAction* m_actProjExportWiki = nullptr;

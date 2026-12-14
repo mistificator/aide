@@ -4,6 +4,7 @@
 #include "AiPreferencesDialog.h"
 #include "RecursiveSummaryDialog.h"
 #include "AgentDock.h"
+#include "AgentSessionBrowserDialog.h"
 #include "AgentTaskWizard.h"
 #include "GitReviewDialog.h"
 #include "ProjectPromptResultDialog.h"
@@ -13,11 +14,13 @@
 #include "../core/ProjectManager.h"
 #include "../core/SkillRegistry.h"
 #include "../editor/EditorTabWidget.h"
+#include "../editor/SafeTextEdit.h"
 #include "../ai/AiProvider.h"
 #include "../ai/AiTaskQueue.h"
 #include "../ai/SummaryWorker.h"
 #include "../ai/ContextBroker.h"
 #include "../agent/AgentSession.h"
+#include "../agent/WorkspaceTools.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -40,6 +43,7 @@
 #include <QSpinBox>
 #include <QSplitter>
 #include <QStatusBar>
+#include <QTimer>
 #include <QTreeView>
 #include <QVBoxLayout>
 
@@ -268,13 +272,19 @@ void MainWindow::onModelsFetchedForStatus(quint64 requestId, const QStringList& 
         m_llmConnectRetriesLeft = 0;
 
         auto cfg = ConfigManager::instance().aiConfig();
-        QString labelModel = cfg.modelName.trimmed();
-        if (labelModel.isEmpty()) {
-            labelModel = models.first();
+        bool configModified = false;
+
+        QString resolvedModel = cfg.modelName.trimmed();
+        if (resolvedModel.isEmpty() || !models.contains(resolvedModel)) {
+            resolvedModel = models.first().trimmed();
+            if (!resolvedModel.isEmpty() && cfg.modelName != resolvedModel) {
+                cfg.modelName = resolvedModel;
+                configModified = true;
+            }
         }
-        if (cfg.contextWindowSource != QStringLiteral("manual")) {
-            const ModelPreset detected = ModelPresets::forModel(labelModel);
-            bool configModified = false;
+
+        if (cfg.contextWindowSource != QStringLiteral("manual") && !resolvedModel.isEmpty()) {
+            const ModelPreset detected = ModelPresets::forModel(resolvedModel);
             if (cfg.contextWindow != detected.contextWindow ||
                 cfg.contextWindowSource != QStringLiteral("name")) {
                 cfg.contextWindow = detected.contextWindow;
@@ -284,10 +294,13 @@ void MainWindow::onModelsFetchedForStatus(quint64 requestId, const QStringList& 
             if (clampOutputLimitsForContextWindow(cfg)) {
                 configModified = true;
             }
-            if (configModified) {
-                ConfigManager::instance().setAiConfig(cfg);
-            }
         }
+
+        if (configModified) {
+            ConfigManager::instance().setAiConfig(cfg);
+        }
+
+        QString labelModel = resolvedModel;
         if (labelModel.length() > 24) {
             labelModel = labelModel.left(22) + "..";
         }
@@ -298,7 +311,7 @@ void MainWindow::onModelsFetchedForStatus(quint64 requestId, const QStringList& 
             QString("Connected to %1 (%2)\nAvailable models: %3\nActive model: %4\nClick to re-test connection.")
                 .arg(cfg.profileName, cfg.endpointUrl)
                 .arg(models.size())
-                .arg(cfg.modelName.isEmpty() ? models.first() : cfg.modelName));
+                .arg(resolvedModel));
 
         // Зелёная лампа — разрешаем очереди обрабатывать задачи
         m_taskQueue->setLlmConnected(true);
@@ -417,7 +430,7 @@ void MainWindow::rebuildSingleFileSummary(const QString& filePath,
     const QString ownerSub = m_projectMgr->owningProjectRelPathForFile(relPath);
     const ContextPreparation base = ContextBroker::prepare(
         m_projectMgr->buildInheritedInstructionContext(ownerSub), {},
-        ConfigManager::instance().promptTemplate("FileSummary", m_projectMgr->projectMode()),
+        ConfigManager::instance().fileSummaryPromptTemplate(filePath, m_projectMgr->projectMode()),
         ctxWindow, maxTokens);
     if (!base.fits) {
         QMessageBox::warning(this, QStringLiteral("Summary Context"), base.error);
@@ -497,7 +510,7 @@ int MainWindow::enqueueBatchFilesWithProgress(const QStringList& files,
         const QString ownerSub = m_projectMgr->owningProjectRelPathForFile(relPath);
         const ContextPreparation base = ContextBroker::prepare(
             m_projectMgr->buildInheritedInstructionContext(ownerSub), {},
-            ConfigManager::instance().promptTemplate("FileSummary", m_projectMgr->projectMode()),
+            ConfigManager::instance().fileSummaryPromptTemplate(largestPath, m_projectMgr->projectMode()),
             ctxWindow, maxTokens);
         if (!base.fits) {
             QMessageBox::warning(this, titlePrefix, base.error);
@@ -878,6 +891,10 @@ void MainWindow::refreshAgentSessionUi() {
     if (!m_agentDock || !m_agentSession) return;
     const bool hasProject = m_projectMgr && m_projectMgr->hasOpenProject();
     const bool running = m_agentSession->isRunning();
+    const bool diffApprovalRequired =
+        ConfigManager::instance().aiBehavior().agentExecutionMode == AgentExecutionMode::ConfirmEachChange;
+    m_workspaceTools->setDiffApprovalRequired(diffApprovalRequired);
+    m_agentDock->setDiffApprovalRequired(diffApprovalRequired);
     const bool hasResult = hasProject && !running &&
                            hasSubstantiveAgentAnswer(m_agentSession->finalAnswer(), m_agentSession->status());
     m_agentDock->setProjectAvailable(hasProject);
@@ -894,9 +911,9 @@ void MainWindow::showAgentResultWindow(const QString& message) {
     auto* resultWindow = presentProjectPromptResult(
         taskTemplate.displayName,
         QStringLiteral("agent:") + m_agentSession->sessionId(),
-        {}, m_agentSession->goal(), false, false);
+        {}, m_agentSession->goal(), false, false, true, m_agentSession->scope());
     QString title = QStringLiteral("AI Agent Result — %1").arg(taskTemplate.displayName);
-    if (m_agentSession->accessMode() == AgentTaskAccessMode::EditWithDiffApproval &&
+    if (AgentTaskTemplates::isEditMode(m_agentSession->accessMode()) &&
         m_agentSession->changedFilesCount() == 0 &&
         m_agentSession->status() == QStringLiteral("completed")) {
         title += QStringLiteral(" (No Patches Applied)");
@@ -905,10 +922,83 @@ void MainWindow::showAgentResultWindow(const QString& message) {
     resultWindow->finalizeResponse(message);
 }
 
+void MainWindow::showAgentResultWindowForFile(const QString& sessionFilePath) {
+    if (!m_agentSession || !m_projectMgr || sessionFilePath.isEmpty()) return;
+    AgentSessionDetails details;
+    if (!m_agentSession->readSessionDetails(sessionFilePath, &details) ||
+        details.finalAnswer.trimmed().isEmpty()) {
+        QMessageBox::information(this, QStringLiteral("AI Agent Result"),
+                                 QStringLiteral("No final report is recorded for the selected session."));
+        return;
+    }
+
+    const AgentTaskTemplate taskTemplate = AgentTaskTemplates::byId(details.summary.taskType);
+    auto* resultWindow = presentProjectPromptResult(
+        taskTemplate.displayName,
+        QStringLiteral("agent:") + details.summary.sessionId,
+        {}, details.summary.goal, false, false, true, details.summary.scope);
+    QString title = QStringLiteral("AI Agent Result — %1").arg(taskTemplate.displayName);
+    if (AgentTaskTemplates::isEditMode(details.summary.accessMode) &&
+        details.summary.changedFilesCount == 0 &&
+        details.summary.status == QStringLiteral("completed")) {
+        title += QStringLiteral(" (No Patches Applied)");
+    }
+    resultWindow->setWindowTitle(title);
+    resultWindow->finalizeResponse(details.finalAnswer);
+}
+
 void MainWindow::onAgentOpenResult() {
     if (!m_agentSession || m_agentSession->isRunning()) return;
     if (!hasSubstantiveAgentAnswer(m_agentSession->finalAnswer(), m_agentSession->status())) return;
     showAgentResultWindow(m_agentSession->finalAnswer());
+}
+
+void MainWindow::onAgentBrowseSessions() {
+    if (!m_projectMgr || !m_projectMgr->hasOpenProject() || !m_agentSession) {
+        QMessageBox::information(this, QStringLiteral("Project Agent Sessions"),
+                                 QStringLiteral("Please open a project folder first."));
+        return;
+    }
+
+    AgentSessionBrowserDialog dlg(m_agentSession, this);
+    connect(&dlg, &AgentSessionBrowserDialog::openResultRequested,
+            this, &MainWindow::showAgentResultWindowForFile);
+    connect(&dlg, &AgentSessionBrowserDialog::newTaskFromResultRequested,
+            this, [this](const QString& sessionFilePath) {
+                AgentSessionDetails details;
+                if (!m_agentSession->readSessionDetails(sessionFilePath, &details) ||
+                    details.finalAnswer.trimmed().isEmpty()) {
+                    return;
+                }
+                const QString answer = details.finalAnswer;
+                const QString scope = details.summary.scope;
+                QTimer::singleShot(0, this, [this, answer, scope]() {
+                    onAgentStart(answer, {}, {}, scope, {});
+                });
+            });
+    connect(&dlg, &AgentSessionBrowserDialog::loadInDockRequested,
+            this, [this](const QString& sessionFilePath) {
+                if (m_agentSession->isRunning()) return;
+                if (m_agentSession->loadSessionForInspection(sessionFilePath)) {
+                    m_agentDock->show();
+                    m_agentDock->raise();
+                    m_agentDock->showStateTab();
+                    refreshAgentSessionUi();
+                    statusBar()->showMessage(
+                        QStringLiteral("Loaded agent session %1 in AI Agent dock.")
+                            .arg(m_agentSession->sessionId()),
+                        4000);
+                }
+            });
+    connect(&dlg, &AgentSessionBrowserDialog::resumeSessionRequested,
+            this, [this](const QString& sessionFilePath) {
+                QTimer::singleShot(0, this, [this, sessionFilePath]() {
+                    resumeAgentSessionFile(sessionFilePath);
+                });
+            });
+
+    dlg.exec();
+    refreshAgentSessionUi();
 }
 
 void MainWindow::onAgentFinished(bool success, const QString& message) {
@@ -919,9 +1009,18 @@ void MainWindow::onAgentFinished(bool success, const QString& message) {
     const bool hasResult = hasSubstantiveAgentAnswer(message, m_agentSession->status());
     m_agentDock->setResultAvailable(hasResult);
 
+    const bool runToCompletion =
+        ConfigManager::instance().aiBehavior().agentExecutionMode == AgentExecutionMode::RunToCompletion;
+    if (runToCompletion && AgentTaskTemplates::isEditMode(m_agentSession->accessMode())) {
+        for (const QString& relativePath : m_agentSession->changedFilePaths()) {
+            m_tabWidget->openFile(m_projectMgr->toAbsolutePath(relativePath));
+        }
+        if (m_agentSession->changedFilesCount() > 0) updateCentralViewState();
+    }
+
     const bool shouldAutoOpenResult =
         success && hasResult &&
-        (m_agentSession->accessMode() != AgentTaskAccessMode::EditWithDiffApproval ||
+        (!AgentTaskTemplates::isEditMode(m_agentSession->accessMode()) ||
          m_agentSession->changedFilesCount() == 0);
     if (shouldAutoOpenResult) {
         showAgentResultWindow(message);
@@ -932,8 +1031,13 @@ void MainWindow::onAgentFinished(bool success, const QString& message) {
                              8000);
 }
 
-void MainWindow::onAgentStart(const QString& goal, const QStringList& selectedSkills) {
+void MainWindow::onAgentStart(const QString& goal,
+                              const QStringList& selectedSkills,
+                              const PromptHistoryAdvancedFields& advanced,
+                              const QString& initialScope,
+                              const QString& initialTargetFile) {
     if (!m_projectMgr->hasOpenProject() || m_agentSession->isRunning()) return;
+    m_skillRegistry->refresh();
     m_agentDock->show();
     m_agentDock->raise();
 
@@ -946,6 +1050,20 @@ void MainWindow::onAgentStart(const QString& goal, const QStringList& selectedSk
     }
 
     AgentTaskWizard wizard(goal, activeFileRel, selectedSkills, m_skillRegistry->skills(), this);
+    wizard.setProjectRootPath(m_projectMgr->projectRootPath());
+    wizard.setProjectFiles(m_projectMgr->allProjectFileRelPaths());
+
+    AgentTaskRequest initialReq;
+    initialReq.goal = goal;
+    initialReq.expectedResult = advanced.expectedResult;
+    initialReq.actualResult = advanced.actualResult;
+    initialReq.acceptanceCriteria = advanced.acceptanceCriteria;
+    initialReq.constraints = advanced.constraints;
+    initialReq.scope = initialScope;
+    initialReq.targetFile = initialTargetFile;
+    initialReq.selectedSkills = selectedSkills;
+    wizard.setInitialRequest(initialReq, false);
+
     if (wizard.exec() != QDialog::Accepted) return;
     AgentTaskRequest request = wizard.request();
     if (!request.scope.isEmpty()) {
@@ -961,8 +1079,22 @@ void MainWindow::onAgentStart(const QString& goal, const QStringList& selectedSk
             return;
         }
     }
+    if (request.accessMode == AgentTaskAccessMode::EditTargetFile) {
+        if (!isValidProjectRelativePath(request.targetFile)) {
+            QMessageBox::warning(this, QStringLiteral("Agent Task Wizard"),
+                                 QStringLiteral("Target file must be a project-relative file path: %1").arg(request.targetFile));
+            return;
+        }
+    }
 
+    const bool overwriteSkillsWhenEmpty = wizard.missingSkillNames().isEmpty();
     ConfigManager::instance().setLastCustomPrompt(wizard.goalText());
+    ConfigManager::instance().addPromptToHistory(
+        wizard.goalText(),
+        wizard.advancedFields(),
+        request.selectedSkills,
+        true,
+        overwriteSkillsWhenEmpty);
     m_agentDock->clearSessionView();
     m_agentSession->start(request, m_skillRegistry->buildContext(request.selectedSkills));
 
@@ -976,13 +1108,20 @@ void MainWindow::onAgentStart(const QString& goal, const QStringList& selectedSk
     }
 }
 
-void MainWindow::onAgentResume() {
+void MainWindow::resumeAgentSessionFile(const QString& filePath) {
     if (!m_projectMgr->hasOpenProject() || m_agentSession->isRunning()) return;
     m_agentDock->show();
     m_agentDock->raise();
     m_agentDock->clearSessionView();
-    if (!m_agentSession->resumeLatest()) {
-        QMessageBox::information(this, "Resume Agent Session", "No valid unfinished session was found for this project.");
+
+    const bool resumed = filePath.isEmpty()
+                             ? m_agentSession->resumeLatest()
+                             : m_agentSession->resumeSession(filePath);
+    if (!resumed) {
+        QMessageBox::information(this, QStringLiteral("Resume Agent Session"),
+                                 filePath.isEmpty()
+                                     ? QStringLiteral("No valid unfinished session was found for this project.")
+                                     : QStringLiteral("Could not resume the selected session. It may already be completed or its target file may no longer exist."));
         refreshAgentSessionUi();
         return;
     }
@@ -996,19 +1135,39 @@ void MainWindow::onAgentResume() {
     }
 }
 
+void MainWindow::onAgentResume() {
+    resumeAgentSessionFile({});
+}
+
 void MainWindow::refreshGitAvailability() {
     m_gitRepositoryAvailable = false;
     if (!m_projectMgr || !m_projectMgr->hasOpenProject()) return;
-    GitRepository repository(m_projectMgr->projectRootPath(),
+    const QString rootPath = m_projectMgr->projectRootPath();
+    GitRepository repository(rootPath,
                              ConfigManager::instance().aiBehavior().gitExecutablePath);
     QString error;
     m_gitRepositoryAvailable = repository.discover(&error);
+    int nestedCount = 0;
+    if (!m_gitRepositoryAvailable) {
+        nestedCount = static_cast<int>(GitRepository::findNestedRepositories(rootPath).size());
+        m_gitRepositoryAvailable = nestedCount > 0;
+    }
     if (m_actGitReview) {
-        m_actGitReview->setToolTip(m_gitRepositoryAvailable
-                                       ? QStringLiteral("Read-only AI review | Repository: %1 | Git: %2")
-                                             .arg(QDir::toNativeSeparators(repository.repositoryRootPath()),
-                                                  QDir::toNativeSeparators(repository.gitExecutablePath()))
-                                       : QStringLiteral("Available only for code projects inside a Git repository. %1").arg(error));
+        QString tooltip;
+        if (repository.isRepository()) {
+            tooltip = QStringLiteral("Read-only AI review | Repository: %1 | Git: %2")
+                          .arg(QDir::toNativeSeparators(repository.repositoryRootPath()),
+                               QDir::toNativeSeparators(repository.gitExecutablePath()));
+        } else if (m_gitRepositoryAvailable) {
+            tooltip = QStringLiteral(
+                "Read-only AI review | %1 Git repositories found in project subfolders (including submodules)")
+                .arg(nestedCount);
+        } else {
+            tooltip = QStringLiteral(
+                "Available only for code projects inside a Git repository or containing Git repositories in subfolders. %1")
+                .arg(error);
+        }
+        m_actGitReview->setToolTip(tooltip);
     }
 }
 
@@ -1038,8 +1197,9 @@ void MainWindow::onGitReview() {
     const int requestedOutput = qBound(256, qMin(cfg.maxOutputCodeTokens, 4096), 4096);
     const int preferredMinOutput = qBound(256, requestedOutput / 2, 1024);
     const QString promptHeader = QStringLiteral(
-                                     "Review the following Git changes.\nRange: %1\nOnly the opened project directory is included.\n\n")
-                                     .arg(review.description);
+                                     "Review the following Git changes.\nRange: %1\nRepository root: %2\n\n")
+                                     .arg(review.description,
+                                          QDir::toNativeSeparators(dialog.repositoryRootPath()));
     QString boundedDiff = review.diff;
     ContextPreparation prepared;
     bool contextLimited = false;
@@ -1085,7 +1245,8 @@ void MainWindow::onGitReview() {
                                  : QStringLiteral("Git review queued."), 5000);
 }
 
-void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
+void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
+                                       const QStringList& initialSelectedSkills) {
     if (!m_projectMgr->hasOpenProject()) {
         QMessageBox::information(this, "Custom Prompt for Project",
                                  "Please open a project folder first (File -> Open Folder / Project...).");
@@ -1133,9 +1294,24 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
     auto* skillsRow = new QHBoxLayout();
     skillsRow->addWidget(new QLabel("Skills (optional):", &dlg));
     auto* skillCombo = new SkillSelectionComboBox(&dlg);
+    skillCombo->setObjectName(QStringLiteral("projectCustomPromptSkillCombo"));
     skillCombo->setSkills(m_skillRegistry->skills());
+    if (!initialSelectedSkills.isEmpty()) {
+        skillCombo->setSelectedSkillNames(initialSelectedSkills);
+    }
     skillsRow->addWidget(skillCombo, 1);
     lay->addLayout(skillsRow);
+
+    const QStringList missingSkills = skillCombo->missingSkillNames();
+    if (!missingSkills.isEmpty()) {
+        auto* warningLabel = new QLabel(SkillRegistry::formatMissingSkillsWarning(missingSkills), &dlg);
+        warningLabel->setObjectName(QStringLiteral("missingSkillsWarningLabel"));
+        warningLabel->setWordWrap(true);
+        warningLabel->setStyleSheet(
+            QStringLiteral("QLabel { color: #ffb86c; background-color: rgba(255, 184, 108, 28); "
+                           "border: 1px solid #ffb86c; border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
+        lay->addWidget(warningLabel);
+    }
 
     auto* split = new QSplitter(Qt::Vertical, &dlg);
     split->setChildrenCollapsible(false);
@@ -1162,7 +1338,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
     promptLay->addWidget(new QLabel(
         "Enter instructions for the LLM (response will be generated as a Markdown document in a separate window):",
         promptBox));
-    auto* promptEdit = new QPlainTextEdit(promptBox);
+    auto* promptEdit = new SafePlainTextEdit(promptBox);
     promptEdit->setPlaceholderText(
         documentMode
             ? "e.g. Analyze the manuscript structure, check continuity, edit selected chapters, or draft new documents..."
@@ -1274,6 +1450,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
 
     QString finalCustomInst;
     QString finalFullUserPrompt;
+    QStringList finalSelectedSkills;
     int finalMaxOutputTokens = ConfigManager::instance().aiConfig().maxOutputCodeTokens;
     int finalContextWindow = ConfigManager::instance().aiConfig().contextWindow;
 
@@ -1319,6 +1496,8 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
             if (ans == QMessageBox::No) return;
         }
 
+        updateSystemPrompt();
+
         QString fullUserPrompt = customInst;
         if (!mdSuffix.trimmed().isEmpty()) {
             fullUserPrompt += "\n\n" + mdSuffix.trimmed();
@@ -1351,6 +1530,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
 
         finalCustomInst = customInst;
         finalFullUserPrompt = fullUserPrompt;
+        finalSelectedSkills = skillCombo->selectedSkillNames();
         finalMaxOutputTokens = maxTokens;
         finalContextWindow = ctxWindow;
         dlg.accept();
@@ -1360,7 +1540,10 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText) {
 
     if (dlg.exec() != QDialog::Accepted) return;
 
+    const bool overwriteSkillsWhenEmpty = missingSkills.isEmpty();
     ConfigManager::instance().setLastCustomPrompt(finalCustomInst);
+    ConfigManager::instance().addPromptToHistoryWithSkills(
+        finalCustomInst, finalSelectedSkills, overwriteSkillsWhenEmpty);
 
     const auto& cfg = ConfigManager::instance().aiConfig();
 
@@ -1386,18 +1569,38 @@ ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString&
                                                                   const QString& systemPrompt,
                                                                   const QString& userPrompt,
                                                                   bool appendProjectPromptTemplate,
-                                                                  bool allowFollowUp) {
+                                                                  bool allowFollowUp,
+                                                                  bool allowAgentFollowUp,
+                                                                  const QString& agentScope,
+                                                                  const QString& continueTaskLabel) {
     auto* resWin = new ProjectPromptResultDialog(
         promptTitle, m_projectMgr->projectRootPath(), taskId, systemPrompt, userPrompt, this, allowFollowUp);
+    resWin->setAgentFollowUpEnabled(allowAgentFollowUp && m_projectMgr && m_projectMgr->hasOpenProject());
     if (allowFollowUp) m_projectPromptWindows.insert(taskId, resWin);
 
     connect(resWin, &ProjectPromptResultDialog::cancelTaskRequested, m_taskQueue, &AiTaskQueue::cancelTaskById);
+    connect(resWin, &ProjectPromptResultDialog::startAgentTaskRequested, this,
+            [this, agentScope](const QString& rawMarkdown) {
+                if (!m_projectMgr || !m_projectMgr->hasOpenProject()) {
+                    QMessageBox::information(this, QStringLiteral("AI Agent"),
+                                             QStringLiteral("Please open a project folder first to start an agent task."));
+                    return;
+                }
+                if (m_agentSession && m_agentSession->isRunning()) {
+                    QMessageBox::information(this, QStringLiteral("AI Agent"),
+                                             QStringLiteral("An agent session is already running. Wait for it to finish or cancel it before starting a new task."));
+                    return;
+                }
+                raise();
+                activateWindow();
+                onAgentStart(rawMarkdown, {}, {}, agentScope, {});
+            });
     connect(resWin, &ProjectPromptResultDialog::continueRequestTriggered, this,
-            [this, appendProjectPromptTemplate](ProjectPromptResultDialog* dlgPtr,
-                                                const QString& sysP,
-                                                const QVector<AiChatMessage>& history,
-                                                const QString& followUpUserPrompt,
-                                                bool seamlessAppend) {
+            [this, appendProjectPromptTemplate, continueTaskLabel](ProjectPromptResultDialog* dlgPtr,
+                                                                   const QString& sysP,
+                                                                   const QVector<AiChatMessage>& history,
+                                                                   const QString& followUpUserPrompt,
+                                                                   bool seamlessAppend) {
                 if (!dlgPtr) return;
                 const auto& aiCfg = ConfigManager::instance().aiConfig();
                 const QString mdSuffix = appendProjectPromptTemplate
@@ -1410,11 +1613,13 @@ ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString&
                 AiTask contTask;
                 contTask.priority = TaskPriority::High_UserAction;
                 contTask.targetType = TaskTargetType::ProjectCustomPrompt;
-                contTask.filePath = appendProjectPromptTemplate
-                                        ? (m_projectMgr->projectMode() == ProjectMode::Documents
-                                               ? QStringLiteral("[Document Collection Custom Prompt — Continue]")
-                                               : QStringLiteral("[Project Custom Prompt — Continue]"))
-                                        : QStringLiteral("[Git Review — Continue]");
+                contTask.filePath = !continueTaskLabel.isEmpty()
+                                        ? continueTaskLabel
+                                        : (appendProjectPromptTemplate
+                                               ? (m_projectMgr->projectMode() == ProjectMode::Documents
+                                                      ? QStringLiteral("[Document Collection Custom Prompt — Continue]")
+                                                      : QStringLiteral("[Project Custom Prompt — Continue]"))
+                                               : QStringLiteral("[Git Review — Continue]"));
                 contTask.llmModel = aiCfg.llmIdentifier();
                 contTask.maxOutputTokens = aiCfg.maxOutputCodeTokens;
                 contTask.contextWindow = aiCfg.contextWindow;
@@ -1464,7 +1669,9 @@ ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString&
             });
     connect(resWin, &ProjectPromptResultDialog::fileSavedToDisk, this, [this](const QString& savedPath) {
         if (auto* ed = m_tabWidget->findEditorByPath(savedPath)) ed->loadFile(savedPath);
-        m_projectMgr->reconcileProjectStructure();
+        if (m_projectMgr && m_projectMgr->hasOpenProject()) {
+            m_projectMgr->reconcileProjectStructure();
+        }
         statusBar()->showMessage("Saved: " + QDir::toNativeSeparators(savedPath), 4000);
     });
 
@@ -1490,6 +1697,71 @@ void MainWindow::onEditorAiAction(CodeEditor* editor,
         if (!sysCtx.isEmpty()) sysCtx += "\n\n";
         sysCtx += skillsContext;
     }
+
+    if (action == AiEditAction::CustomPromptToWindow) {
+        const QString mdSuffix = ConfigManager::instance().promptTemplate(
+            QStringLiteral("ProjectCustomPrompt"), m_projectMgr->projectMode());
+        const bool hasSelection = editor->textCursor().hasSelection();
+        const QString docLabel = (!editor->filePath().isEmpty() && m_projectMgr->hasOpenProject())
+                                     ? m_projectMgr->toRelativePath(editor->filePath())
+                                     : editor->displayName();
+
+        QString fullUserPrompt = customInstruction;
+        if (!mdSuffix.trimmed().isEmpty()) {
+            fullUserPrompt += QStringLiteral("\n\n") + mdSuffix.trimmed();
+        }
+        if (!selectedText.trimmed().isEmpty()) {
+            const QString scopeLabel = hasSelection
+                                           ? QStringLiteral("Selected fragment from %1:").arg(docLabel)
+                                           : QStringLiteral("Document (%1):").arg(docLabel);
+            fullUserPrompt += QStringLiteral("\n\n%1\n\n%2").arg(scopeLabel, selectedText);
+        }
+
+        const auto& cfg = ConfigManager::instance().aiConfig();
+        int maxTokens = cfg.maxOutputCodeTokens;
+        int ctxWindow = cfg.contextWindow;
+        const int promptTokens = ContextBroker::estimateMessagesTokens(sysCtx, {}, fullUserPrompt);
+        const int minRecOutput = qMax(2048, qMin(8192, promptTokens / 3));
+
+        if (!verifyAndAdjustContextLimits(QStringLiteral("Document Custom Prompt (Window)"),
+                                          sysCtx,
+                                          fullUserPrompt,
+                                          minRecOutput,
+                                          false,
+                                          maxTokens,
+                                          ctxWindow)) {
+            return;
+        }
+
+        AiTask task;
+        task.priority = TaskPriority::High_UserAction;
+        task.targetType = TaskTargetType::ProjectCustomPrompt;
+        task.filePath = QStringLiteral("[Document Custom Prompt: %1]").arg(docLabel);
+        task.llmModel = cfg.llmIdentifier();
+        task.maxOutputTokens = maxTokens;
+        task.contextWindow = ctxWindow;
+        task.systemPrompt = sysCtx;
+        task.userPrompt = fullUserPrompt;
+        task.stream = true;
+
+        const QString taskId = m_taskQueue->enqueueTask(task);
+        const QString continueLabel = QStringLiteral("[Document Custom Prompt: %1 — Continue]").arg(docLabel);
+        auto* resWin = presentProjectPromptResult(
+            customInstruction,
+            taskId,
+            sysCtx,
+            fullUserPrompt,
+            true,
+            true,
+            false,
+            {},
+            continueLabel);
+        QString shortPrompt = customInstruction.simplified().left(70);
+        if (customInstruction.simplified().length() > 70) shortPrompt += QStringLiteral("...");
+        resWin->setWindowTitle(QStringLiteral("AI Document Custom Prompt (%1) — %2").arg(docLabel, shortPrompt));
+        return;
+    }
+
     QString customSuffix = ConfigManager::instance().promptTemplate("CustomPrompt", m_projectMgr->projectMode());
     QString instruction = (action == AiEditAction::CustomPrompt)
                               ? (customSuffix.isEmpty() ? customInstruction : (customInstruction + "\n" + customSuffix))
@@ -1690,13 +1962,15 @@ void MainWindow::onAiPreferences() {
             LocalLlmProcessManager::instance().syncWithProfile(cfgMgr.aiConfig(), true);
         }
 
-        // Если изменился профиль, URL, ключ, бэкенд или мы ещё не подключены — запускаем Test/Fetch
+        // Если изменился профиль, URL, ключ, модель, бэкенд, локальный процесс или мы ещё не подключены — запускаем Test/Fetch
         const AiConnectionConfig newCfg = cfgMgr.aiConfig();
         if (m_llmConnState != LlmConnectionState::Connected ||
             prevCfg.profileName != newCfg.profileName ||
             prevCfg.backend != newCfg.backend ||
             prevCfg.endpointUrl != newCfg.endpointUrl ||
             prevCfg.apiKey != newCfg.apiKey ||
+            prevCfg.modelName != newCfg.modelName ||
+            prevCfg.useLocalExecutable != newCfg.useLocalExecutable ||
             prevCfg.localExecutablePath != newCfg.localExecutablePath ||
             prevCfg.localCommandLineArgs != newCfg.localCommandLineArgs) {
             startLlmConnectionCheck(true);

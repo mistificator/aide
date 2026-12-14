@@ -142,6 +142,12 @@ void LexicalHighlighter::rebuildRules() {
     QString multiStart = "/*", multiEnd = "*/";
 
     auto ruleCfg = ConfigManager::instance().ruleForLanguage(m_langId);
+    if (ConfigManager::instance().hasFileTypeRule(m_langId) && !ruleCfg.enabled) {
+        m_hasMultiLineComments = false;
+        m_multiLineCommentStart = QRegularExpression();
+        m_multiLineCommentEnd = QRegularExpression();
+        return;
+    }
     QString syntaxPath = ConfigManager::instance().syntaxDirPath() + "/" + ruleCfg.syntaxFile;
     if (!QFile::exists(syntaxPath)) {
         syntaxPath = ConfigManager::instance().syntaxDirPath() + "/" + m_langId + ".xml";

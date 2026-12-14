@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QMap>
+#include <QRegularExpression>
 #include <QUrl>
 #include <algorithm>
 
@@ -29,7 +30,7 @@ int estimateUtf8Tokens(qint64 utf8Bytes) {
 int contextLengthFromObject(const QJsonObject& object) {
     static const QStringList directKeys = {
         QStringLiteral("context_length"), QStringLiteral("max_context_length"),
-        QStringLiteral("max_model_len"), QStringLiteral("n_ctx_train"),
+        QStringLiteral("max_model_len"), QStringLiteral("n_ctx"), QStringLiteral("n_ctx_train"),
         QStringLiteral("max_position_embeddings")
     };
     for (const QString& key : directKeys) {
@@ -57,6 +58,21 @@ bool startsWithJsonOrFence(const QString& text) {
     if (i >= text.size()) return false;
     return text[i] == QLatin1Char('{') || text[i] == QLatin1Char('[') ||
            text.mid(i, 3) == QStringLiteral("```");
+}
+
+QString applyNoThinkDirective(const QString& systemPrompt, bool enabled) {
+    if (!enabled) return systemPrompt;
+    static const QRegularExpression noThinkRx(
+        QStringLiteral(R"((?:^|\s)/no_think(?:\s|$))"),
+        QRegularExpression::CaseInsensitiveOption);
+    if (noThinkRx.match(systemPrompt).hasMatch()) {
+        return systemPrompt;
+    }
+    const QString trimmed = systemPrompt.trimmed();
+    if (trimmed.isEmpty()) {
+        return QStringLiteral("/no_think");
+    }
+    return trimmed + QStringLiteral("\n/no_think");
 }
 } // namespace
 
@@ -557,9 +573,10 @@ quint64 AiProvider::fetchAvailableModels(const AiConnectionConfig& cfg) {
         }
         reply->deleteLater();
 
-        const QString activeModel = cfg.modelName.trimmed().isEmpty()
-                                        ? models.value(0)
-                                        : cfg.modelName.trimmed();
+        QString activeModel = cfg.modelName.trimmed();
+        if (activeModel.isEmpty() || (!models.isEmpty() && !models.contains(activeModel))) {
+            activeModel = models.value(0);
+        }
         emit modelsFetched(requestId, models);
         if (detectedContexts.contains(activeModel)) {
             emit modelContextDetected(requestId, activeModel, detectedContexts.value(activeModel));
@@ -653,13 +670,17 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
                                      ? m_activeOptions.temperatureOverride
                                      : m_activeCfg.temperature;
 
-    qint64 promptBytes = m_activeSystemPrompt.toUtf8().size() + m_activeUserPrompt.toUtf8().size();
+    const QString effectiveSystemPrompt = applyNoThinkDirective(
+        m_activeSystemPrompt,
+        ConfigManager::instance().aiBehavior().forceNoThinkInSystemPrompt);
+
+    qint64 promptBytes = effectiveSystemPrompt.toUtf8().size() + m_activeUserPrompt.toUtf8().size();
     int historyChars = 0;
     for (const auto& m : m_activeHistory) {
         historyChars += m.content.length();
         promptBytes += m.content.toUtf8().size();
     }
-    m_promptChars = m_activeSystemPrompt.length() + historyChars + m_activeUserPrompt.length();
+    m_promptChars = effectiveSystemPrompt.length() + historyChars + m_activeUserPrompt.length();
     m_estimatedPromptTokens = estimateUtf8Tokens(promptBytes);
     m_ttftMs = -1;
     m_thinkingChunks = 0;
@@ -681,7 +702,7 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
             url = QUrl(base + "/api/generate");
             payload = {
                 {"model", m_activeCfg.modelName},
-                {"system", m_activeSystemPrompt},
+                {"system", effectiveSystemPrompt},
                 {"prompt", m_activeUserPrompt},
                 {"stream", m_isStreaming},
                 {"options", QJsonObject{
@@ -694,8 +715,8 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
         } else {
             url = QUrl(base + "/api/chat");
             QJsonArray msgs;
-            if (!m_activeSystemPrompt.trimmed().isEmpty()) {
-                msgs.append(QJsonObject{{"role", "system"}, {"content", m_activeSystemPrompt}});
+            if (!effectiveSystemPrompt.trimmed().isEmpty()) {
+                msgs.append(QJsonObject{{"role", "system"}, {"content", effectiveSystemPrompt}});
             }
             for (const auto& msg : m_activeHistory) {
                 if (!msg.content.isEmpty()) {
@@ -724,7 +745,7 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
     } else if (m_activeCfg.backend == AiBackendType::KoboldCpp && !base.endsWith("/v1", Qt::CaseInsensitive)) {
         url = QUrl(base + (m_isStreaming ? "/api/extra/generate/stream" : "/api/v1/generate"));
         QStringList combinedParts;
-        if (!m_activeSystemPrompt.trimmed().isEmpty()) combinedParts << m_activeSystemPrompt.trimmed();
+        if (!effectiveSystemPrompt.trimmed().isEmpty()) combinedParts << effectiveSystemPrompt.trimmed();
         for (const auto& msg : m_activeHistory) {
             QString roleHdr = (msg.role == "assistant") ? "### Assistant:" : "### User:";
             combinedParts << (roleHdr + "\n" + msg.content);
@@ -744,8 +765,8 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
     } else {
         url = QUrl(buildOpenAiEndpoint(base, "/chat/completions"));
         QJsonArray msgs;
-        if (!m_activeSystemPrompt.isEmpty()) {
-            msgs.append(QJsonObject{{"role", "system"}, {"content", m_activeSystemPrompt}});
+        if (!effectiveSystemPrompt.isEmpty()) {
+            msgs.append(QJsonObject{{"role", "system"}, {"content", effectiveSystemPrompt}});
         }
         for (const auto& msg : m_activeHistory) {
             if (!msg.content.isEmpty()) {

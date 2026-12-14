@@ -16,6 +16,7 @@ public:
 
     void setProjectAvailable(bool available);
     void setRunning(bool running);
+    void setDiffApprovalRequired(bool required);
     void setResumable(bool resumable);
     void setResultAvailable(bool available);
     void setStepProgress(int step, int maxSteps);
@@ -30,12 +31,14 @@ signals:
     void resumeRequested();
     void cancelRequested();
     void openResultRequested();
+    void sessionsRequested();
 
 private:
     QPushButton* m_startButton = nullptr;
     QPushButton* m_resumeButton = nullptr;
     QPushButton* m_cancelButton = nullptr;
     QPushButton* m_openResultButton = nullptr;
+    QPushButton* m_sessionsButton = nullptr;
     QLabel* m_statusLabel = nullptr;
     QProgressBar* m_progressBar = nullptr;
     QPlainTextEdit* m_activityView = nullptr;
@@ -43,6 +46,7 @@ private:
     QTabWidget* m_tabs = nullptr;
     bool m_projectAvailable = false;
     bool m_running = false;
+    bool m_diffApprovalRequired = true;
     bool m_resumable = false;
     bool m_resultAvailable = false;
     QString m_completionStatus;

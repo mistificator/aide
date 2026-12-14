@@ -32,6 +32,7 @@
 #include <QFileInfo>
 #include <QFileSystemModel>
 #include <QHBoxLayout>
+#include <QHash>
 #include <QHeaderView>
 #include <QInputDialog>
 #include <QLabel>
@@ -41,6 +42,7 @@
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QProgressDialog>
 #include <QPushButton>
 #include <QSignalBlocker>
@@ -67,12 +69,15 @@ public:
     }
 
     QVariant data(const QModelIndex& index, int role) const override {
+        if (!index.isValid()) return {};
         if (index.column() == 0 && m_pm && m_pm->hasOpenProject() &&
             (role == Qt::DisplayRole || role == Qt::ForegroundRole ||
              role == Qt::BackgroundRole || role == Qt::FontRole || role == Qt::ToolTipRole)) {
 
             const bool hasSearchMatch = !m_highlightQuery.isEmpty() &&
-                                        fileName(index).contains(m_highlightQuery, Qt::CaseInsensitive);
+                                        QFileSystemModel::data(index, QFileSystemModel::FileNameRole)
+                                            .toString()
+                                            .contains(m_highlightQuery, Qt::CaseInsensitive);
 
             if (role == Qt::BackgroundRole && hasSearchMatch) {
                 return QColor(241, 250, 140, 65);
@@ -157,6 +162,256 @@ private:
     QString m_highlightQuery;
 };
 
+namespace {
+bool isPathHiddenInExplorer(const QString& rootPath,
+                            const QString& relPath,
+                            QHash<QString, bool>& dirHiddenCache) {
+    QString cleanRel = QDir::cleanPath(relPath).replace('\\', '/');
+    while (cleanRel.startsWith(QStringLiteral("./"))) cleanRel.remove(0, 2);
+    if (cleanRel.isEmpty()) return false;
+
+    const QStringList parts = cleanRel.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    if (parts.isEmpty()) return false;
+
+#if !defined(Q_OS_WIN)
+    Q_UNUSED(rootPath);
+    Q_UNUSED(dirHiddenCache);
+    for (const QString& part : parts) {
+        if (part.startsWith(QLatin1Char('.'))) return true;
+    }
+    return false;
+#else
+    QString curRel;
+    for (int i = 0; i < parts.size(); ++i) {
+        curRel = curRel.isEmpty() ? parts[i] : (curRel + QLatin1Char('/') + parts[i]);
+        const bool isDirSegment = (i + 1 < parts.size());
+        if (isDirSegment) {
+            auto it = dirHiddenCache.constFind(curRel);
+            if (it != dirHiddenCache.constEnd()) {
+                if (it.value()) return true;
+                continue;
+            }
+            const bool hidden = QFileInfo(QDir(rootPath).filePath(curRel)).isHidden();
+            dirHiddenCache.insert(curRel, hidden);
+            if (hidden) return true;
+        } else {
+            if (QFileInfo(QDir(rootPath).filePath(curRel)).isHidden()) return true;
+        }
+    }
+    return false;
+#endif
+}
+
+class ProjectTreeRevealHelper : public QObject {
+public:
+    static constexpr const char* kObjectName = "__aideProjectTreeRevealHelper";
+
+    ProjectTreeRevealHelper(QTreeView* tree, QFileSystemModel* model)
+        : QObject(tree), m_tree(tree), m_model(model) {
+        setObjectName(QString::fromLatin1(kObjectName));
+        m_retryTimer.setSingleShot(true);
+        connect(&m_retryTimer, &QTimer::timeout, this, [this]() {
+            if (!m_active) return;
+            ++m_stepRetries;
+            if (m_stepRetries > kMaxRetriesPerStep) {
+                cancel();
+                return;
+            }
+            advance();
+        });
+        if (m_model) {
+            connect(m_model, &QFileSystemModel::directoryLoaded, this, [this](const QString& loadedPath) {
+                if (!m_active || m_waitingDirPath.isEmpty()) return;
+                bool matches = (normalizedKey(loadedPath) == normalizedKey(m_waitingDirPath));
+                if (!matches) {
+                    const QString loadedCanon = QFileInfo(loadedPath).canonicalFilePath();
+                    const QString waitingCanon = QFileInfo(m_waitingDirPath).canonicalFilePath();
+                    matches = !loadedCanon.isEmpty() && !waitingCanon.isEmpty() &&
+                              normalizedKey(loadedCanon) == normalizedKey(waitingCanon);
+                }
+                if (matches) {
+                    m_retryTimer.stop();
+                    const quint64 gen = m_generation;
+                    QTimer::singleShot(0, this, [this, gen]() {
+                        if (m_active && m_generation == gen) {
+                            advance();
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    void cancel() {
+        m_active = false;
+        ++m_generation;
+        m_waitingDirPath.clear();
+        m_segments.clear();
+        m_stepRetries = 0;
+        m_lastWaitingStep = -1;
+        m_retryTimer.stop();
+    }
+
+    void reveal(const QString& projectRootPath, const QString& relFilePath) {
+        cancel();
+        if (!m_tree || !m_model || projectRootPath.isEmpty() || relFilePath.isEmpty()) return;
+
+        QString cleanRel = QDir::cleanPath(relFilePath).replace('\\', '/');
+        while (cleanRel.startsWith(QStringLiteral("./"))) cleanRel.remove(0, 2);
+        if (cleanRel.isEmpty() || cleanRel == QStringLiteral(".") ||
+            cleanRel == QStringLiteral("..") || cleanRel.startsWith(QStringLiteral("../"))) {
+            return;
+        }
+
+        const QStringList parts = cleanRel.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+        if (parts.isEmpty()) return;
+
+        m_rootPath = QDir::cleanPath(projectRootPath);
+        m_segments = parts;
+        m_active = true;
+        const quint64 gen = m_generation;
+        QTimer::singleShot(0, this, [this, gen]() {
+            if (m_active && m_generation == gen) {
+                advance();
+            }
+        });
+    }
+
+private:
+    static constexpr int kMaxRetriesPerStep = 6;
+
+    static QString normalizedKey(const QString& path) {
+        QString clean = QDir::cleanPath(path).replace('\\', '/');
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+        clean = clean.toLower();
+#endif
+        return clean;
+    }
+
+    static bool fileNameMatches(const QString& a, const QString& b) {
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+        return a.compare(b, Qt::CaseInsensitive) == 0;
+#else
+        return a == b;
+#endif
+    }
+
+    void scheduleRetryForStep(int step, const QString& dirPath, int delayMs) {
+        if (m_lastWaitingStep != step) {
+            m_lastWaitingStep = step;
+            m_stepRetries = 0;
+        }
+        m_waitingDirPath = dirPath;
+        m_retryTimer.start(delayMs);
+    }
+
+    void advance() {
+        if (!m_active || !m_tree || !m_model) return;
+        const QModelIndex rootIdx = m_tree->rootIndex();
+        if (!rootIdx.isValid() || rootIdx.model() != m_model) {
+            cancel();
+            return;
+        }
+
+        QModelIndex curIdx = rootIdx;
+        QString curDirPath = m_rootPath;
+
+        for (int i = 0; i < m_segments.size(); ++i) {
+            const QString& seg = m_segments[i];
+
+            if (m_model->canFetchMore(curIdx)) {
+                if (curIdx != rootIdx && !m_tree->isExpanded(curIdx)) {
+                    m_tree->expand(curIdx);
+                } else {
+                    m_model->fetchMore(curIdx);
+                }
+                scheduleRetryForStep(i, curDirPath, 80);
+                return;
+            }
+
+            QModelIndex matchedChild;
+            const int rows = m_model->rowCount(curIdx);
+            for (int row = 0; row < rows; ++row) {
+                const QModelIndex child = m_model->index(row, 0, curIdx);
+                if (!child.isValid()) continue;
+                const QString childName = m_model->data(child, QFileSystemModel::FileNameRole).toString();
+                if (fileNameMatches(childName, seg)) {
+                    matchedChild = child;
+                    break;
+                }
+            }
+
+            if (!matchedChild.isValid()) {
+                scheduleRetryForStep(i, curDirPath, 80);
+                return;
+            }
+
+            const bool isFinalTarget = (i == m_segments.size() - 1);
+            if (isFinalTarget) {
+                cancel();
+                if (matchedChild.isValid() && matchedChild.model() == m_model) {
+                    m_tree->setCurrentIndex(matchedChild);
+                    m_tree->scrollTo(matchedChild, QAbstractItemView::PositionAtCenter);
+                }
+                return;
+            }
+
+            if (!m_model->isDir(matchedChild)) {
+                cancel();
+                return;
+            }
+
+            const QString nextDirPath = QDir::cleanPath(QDir(curDirPath).filePath(seg));
+            if (!m_tree->isExpanded(matchedChild)) {
+                m_tree->expand(matchedChild);
+                if (m_lastWaitingStep != i + 1) {
+                    m_lastWaitingStep = i + 1;
+                    m_stepRetries = 0;
+                }
+                m_waitingDirPath = nextDirPath;
+                const quint64 gen = m_generation;
+                if (m_model->canFetchMore(matchedChild)) {
+                    m_retryTimer.start(80);
+                } else {
+                    QTimer::singleShot(0, this, [this, gen]() {
+                        if (m_active && m_generation == gen) {
+                            advance();
+                        }
+                    });
+                }
+                return;
+            }
+
+            curIdx = matchedChild;
+            curDirPath = nextDirPath;
+        }
+
+        cancel();
+    }
+
+    QPointer<QTreeView> m_tree;
+    QPointer<QFileSystemModel> m_model;
+    QString m_rootPath;
+    QStringList m_segments;
+    QString m_waitingDirPath;
+    QTimer m_retryTimer;
+    quint64 m_generation = 0;
+    int m_stepRetries = 0;
+    int m_lastWaitingStep = -1;
+    bool m_active = false;
+};
+
+ProjectTreeRevealHelper* revealHelperForTree(QTreeView* tree, QFileSystemModel* model) {
+    if (!tree || !model) return nullptr;
+    if (auto* existing = tree->findChild<QObject*>(
+            QString::fromLatin1(ProjectTreeRevealHelper::kObjectName),
+            Qt::FindDirectChildrenOnly)) {
+        return static_cast<ProjectTreeRevealHelper*>(existing);
+    }
+    return new ProjectTreeRevealHelper(tree, model);
+}
+} // namespace
+
 class QMenuCompat : public QMenu {
 public:
     using QMenu::addAction;
@@ -202,6 +457,7 @@ MainWindow::MainWindow(QWidget* parent)
     m_agentSession = new AgentSession(m_projectMgr, m_taskQueue, m_workspaceTools, this);
     setupMenus();
     setupConnections();
+    refreshAgentSessionUi();
 
     const QByteArray savedGeom = ConfigManager::instance().windowGeometry();
     if (!savedGeom.isEmpty()) {
@@ -593,7 +849,11 @@ void MainWindow::setupMenus() {
         AppIcon::actionIcon(AppIcon::ActionIcon::FileCustomPrompt),
         "Custom Prompt...",
         this,
-        [this]() { if (auto* e = m_tabWidget->currentEditor()) e->triggerAiAction(AiEditAction::CustomPrompt); });
+        [this]() {
+            m_skillRegistry->refresh();
+            m_tabWidget->setAvailableSkills(m_skillRegistry->skills());
+            if (auto* e = m_tabWidget->currentEditor()) e->triggerAiAction(AiEditAction::CustomPrompt);
+        });
     m_actFileCustomPrompt->setToolTip("File Custom Prompt...");
 
     m_actFileAiContinueGen = currentFileMenu->addAction(
@@ -633,7 +893,13 @@ void MainWindow::setupMenus() {
         QKeySequence("Ctrl+Shift+A"),
         this,
         [this]() { onAgentStart({}, {}); });
-    m_actAgentSession->setToolTip("Task Wizard with guided workflows, scoped project tools, session memory and diff-approved patches");
+    m_actAgentSession->setToolTip("Task Wizard with guided workflows, scoped project tools, session memory and configurable change review");
+
+    m_actAgentSessions = projectAiMenu->addAction(
+        "Browse Agent Sessions...",
+        this,
+        &MainWindow::onAgentBrowseSessions);
+    m_actAgentSessions->setToolTip("Browse, inspect, resume, or delete saved AI Agent sessions for this project");
 
     m_actProjCustomPrompt = projectAiMenu->addAction(
         AppIcon::actionIcon(AppIcon::ActionIcon::ProjectCustomPrompt),
@@ -736,19 +1002,23 @@ void MainWindow::setupMenus() {
 }
 
 void MainWindow::setupConnections() {
-    connect(m_skillRegistry, &SkillRegistry::skillsChanged, this, [this]() {
-        m_tabWidget->setAvailableSkills(m_skillRegistry->skills());
-    });
-    m_tabWidget->setAvailableSkills(m_skillRegistry->skills());
+    auto syncSkillsToUi = [this]() {
+        const auto& skills = m_skillRegistry->skills();
+        m_tabWidget->setAvailableSkills(skills);
+        if (m_promptHistoryDock) m_promptHistoryDock->setAvailableSkills(skills);
+    };
+    connect(m_skillRegistry, &SkillRegistry::skillsChanged, this, syncSkillsToUi);
+    syncSkillsToUi();
+
     connect(m_projectMgr, &ProjectManager::projectLoaded, m_skillRegistry, &SkillRegistry::setProjectRootPath);
     connect(m_agentDock, &AgentDock::startRequested, this, [this]() { onAgentStart({}, {}); });
     connect(m_agentDock, &AgentDock::resumeRequested, this, &MainWindow::onAgentResume);
     connect(m_agentDock, &AgentDock::cancelRequested, m_agentSession, &AgentSession::cancel);
     connect(m_agentDock, &AgentDock::openResultRequested, this, &MainWindow::onAgentOpenResult);
+    connect(m_agentDock, &AgentDock::sessionsRequested, this, &MainWindow::onAgentBrowseSessions);
     connect(m_agentSession, &AgentSession::traceAppended, m_agentDock, &AgentDock::appendTrace);
     connect(m_agentSession, &AgentSession::stateChanged, this, [this]() {
-        m_agentDock->setStateText(m_agentSession->displayState());
-        m_agentDock->setStepProgress(m_agentSession->currentStep(), m_agentSession->maxSteps());
+        refreshAgentSessionUi();
     });
     connect(m_agentSession, &AgentSession::runningChanged, this, [this](bool running) {
         if (!running && ConfigManager::instance().aiBehavior().autoSummaryMode != AutoSummaryMode::None) {
@@ -763,6 +1033,8 @@ void MainWindow::setupConnections() {
         refreshAgentSessionUi();
     });
     connect(m_agentSession, &AgentSession::finished, this, &MainWindow::onAgentFinished);
+    connect(&ConfigManager::instance(), &ConfigManager::aiBehaviorChanged, this,
+            [this](const AiBehaviorConfig&) { refreshAgentSessionUi(); });
     connect(m_projectMgr, &ProjectManager::projectClosed, this, [this]() {
         m_skillRegistry->setProjectRootPath({});
         m_agentDock->clearSessionView();
@@ -911,27 +1183,32 @@ void MainWindow::setupConnections() {
     connect(m_summaryWorker, &SummaryWorker::summaryStreamingReset,
             m_inspectorDock, &ContextInspectorDock::resetLiveSummary);
 
-    connect(m_promptHistoryDock, &PromptHistoryDock::usePromptRequested, this, [this](const QString& promptText) {
-        CodeEditor* ed = m_tabWidget->currentEditor();
-        if (!ed) {
-            ed = m_tabWidget->newDocument();
-            updateCentralViewState();
-        }
-        if (ed) {
-            ed->triggerCustomPromptWithText(promptText);
-        }
-    });
-    connect(m_promptHistoryDock, &PromptHistoryDock::useProjectPromptRequested, this, [this](const QString& promptText) {
-        onProjectCustomPrompt(promptText);
-    });
-    connect(m_promptHistoryDock, &PromptHistoryDock::useAgentPromptRequested, this, [this](const QString& promptText) {
-        if (!m_projectMgr->hasOpenProject()) {
-            QMessageBox::information(this, QStringLiteral("AI Agent"),
-                                     QStringLiteral("Please open a project folder first to start an agent task."));
-            return;
-        }
-        onAgentStart(promptText, {});
-    });
+    connect(m_promptHistoryDock, &PromptHistoryDock::usePromptHistoryItemRequested, this,
+            [this](const PromptHistoryItem& item) {
+                m_skillRegistry->refresh();
+                m_tabWidget->setAvailableSkills(m_skillRegistry->skills());
+                CodeEditor* ed = m_tabWidget->currentEditor();
+                if (!ed) {
+                    ed = m_tabWidget->newDocument();
+                    updateCentralViewState();
+                }
+                if (ed) {
+                    ed->triggerCustomPromptWithText(item.text, item.selectedSkills);
+                }
+            });
+    connect(m_promptHistoryDock, &PromptHistoryDock::useProjectHistoryItemRequested, this,
+            [this](const PromptHistoryItem& item) {
+                onProjectCustomPrompt(item.text, item.selectedSkills);
+            });
+    connect(m_promptHistoryDock, &PromptHistoryDock::useAgentHistoryItemRequested, this,
+            [this](const PromptHistoryItem& item) {
+                if (!m_projectMgr->hasOpenProject()) {
+                    QMessageBox::information(this, QStringLiteral("AI Agent"),
+                                             QStringLiteral("Please open a project folder first to start an agent task."));
+                    return;
+                }
+                onAgentStart(item.text, item.selectedSkills, item.advanced);
+            });
 
     connect(m_projectFilterCombo, &QComboBox::currentIndexChanged, this, [this](int idx) {
         bool filterOnly = m_projectFilterCombo->itemData(idx).toBool();
@@ -970,33 +1247,13 @@ void MainWindow::setupConnections() {
 }
 
 void MainWindow::revealProjectFileInTree(const QString& relFilePath) {
-    if (relFilePath.isEmpty() || !m_projectMgr->hasOpenProject()) return;
-    const QString absPath = m_projectMgr->toAbsolutePath(relFilePath);
-    const QModelIndex rootIdx = m_projectTree->rootIndex();
-    const QModelIndex targetIdx = m_fsModel->index(absPath);
-    if (!targetIdx.isValid()) return;
-
-    // Раскрываем все родительские папки от корня проекта до найденного файла
-    QList<QModelIndex> parentsToExpand;
-    for (QModelIndex p = targetIdx.parent(); p.isValid() && p != rootIdx; p = p.parent()) {
-        parentsToExpand.prepend(p);
+    auto* helper = revealHelperForTree(m_projectTree, m_fsModel);
+    if (!helper) return;
+    if (relFilePath.isEmpty() || !m_projectMgr->hasOpenProject()) {
+        helper->cancel();
+        return;
     }
-    for (const QModelIndex& p : parentsToExpand) {
-        m_projectTree->expand(p);
-    }
-
-    m_projectTree->setCurrentIndex(targetIdx);
-    m_projectTree->scrollTo(targetIdx, QAbstractItemView::PositionAtCenter);
-
-    // Повторная докрутка через 60 мс на случай асинхронной подгрузки вложенной папки QFileSystemModel
-    QTimer::singleShot(60, this, [this, absPath]() {
-        if (!m_projectMgr->hasOpenProject()) return;
-        const QModelIndex idx = m_fsModel->index(absPath);
-        if (idx.isValid()) {
-            m_projectTree->setCurrentIndex(idx);
-            m_projectTree->scrollTo(idx, QAbstractItemView::PositionAtCenter);
-        }
-    });
+    helper->reveal(m_projectMgr->projectRootPath(), relFilePath);
 }
 
 void MainWindow::onProjectSearchTextChanged(const QString& text) {
@@ -1008,22 +1265,36 @@ void MainWindow::onProjectSearchTextChanged(const QString& text) {
     m_projectSearchIndex = -1;
 
     if (query.isEmpty() || !m_projectMgr->hasOpenProject()) {
+        if (auto* helper = revealHelperForTree(m_projectTree, m_fsModel)) {
+            helper->cancel();
+        }
         m_projectSearchCountLabel->hide();
         m_projectSearchPrevBtn->setEnabled(false);
         m_projectSearchNextBtn->setEnabled(false);
         return;
     }
 
+    const QString rootPath = m_projectMgr->projectRootPath();
+    const bool showHidden = m_fsModel->filter().testFlag(QDir::Hidden);
+    const QStringList activeNameFilters = ConfigManager::instance().projectExplorerFilterSupported()
+                                              ? m_fsModel->nameFilters()
+                                              : QStringList();
+    QHash<QString, bool> dirHiddenCache;
+
     const QStringList& allFiles = m_projectMgr->allProjectFileRelPaths();
     for (const QString& rel : allFiles) {
         const QString fileName = QFileInfo(rel).fileName();
-        if (fileName.contains(query, Qt::CaseInsensitive)) {
-            m_projectSearchMatches.append(rel);
-        }
+        if (!fileName.contains(query, Qt::CaseInsensitive)) continue;
+        if (!activeNameFilters.isEmpty() && !QDir::match(activeNameFilters, fileName)) continue;
+        if (!showHidden && isPathHiddenInExplorer(rootPath, rel, dirHiddenCache)) continue;
+        m_projectSearchMatches.append(rel);
     }
 
     m_projectSearchCountLabel->show();
     if (m_projectSearchMatches.isEmpty()) {
+        if (auto* helper = revealHelperForTree(m_projectTree, m_fsModel)) {
+            helper->cancel();
+        }
         m_projectSearchCountLabel->setStyleSheet("color: #ff5555; font-size: 10px; font-weight: bold; border: none; background: transparent;");
         m_projectSearchCountLabel->setText("0/0");
         m_projectSearchPrevBtn->setEnabled(false);
@@ -1394,6 +1665,7 @@ void MainWindow::updateAiActionsState() {
                                    m_projectMgr->projectMode() == ProjectMode::Code);
     }
     if (m_actAgentSession)         m_actAgentSession->setEnabled(hasProj);
+    if (m_actAgentSessions)        m_actAgentSessions->setEnabled(hasProj);
     if (m_actProjSummaryRebuild)   m_actProjSummaryRebuild->setEnabled(hasProj);
     if (m_actProjRecursiveSummary) m_actProjRecursiveSummary->setEnabled(hasProj);
     if (m_actProjExportWiki)       m_actProjExportWiki->setEnabled(hasProj);
@@ -1465,12 +1737,16 @@ void MainWindow::openProjectAtPath(const QString& dirPath) {
         return;
     }
 
-    QString nativePath = QDir::toNativeSeparators(m_projectMgr->projectRootPath());
+    if (auto* helper = revealHelperForTree(m_projectTree, m_fsModel)) {
+        helper->cancel();
+    }
+    const QString cleanRoot = m_projectMgr->projectRootPath();
+    QString nativePath = QDir::toNativeSeparators(cleanRoot);
     m_projectPathLabel->setText(nativePath);
     m_projectPathLabel->setToolTip(nativePath);
-    m_tabWidget->setProjectRootPath(m_projectMgr->projectRootPath());
-    m_fsModel->setRootPath(dirPath);
-    m_projectTree->setRootIndex(m_fsModel->index(dirPath));
+    m_tabWidget->setProjectRootPath(cleanRoot);
+    const QModelIndex rootIdx = m_fsModel->setRootPath(cleanRoot);
+    m_projectTree->setRootIndex(rootIdx);
     m_projectSearchEdit->clear();
     m_inspectorDock->setSelectedProjectScope({});
     m_inspectorDock->refreshDisplay();
@@ -1509,6 +1785,9 @@ void MainWindow::onCloseAllProjects() {
     if (!m_tabWidget->closeAllDocuments()) return;
     if (m_agentSession) m_agentSession->cancel();
     m_summaryWorker->cancelProjectWork();
+    if (auto* helper = revealHelperForTree(m_projectTree, m_fsModel)) {
+        helper->cancel();
+    }
     m_projectMgr->closeProject();
     m_tabWidget->setProjectRootPath({});
     m_projectPathLabel->setText("-");
@@ -1571,6 +1850,7 @@ void MainWindow::populateSyntaxMenu() {
     });
 
     for (const auto& r : rules) {
+        if (!r.enabled) continue;
         QAction* act = m_langMenu->addAction(QString("%1 (%2)").arg(r.displayName, r.langId));
         if (auto* e = m_tabWidget->currentEditor()) {
             act->setCheckable(true);

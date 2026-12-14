@@ -1,5 +1,6 @@
 // src/editor/EditorTabWidget.cpp
 #include "EditorTabWidget.h"
+#include "SafeTextEdit.h"
 #include "../core/ConfigManager.h"
 #include "../ui/MarkdownRenderer.h"
 #include "../ui/ProjectPromptResultDialog.h"
@@ -173,7 +174,7 @@ void EditorTabWidget::setTabMarkdownViewMode(QWidget* rawPage, MarkdownTabViewMo
 
     if (mode == MarkdownTabViewMode::RenderedMarkdown) {
         if (!page->renderedViewer) {
-            page->renderedViewer = new QTextEdit(page->stack);
+            page->renderedViewer = new SafeTextEdit(page->stack);
             page->renderedViewer->setReadOnly(true);
             MarkdownRenderer::configureViewer(page->renderedViewer);
             page->stack->addWidget(page->renderedViewer);
@@ -430,6 +431,32 @@ CodeEditor* EditorTabWidget::newDocument() {
     registerEditor(ed);
     QWidget* page = createTabPageForEditor(ed);
     setCurrentIndex(addTab(page, ed->displayName()));
+    ed->setFocus();
+    return ed;
+}
+
+CodeEditor* EditorTabWidget::openNewFile(const QString& filePath, const QString& content) {
+    const QString cleanPath = QDir::cleanPath(filePath);
+    if (cleanPath.isEmpty() || QFileInfo::exists(cleanPath) || findEditorByPath(cleanPath)) {
+        return nullptr;
+    }
+
+    CodeEditor* ed = nullptr;
+    if (count() == 1) {
+        auto* first = editorAt(0);
+        if (first && first->filePath().isEmpty() && !first->document()->isModified() && first->toPlainText().isEmpty()) {
+            ed = first;
+        }
+    }
+    if (!ed) ed = newDocument();
+
+    ed->setFilePathAfterRename(cleanPath);
+    ed->replaceContentUnsaved(content);
+    ed->document()->setModified(true);
+    updateTabTitle(ed);
+    refreshEditorModeBar(ed);
+    ConfigManager::instance().setLastDialogDir(cleanPath);
+    if (ed == currentEditor()) emit activeEditorChanged(ed);
     ed->setFocus();
     return ed;
 }

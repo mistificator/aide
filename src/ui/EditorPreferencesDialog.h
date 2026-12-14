@@ -5,6 +5,8 @@
 
 class QLineEdit;
 class QTableWidget;
+class QTreeWidget;
+class QStackedWidget;
 class QComboBox;
 class QPushButton;
 class QLabel;
@@ -25,6 +27,8 @@ private slots:
 
 private:
     void populateTable(const QVector<FileTypeRule>& rules);
+    void populateTree(const QVector<FileTypeRule>& rules);
+    void applyTreeEnabledStatesToTable();
     QVector<FileTypeRule> collectRulesFromTable() const;
 
     ThemeAndSyntaxDownloader* m_downloader = nullptr;
@@ -33,5 +37,8 @@ private:
     QPushButton* m_indexKdeBtn = nullptr;
     QPushButton* m_downloadSelectedBtn = nullptr;
     QLabel* m_statusLabel = nullptr;
+    QComboBox* m_fileTypeViewCombo = nullptr;
+    QStackedWidget* m_fileTypeViewStack = nullptr;
     QTableWidget* m_table = nullptr;
+    QTreeWidget* m_tree = nullptr;
 };

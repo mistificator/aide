@@ -3,6 +3,7 @@
 #include <QStringList>
 #include <QRegularExpression>
 #include <QFontDatabase>
+#include <QVector>
 
 void MarkdownRenderer::configureViewer(QTextEdit* viewer) {
     if (!viewer) return;
@@ -14,12 +15,135 @@ void MarkdownRenderer::configureViewer(QTextEdit* viewer) {
     viewer->document()->setDocumentMargin(8);
 }
 
+int MarkdownRenderer::measureIndent(const QString& line, int* outFirstNonWs) {
+    int col = 0;
+    int idx = 0;
+    while (idx < line.length()) {
+        const QChar ch = line[idx];
+        if (ch == ' ') {
+            ++col;
+            ++idx;
+        } else if (ch == '\t') {
+            col += 4 - (col % 4);
+            ++idx;
+        } else {
+            break;
+        }
+    }
+    if (outFirstNonWs) *outFirstNonWs = idx;
+    return col;
+}
+
+QString MarkdownRenderer::stripIndent(const QString& line, int maxCols) {
+    if (maxCols <= 0) return line;
+    int col = 0;
+    int idx = 0;
+    while (idx < line.length() && col < maxCols) {
+        const QChar ch = line[idx];
+        if (ch == ' ') {
+            ++col;
+            ++idx;
+        } else if (ch == '\t') {
+            const int nextCol = col + (4 - (col % 4));
+            if (nextCol > maxCols) {
+                return QString(nextCol - maxCols, ' ') + line.mid(idx + 1);
+            }
+            col = nextCol;
+            ++idx;
+        } else {
+            break;
+        }
+    }
+    return line.mid(idx);
+}
+
+QString MarkdownRenderer::repairCorruptedLatexEscapes(QString s, bool insideMath) {
+    if (s.isEmpty()) return s;
+    const bool hasTab = s.contains('\t');
+    const bool hasCr = s.contains('\r');
+    const bool hasFf = s.contains('\f');
+    const bool hasBs = s.contains(QChar('\x08'));
+    if (!hasTab && !hasCr && !hasFf && !hasBs) return s;
+
+    auto restoreEscaped = [&](const QRegularExpression& rx, QChar leadChar) {
+        int pos = 0;
+        while (true) {
+            const auto m = rx.match(s, pos);
+            if (!m.hasMatch()) break;
+            const QString repl = QStringLiteral("\\") + leadChar + m.captured(1);
+            s.replace(m.capturedStart(), m.capturedLength(), repl);
+            pos = m.capturedStart() + repl.length();
+        }
+    };
+
+    if (insideMath) {
+        if (hasTab) {
+            static const QRegularExpression rxTabMath(
+                R"(\t((?:ext(?:rm|sf|bf|it|tt|normal|color|style)?|imes|heta|au|o|op|riangle(?:q)?|an(?:h)?|frac|binom|ilde|herefore|iny|hickapprox|hicksim)(?![A-Za-z])))");
+            restoreEscaped(rxTabMath, 't');
+        }
+        if (hasFf) {
+            static const QRegularExpression rxFfMath(
+                R"(\f((?:rac|orall|lat|rown)(?![A-Za-z])))");
+            restoreEscaped(rxFfMath, 'f');
+        }
+        if (hasBs) {
+            static const QRegularExpression rxBsMath(
+                R"(\x08((?:egin|eta|ar|ig(?:l|r|g(?:l|r)?|cup|cap|sqcup|oplus|otimes|odot|vee|wedge)?|inom|ot|ullet|oxed|oldsymbol|m|ackslash|cancel|mod|reve|owtie)(?![A-Za-z])))");
+            restoreEscaped(rxBsMath, 'b');
+        }
+        if (hasCr) {
+            static const QRegularExpression rxCrMath(
+                R"(\r((?:ight(?:arrow|leftharpoons|harpoonup|harpoondown)?|ho|angle|ceil|floor|m)(?![A-Za-z])))");
+            restoreEscaped(rxCrMath, 'r');
+        }
+    } else {
+        if (hasTab) {
+            static const QRegularExpression rxTabText(
+                R"(\t((?:imes(?![A-Za-z])|ext(?:rm|sf|bf|it|tt|normal)?(?=\s*\{))))");
+            restoreEscaped(rxTabText, 't');
+        }
+        if (hasFf) {
+            static const QRegularExpression rxFfText(
+                R"(\f((?:rac(?=\s*\{)|orall(?![A-Za-z]))))");
+            restoreEscaped(rxFfText, 'f');
+        }
+        if (hasBs) {
+            static const QRegularExpression rxBsText(
+                R"(\x08((?:egin(?=\s*\{)|eta(?![A-Za-z])|ullet(?![A-Za-z]))))");
+            restoreEscaped(rxBsText, 'b');
+        }
+        if (hasCr) {
+            static const QRegularExpression rxCrText(
+                R"(\r((?:ightarrow(?![A-Za-z])|ightleftharpoons(?![A-Za-z])|ho(?![A-Za-z]))))");
+            restoreEscaped(rxCrText, 'r');
+        }
+    }
+
+    return s;
+}
+
 QString MarkdownRenderer::toHtml(const QString& markdown) {
     if (markdown.trimmed().isEmpty()) return {};
 
     QString normalized = markdown;
     normalized.replace("\r\n", "\n");
-    normalized.replace('\r', '\n');
+    if (normalized.contains('\r')) {
+        // Восстанавливаем JSON-испорченные \rho, \rightarrow, \right, \rangle и т. д.
+        // до преобразования оставшихся одиночных '\r' в '\n'
+        static const QRegularExpression rxCrLatex(
+            R"(\r((?:ight(?:arrow|leftharpoons|harpoonup|harpoondown)?|ho|angle|ceil|floor)(?![A-Za-z])))");
+        int pos = 0;
+        while (true) {
+            const auto m = rxCrLatex.match(normalized, pos);
+            if (!m.hasMatch()) break;
+            const QString repl = QStringLiteral("\\r") + m.captured(1);
+            normalized.replace(m.capturedStart(), m.capturedLength(), repl);
+            pos = m.capturedStart() + repl.length();
+        }
+        normalized.replace('\r', '\n');
+    }
+
     const QStringList lines = normalized.split('\n');
 
     QString html;
@@ -27,6 +151,7 @@ QString MarkdownRenderer::toHtml(const QString& markdown) {
     html += "<div style='color:#f8f8f2; font-size:10pt; line-height:1.45;'>";
 
     bool inCodeBlock = false;
+    int codeStripIndent = 0;
     QString codeLang;
     QStringList codeLines;
 
@@ -34,14 +159,48 @@ QString MarkdownRenderer::toHtml(const QString& markdown) {
     QString mathCloseToken;
     QStringList mathLines;
 
-    bool inUl = false;
-    bool inOl = false;
+    struct ListLevel {
+        bool ordered = false;
+        bool manualNumbering = false;
+        int markerIndent = 0;
+        int contentIndent = 0;
+        int currentNumber = 1;
+        bool itemOpen = false;
+        bool lastWasBlock = false;
+    };
+    QVector<ListLevel> listStack;
+    bool pendingBlankLine = false;
+
     bool inTable = false;
     bool tableHeaderDone = false;
 
+    auto closeTopItem = [&]() {
+        if (!listStack.isEmpty() && listStack.last().itemOpen) {
+            html += listStack.last().manualNumbering ? "</div>" : "</li>";
+            listStack.last().itemOpen = false;
+            listStack.last().lastWasBlock = false;
+        }
+    };
+
+    auto popListLevel = [&]() {
+        if (listStack.isEmpty()) return;
+        closeTopItem();
+        const ListLevel popped = listStack.takeLast();
+        if (popped.manualNumbering) {
+            html += "</div>";
+        } else {
+            html += popped.ordered ? "</ol>" : "</ul>";
+        }
+        if (!listStack.isEmpty()) {
+            listStack.last().lastWasBlock = true;
+        }
+    };
+
     auto closeLists = [&]() {
-        if (inUl) { html += "</ul>"; inUl = false; }
-        if (inOl) { html += "</ol>"; inOl = false; }
+        while (!listStack.isEmpty()) {
+            popListLevel();
+        }
+        pendingBlankLine = false;
     };
 
     auto closeTable = [&]() {
@@ -52,21 +211,125 @@ QString MarkdownRenderer::toHtml(const QString& markdown) {
         }
     };
 
+    auto continuationMinIndent = [](const ListLevel& lvl, bool afterBlank) -> int {
+        if (!afterBlank) {
+            return lvl.markerIndent + 1;
+        }
+        return qMax(lvl.markerIndent + 1, qMin(lvl.contentIndent, lvl.markerIndent + 2));
+    };
+
+    auto adjustListForContinuation = [&](int lineIndent) -> bool {
+        if (listStack.isEmpty()) return false;
+        while (!listStack.isEmpty()) {
+            const int minInd = continuationMinIndent(listStack.last(), pendingBlankLine);
+            if (lineIndent >= minInd) {
+                return true;
+            }
+            popListLevel();
+        }
+        pendingBlankLine = false;
+        return false;
+    };
+
+    auto advanceCols = [](int startCol, const QString& s) -> int {
+        int col = startCol;
+        for (QChar ch : s) {
+            if (ch == '\t') col += 4 - (col % 4);
+            else ++col;
+        }
+        return col;
+    };
+
+    auto openListItem = [&](bool ordered, int parsedNumber, int markerIndent,
+                            int contentIndent, const QString& itemText) {
+        closeTable();
+        pendingBlankLine = false;
+
+        while (!listStack.isEmpty() && markerIndent < listStack.last().markerIndent) {
+            popListLevel();
+        }
+
+        const bool shouldNest = !listStack.isEmpty() &&
+                                markerIndent >= qMax(listStack.last().markerIndent + 1,
+                                                     qMin(listStack.last().contentIndent,
+                                                          listStack.last().markerIndent + 2));
+
+        if (!shouldNest && !listStack.isEmpty() && listStack.last().ordered != ordered) {
+            popListLevel();
+        }
+
+        if (listStack.isEmpty() || shouldNest) {
+            const bool nested = !listStack.isEmpty();
+            if (nested) {
+                listStack.last().lastWasBlock = true;
+            }
+
+            ListLevel lvl;
+            lvl.ordered = ordered;
+            lvl.manualNumbering = ordered && (parsedNumber != 1);
+            lvl.markerIndent = markerIndent;
+            lvl.contentIndent = contentIndent;
+            lvl.currentNumber = ordered ? parsedNumber : 1;
+            lvl.itemOpen = false;
+            lvl.lastWasBlock = false;
+
+            const QString marginCss = nested
+                ? QStringLiteral("margin-top:4px; margin-bottom:4px; margin-left:18px;")
+                : QStringLiteral("margin-top:4px; margin-bottom:6px; margin-left:18px;");
+
+            if (lvl.manualNumbering) {
+                html += QString("<div style='%1'>").arg(marginCss);
+            } else if (ordered) {
+                html += QString("<ol style='%1'>").arg(marginCss);
+            } else {
+                html += QString("<ul style='%1'>").arg(marginCss);
+            }
+            listStack.append(lvl);
+        } else {
+            closeTopItem();
+            listStack.last().contentIndent = contentIndent;
+            if (ordered) {
+                listStack.last().currentNumber += 1;
+            }
+        }
+
+        ListLevel& cur = listStack.last();
+        if (cur.manualNumbering) {
+            html += QString("<div style='margin-bottom:3px; color:#f8f8f2;'>%1. %2")
+                        .arg(cur.currentNumber)
+                        .arg(formatInline(itemText));
+        } else {
+            html += QString("<li style='margin-bottom:3px; color:#f8f8f2;'>%1")
+                        .arg(formatInline(itemText));
+        }
+        cur.itemOpen = true;
+        cur.lastWasBlock = false;
+    };
+
     for (int i = 0; i < lines.size(); ++i) {
         const QString& rawLine = lines[i];
+        int firstNonWs = 0;
+        const int indent = measureIndent(rawLine, &firstNonWs);
+        const QString contentFromIndent = rawLine.mid(firstNonWs);
         const QString trimmed = rawLine.trimmed();
 
         // 1. Блоки кода ```lang ... ```
         if (trimmed.startsWith("```")) {
-            closeLists();
             closeTable();
             if (!inCodeBlock) {
+                const bool insideList = adjustListForContinuation(indent);
+                pendingBlankLine = false;
                 inCodeBlock = true;
+                codeStripIndent = insideList ? indent : 0;
                 codeLang = trimmed.mid(3).trimmed();
                 codeLines.clear();
             } else {
                 html += renderCodeBlock(codeLines.join('\n'), codeLang);
+                if (!listStack.isEmpty()) {
+                    listStack.last().lastWasBlock = true;
+                }
                 inCodeBlock = false;
+                codeStripIndent = 0;
                 codeLang.clear();
                 codeLines.clear();
             }
@@ -74,49 +337,64 @@ QString MarkdownRenderer::toHtml(const QString& markdown) {
         }
 
         if (inCodeBlock) {
-            codeLines.append(rawLine);
+            codeLines.append(codeStripIndent > 0 ? stripIndent(rawLine, codeStripIndent) : rawLine);
             continue;
         }
 
         // 1b. Блочные формулы $$ ... $$ или \[ ... \]
         if (!inMathBlock && (trimmed.startsWith("$$") || trimmed.startsWith("\\["))) {
-            closeLists();
             closeTable();
+            const bool insideList = adjustListForContinuation(indent);
+            pendingBlankLine = false;
             const QString openTok = trimmed.startsWith("$$") ? QStringLiteral("$$") : QStringLiteral("\\[");
             const QString closeTok = trimmed.startsWith("$$") ? QStringLiteral("$$") : QStringLiteral("\\]");
 
-            if (trimmed.length() > openTok.length() && trimmed.endsWith(closeTok)) {
-                QString innerMath = trimmed.mid(openTok.length(),
-                                                trimmed.length() - openTok.length() - closeTok.length()).trimmed();
+            const QString repairedLine = repairCorruptedLatexEscapes(contentFromIndent, true).trimmed();
+            if (repairedLine.length() > openTok.length() && repairedLine.endsWith(closeTok)) {
+                const QString innerRaw = repairedLine.mid(
+                    openTok.length(),
+                    repairedLine.length() - openTok.length() - closeTok.length());
+                const QString innerMath = repairCorruptedLatexEscapes(innerRaw, true).trimmed();
                 html += renderLatexMath(innerMath, true);
+                if (insideList && !listStack.isEmpty()) {
+                    listStack.last().lastWasBlock = true;
+                }
             } else {
                 inMathBlock = true;
                 mathCloseToken = closeTok;
                 mathLines.clear();
-                QString firstPart = trimmed.mid(openTok.length()).trimmed();
+                const QString firstPart = repairCorruptedLatexEscapes(
+                    repairedLine.mid(openTok.length()), true).trimmed();
                 if (!firstPart.isEmpty()) mathLines.append(firstPart);
             }
             continue;
         }
 
         if (inMathBlock) {
-            if (trimmed.endsWith(mathCloseToken)) {
-                QString lastPart = trimmed.left(trimmed.length() - mathCloseToken.length()).trimmed();
+            const QString repairedMathLine = repairCorruptedLatexEscapes(rawLine, true).trimmed();
+            if (repairedMathLine.endsWith(mathCloseToken)) {
+                const QString lastPart = repairedMathLine.left(
+                    repairedMathLine.length() - mathCloseToken.length()).trimmed();
                 if (!lastPart.isEmpty()) mathLines.append(lastPart);
                 html += renderLatexMath(mathLines.join('\n'), true);
+                if (!listStack.isEmpty()) {
+                    listStack.last().lastWasBlock = true;
+                }
                 inMathBlock = false;
                 mathCloseToken.clear();
                 mathLines.clear();
             } else {
-                mathLines.append(trimmed);
+                mathLines.append(repairedMathLine);
             }
             continue;
         }
 
         // 2. Пустая строка
         if (trimmed.isEmpty()) {
-            closeLists();
             closeTable();
+            if (!listStack.isEmpty()) {
+                pendingBlankLine = true;
+            }
             continue;
         }
 
@@ -131,7 +409,6 @@ QString MarkdownRenderer::toHtml(const QString& markdown) {
 
         // 4. Таблицы Markdown (| col1 | col2 |)
         if (trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.count('|') >= 2) {
-            closeLists();
             static const QRegularExpression rxSep(R"(^\|[\s:\-\|]+\|$)");
             if (rxSep.match(trimmed).hasMatch() && trimmed.contains('-')) {
                 tableHeaderDone = true;
@@ -139,17 +416,23 @@ QString MarkdownRenderer::toHtml(const QString& markdown) {
             }
 
             if (!inTable) {
+                if (adjustListForContinuation(indent)) {
+                    pendingBlankLine = false;
+                    listStack.last().lastWasBlock = true;
+                } else {
+                    pendingBlankLine = false;
+                }
                 inTable = true;
                 tableHeaderDone = false;
                 html += "<table cellspacing='0' cellpadding='6' "
                         "style='border-collapse:collapse; width:100%; margin:8px 0; border:1px solid #44475a;'>";
             }
 
-            bool isHeaderRow = !tableHeaderDone && (i + 1 < lines.size()) &&
-                               rxSep.match(lines[i + 1].trimmed()).hasMatch() &&
-                               lines[i + 1].contains('-');
+            const bool isHeaderRow = !tableHeaderDone && (i + 1 < lines.size()) &&
+                                     rxSep.match(lines[i + 1].trimmed()).hasMatch() &&
+                                     lines[i + 1].contains('-');
 
-            QString inner = trimmed.mid(1, trimmed.length() - 2);
+            const QString inner = trimmed.mid(1, trimmed.length() - 2);
             const QStringList cells = splitTableRow(inner);
 
             html += "<tr>";
@@ -172,13 +455,18 @@ QString MarkdownRenderer::toHtml(const QString& markdown) {
 
         // 5. Заголовки (# .. ######)
         static const QRegularExpression rxHeading(R"(^(#{1,6})\s+(.+)$)");
-        auto hm = rxHeading.match(trimmed);
+        const auto hm = rxHeading.match(trimmed);
         if (hm.hasMatch()) {
-            closeLists();
-            int level = hm.captured(1).length();
-            QString title = formatInline(hm.captured(2).trimmed());
-            int ptSize = (level == 1) ? 14 : (level == 2) ? 13 : (level == 3) ? 11 : 10;
-            QString color = (level <= 2) ? "#bd93f9" : (level == 3 ? "#8be9fd" : "#ffb86c");
+            if (adjustListForContinuation(indent)) {
+                pendingBlankLine = false;
+                listStack.last().lastWasBlock = true;
+            } else {
+                pendingBlankLine = false;
+            }
+            const int level = hm.captured(1).length();
+            const QString title = formatInline(hm.captured(2).trimmed());
+            const int ptSize = (level == 1) ? 14 : (level == 2) ? 13 : (level == 3) ? 11 : 10;
+            const QString color = (level <= 2) ? "#bd93f9" : (level == 3 ? "#8be9fd" : "#ffb86c");
             html += QString("<div style='font-size:%1pt; font-weight:bold; color:%2; margin-top:10px; margin-bottom:4px;'>%3</div>")
                         .arg(ptSize)
                         .arg(color, title);
@@ -187,8 +475,13 @@ QString MarkdownRenderer::toHtml(const QString& markdown) {
 
         // 6. Цитаты (> ...)
         if (trimmed.startsWith('>')) {
-            closeLists();
-            QString quoteBody = trimmed.mid(1).trimmed();
+            if (adjustListForContinuation(indent)) {
+                pendingBlankLine = false;
+                listStack.last().lastWasBlock = true;
+            } else {
+                pendingBlankLine = false;
+            }
+            const QString quoteBody = trimmed.mid(1).trimmed();
             html += QString("<div style='border-left:3px solid #bd93f9; background-color:#232530; "
                             "padding:6px 10px; margin:6px 0; color:#e2e2dc;'>%1</div>")
                         .arg(formatInline(quoteBody));
@@ -196,35 +489,42 @@ QString MarkdownRenderer::toHtml(const QString& markdown) {
         }
 
         // 7. Маркированные списки (-, *, +)
-        static const QRegularExpression rxUl(R"(^[\-\*\+]\s+(.+)$)");
-        auto ulm = rxUl.match(trimmed);
+        static const QRegularExpression rxUl(R"(^([\-\*\+])([ \t]+)(.+)$)");
+        const auto ulm = rxUl.match(contentFromIndent);
         if (ulm.hasMatch()) {
-            if (inOl) { html += "</ol>"; inOl = false; }
-            if (!inUl) {
-                html += "<ul style='margin-top:4px; margin-bottom:6px; margin-left:18px;'>";
-                inUl = true;
-            }
-            html += QString("<li style='margin-bottom:3px; color:#f8f8f2;'>%1</li>")
-                        .arg(formatInline(ulm.captured(1).trimmed()));
+            const int contentIndent = advanceCols(indent, ulm.captured(1) + ulm.captured(2));
+            openListItem(false, 1, indent, contentIndent, ulm.captured(3).trimmed());
             continue;
         }
 
-        // 8. Нумерованные списки (1. ...)
-        static const QRegularExpression rxOl(R"(^\d+[\.\)]\s+(.+)$)");
-        auto olm = rxOl.match(trimmed);
+        // 8. Нумерованные списки (1. ... / 1) ...)
+        static const QRegularExpression rxOl(R"(^(\d+)([\.\)])([ \t]+)(.+)$)");
+        const auto olm = rxOl.match(contentFromIndent);
         if (olm.hasMatch()) {
-            if (inUl) { html += "</ul>"; inUl = false; }
-            if (!inOl) {
-                html += "<ol style='margin-top:4px; margin-bottom:6px; margin-left:18px;'>";
-                inOl = true;
-            }
-            html += QString("<li style='margin-bottom:3px; color:#f8f8f2;'>%1</li>")
-                        .arg(formatInline(olm.captured(1).trimmed()));
+            const int parsedNum = olm.captured(1).toInt();
+            const int contentIndent = advanceCols(indent, olm.captured(1) + olm.captured(2) + olm.captured(3));
+            openListItem(true, parsedNum, indent, contentIndent, olm.captured(4).trimmed());
             continue;
         }
 
-        // 9. Обычный абзац
-        closeLists();
+        // 9. Продолжение текущего пункта списка (сдвинутый текст) или обычный абзац
+        if (adjustListForContinuation(indent)) {
+            const bool wasBlank = pendingBlankLine;
+            pendingBlankLine = false;
+            ListLevel& cur = listStack.last();
+            if (cur.lastWasBlock) {
+                html += QString("<div style='margin-top:4px; margin-bottom:2px; color:#f8f8f2;'>%1</div>")
+                            .arg(formatInline(trimmed));
+                cur.lastWasBlock = true;
+            } else if (wasBlank) {
+                html += QString("<br/><br/>%1").arg(formatInline(trimmed));
+            } else {
+                html += QString("<br/>%1").arg(formatInline(trimmed));
+            }
+            continue;
+        }
+
+        pendingBlankLine = false;
         html += QString("<p style='margin-top:3px; margin-bottom:5px; color:#f8f8f2;'>%1</p>")
                     .arg(formatInline(trimmed));
     }
@@ -235,8 +535,8 @@ QString MarkdownRenderer::toHtml(const QString& markdown) {
     if (inMathBlock && !mathLines.isEmpty()) {
         html += renderLatexMath(mathLines.join('\n'), true);
     }
-    closeLists();
     closeTable();
+    closeLists();
 
     html += "</div>";
     return html;
@@ -293,7 +593,6 @@ QString MarkdownRenderer::replaceBareLatexArrowsAndSymbols(QString s) {
     };
 
     for (const auto& b : kBareSymbols) {
-        // Не заменяем внутри путей Windows (после буквы диска/слэша/цифры)
         QString pattern = QStringLiteral("(?<![A-Za-z0-9_:/\\\\])")
                           + QRegularExpression::escape(QString::fromLatin1(b.cmd))
                           + QStringLiteral("(?![A-Za-z0-9_/\\\\])");
@@ -315,7 +614,6 @@ QStringList MarkdownRenderer::splitTableRow(const QString& row) {
             cur += ch;
         } else if (ch == '$' && !inCode) {
             if (!inMath) {
-                // Включаем режим формулы только если в строке есть закрывающий '$'
                 int nextDollar = row.indexOf('$', i + 1);
                 if (nextDollar > i) {
                     inMath = true;
@@ -348,7 +646,7 @@ QString MarkdownRenderer::renderCodeBlock(const QString& code, const QString& la
 }
 
 QString MarkdownRenderer::renderLatexMath(const QString& rawLatex, bool displayMode) {
-    QString s = rawLatex.trimmed();
+    QString s = repairCorruptedLatexEscapes(rawLatex, true).trimmed();
     if (s.isEmpty()) return {};
 
     // 0. Сохраняем экранированные фигурные скобки \{ и \} в плейсхолдеры
@@ -356,13 +654,30 @@ QString MarkdownRenderer::renderLatexMath(const QString& rawLatex, bool displayM
     s.replace("\\}", "\x02RBRACE\x02");
 
     // 1. Извлекаем текстовые макросы \text{...}, \mathrm{...}, \textrm{...}, \operatorname{...}, \mbox{...}
+    // с поддержкой вложенных фигурных скобок
     QStringList textSpans;
-    static const QRegularExpression rxTextMacro(
-        R"(\\(?:text|textrm|textsf|mathrm|operatorname\*?|mbox|hbox)\s*\{([^{}]*)\})");
+    static const QRegularExpression rxTextMacroStart(
+        R"(\\(?:text|textrm|textsf|textnormal|mathrm|operatorname\*?|mbox|hbox)\s*\{)");
+    int textSearchPos = 0;
     while (true) {
-        auto m = rxTextMacro.match(s);
+        const auto m = rxTextMacroStart.match(s, textSearchPos);
         if (!m.hasMatch()) break;
-        QString rawInner = m.captured(1);
+        const int openBrace = m.capturedEnd() - 1;
+        int depth = 1;
+        int j = openBrace + 1;
+        while (j < s.length() && depth > 0) {
+            if (s[j] == '{') ++depth;
+            else if (s[j] == '}') --depth;
+            ++j;
+        }
+        if (depth != 0) {
+            textSearchPos = m.capturedEnd();
+            continue;
+        }
+
+        QString rawInner = s.mid(openBrace + 1, j - openBrace - 2);
+        rawInner.replace("\x02LBRACE\x02", "{");
+        rawInner.replace("\x02RBRACE\x02", "}");
         QString escapedInner = escapeHtml(rawInner);
         if (escapedInner.startsWith(' ')) {
             escapedInner.replace(0, 1, "&nbsp;");
@@ -371,9 +686,11 @@ QString MarkdownRenderer::renderLatexMath(const QString& rawLatex, bool displayM
             escapedInner.chop(1);
             escapedInner += "&nbsp;";
         }
-        int idx = textSpans.size();
+        const int idx = textSpans.size();
         textSpans.append(escapedInner);
-        s.replace(m.capturedStart(), m.capturedLength(), QString("\x02TXT%1\x02").arg(idx));
+        const QString placeholder = QString("\x02TXT%1\x02").arg(idx);
+        s.replace(m.capturedStart(), j - m.capturedStart(), placeholder);
+        textSearchPos = m.capturedStart() + placeholder.length();
     }
 
     // 1b. Стрелки с надписями \xrightarrow[sub]{sup} и \xleftarrow[sub]{sup}
@@ -699,7 +1016,8 @@ QString MarkdownRenderer::formatInline(const QString& text) {
         while (true) {
             auto m = rx.match(work);
             if (!m.hasMatch()) break;
-            QString rendered = renderLatexMath(m.captured(1), displayMode);
+            const QString repairedInner = repairCorruptedLatexEscapes(m.captured(1), true);
+            QString rendered = renderLatexMath(repairedInner, displayMode);
             int idx = mathSpans.size();
             mathSpans.append(rendered);
             work.replace(m.capturedStart(), m.capturedLength(), QString("\x01MATH%1\x01").arg(idx));
@@ -721,7 +1039,7 @@ QString MarkdownRenderer::formatInline(const QString& text) {
         auto m = rxInlineMath.match(work, searchPos);
         if (!m.hasMatch()) break;
 
-        QString rawInner = m.captured(1);
+        QString rawInner = repairCorruptedLatexEscapes(m.captured(1), true);
         QString trimmedInner = rawInner.trimmed();
         bool hasLatexMarkers = rawInner.contains('\\') || rawInner.contains('^') ||
                                rawInner.contains('_') || rawInner.contains('{') ||
@@ -750,7 +1068,8 @@ QString MarkdownRenderer::formatInline(const QString& text) {
         searchPos = m.capturedStart() + placeholder.length();
     }
 
-    // 3. Обрабатываем HTML-сущности (&rarr; и др.) и одиночные LaTeX-стрелки без $...$
+    // 3. Восстанавливаем повреждённые голые LaTeX-команды, HTML-сущности (&rarr; и др.) и одиночные LaTeX-стрелки без $...$
+    work = repairCorruptedLatexEscapes(work, false);
     work = decodeCommonHtmlEntities(work);
     work = replaceBareLatexArrowsAndSymbols(work);
 

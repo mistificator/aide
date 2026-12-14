@@ -100,6 +100,8 @@ private:
     bool hasPendingFileSummariesForScope(const QString& subRel) const;
     QString buildSystemPromptForNode(const QString& subprojectRel) const;
     QString promptTemplate(const QString& actionKey) const;
+    QString fileSummaryPromptTemplate(const QString& filePath) const;
+    bool isTextLikeSummaryTarget(const QString& filePath) const;
 
     static QString makeProjectSummaryTaskKey(const QString& subprojectRel);
     static QString extractSubprojectRelFromTaskKey(const QString& taskFilePath);

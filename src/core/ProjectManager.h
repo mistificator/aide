@@ -62,6 +62,10 @@ public:
 
     const QStringList& allProjectFileRelPaths() const { return m_allProjectFiles; }
 
+    QStringList projectIgnoredDirs() const;
+    void setProjectIgnoredDirs(const QStringList& patterns);
+    QStringList effectiveIgnoredDirPatterns() const;
+
     bool createSubproject(const QString& dirPath);
     bool removeSubproject(const QString& dirPath);
     void reconcileProjectStructure(const ProgressCallback& progressCb = nullptr, bool fullDiskScan = false);
@@ -134,6 +138,7 @@ private:
         QString systemPrompt;
         QString summary;
         ProjectMode projectMode = ProjectMode::Code;
+        QStringList ignoredDirs;
         QString summaryLlm;
         bool summaryDirty = false;
         QDateTime updatedAt;

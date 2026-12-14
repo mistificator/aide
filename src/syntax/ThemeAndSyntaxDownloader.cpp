@@ -18,7 +18,7 @@ void ThemeAndSyntaxDownloader::ensureResourcesPresent() {
     generateBuiltInThemesOnDisk();
     QStringList missing;
     for (const auto& rule : ConfigManager::instance().fileTypeRules()) {
-        if (!rule.syntaxFile.isEmpty()) {
+        if (rule.enabled && !rule.syntaxFile.isEmpty()) {
             QString localPath = ConfigManager::instance().syntaxDirPath() + "/" + rule.syntaxFile;
             if (!QFile::exists(localPath)) missing.append(rule.syntaxFile);
         }
@@ -128,6 +128,8 @@ void ThemeAndSyntaxDownloader::registerDownloadedSyntaxMetadata(const QString& l
     rule.langId = langId;
     rule.displayName = meta.name;
     rule.syntaxFile = fileName;
+    rule.category = meta.section.trimmed().isEmpty() ? QStringLiteral("Other") : meta.section.trimmed();
+    rule.enabled = existedBefore ? existing.enabled : true;
 
     // Приоритет отдаём расширениям из официального KDE XML и встроенного справочника
     QStringList finalExts = meta.extensions;

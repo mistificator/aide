@@ -120,6 +120,8 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/syntax/LexicalHighlighter.cpp
     src/syntax/ThemeAndSyntaxDownloader.h
     src/syntax/ThemeAndSyntaxDownloader.cpp
+    src/editor/SafeTextEdit.h
+    src/editor/SafeTextEdit.cpp
     src/editor/CodeEditor.h
     src/editor/CodeEditor.cpp
     src/editor/EditorTabWidget.h
@@ -142,8 +144,13 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/agent/AgentContextBuilder.cpp
     src/agent/AgentSession.h
     src/agent/AgentSession.cpp
+    src/agent/AgentSessionStorage.cpp
+    src/agent/WorkspaceSearch.h
+    src/agent/WorkspaceSearch.cpp
     src/ui/AgentDock.h
     src/ui/AgentDock.cpp
+    src/ui/AgentSessionBrowserDialog.h
+    src/ui/AgentSessionBrowserDialog.cpp
     src/ui/AgentTaskWizard.h
     src/ui/AgentTaskWizard.cpp
     src/ui/GitReviewDialog.h

@@ -32,6 +32,7 @@ add_library(aide_test_support STATIC
     ${CMAKE_SOURCE_DIR}/src/syntax/ColorScheme.cpp
     ${CMAKE_SOURCE_DIR}/src/syntax/LexicalHighlighter.cpp
     ${CMAKE_SOURCE_DIR}/src/syntax/ThemeAndSyntaxDownloader.cpp
+    ${CMAKE_SOURCE_DIR}/src/editor/SafeTextEdit.cpp
     ${CMAKE_SOURCE_DIR}/src/editor/CodeEditor.cpp
     ${CMAKE_SOURCE_DIR}/src/editor/EditorTabWidget.cpp
     ${CMAKE_SOURCE_DIR}/src/ui/SkillSelectionComboBox.cpp
@@ -49,6 +50,8 @@ add_library(aide_test_support STATIC
     ${CMAKE_SOURCE_DIR}/src/agent/AgentTaskTemplates.cpp
     ${CMAKE_SOURCE_DIR}/src/agent/AgentContextBuilder.cpp
     ${CMAKE_SOURCE_DIR}/src/agent/AgentSession.cpp
+    ${CMAKE_SOURCE_DIR}/src/agent/AgentSessionStorage.cpp
+    ${CMAKE_SOURCE_DIR}/src/agent/WorkspaceSearch.cpp
 )
 target_include_directories(aide_test_support PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(aide_test_support PUBLIC Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
@@ -162,10 +165,19 @@ aide_add_qt_test(tst_syntax
 )
 target_link_libraries(tst_syntax PRIVATE aide_test_support)
 
+aide_add_qt_test(tst_editorpreferences
+    tst_editorpreferences.cpp
+    "${CMAKE_SOURCE_DIR}/src/ui/EditorPreferencesDialog.cpp"
+)
+target_link_libraries(tst_editorpreferences PRIVATE aide_test_support)
+
 aide_add_qt_test(tst_uihelpers
     tst_uihelpers.cpp
+    "${CMAKE_SOURCE_DIR}/src/core/ModelPresets.cpp"
     "${CMAKE_SOURCE_DIR}/src/ui/AppIcon.cpp"
     "${CMAKE_SOURCE_DIR}/src/ui/AgentDock.cpp"
+    "${CMAKE_SOURCE_DIR}/src/ui/AiPreferencesDialog.cpp"
+    "${CMAKE_SOURCE_DIR}/src/ui/AgentSessionBrowserDialog.cpp"
     "${CMAKE_SOURCE_DIR}/src/ui/PromptHistoryDock.cpp"
 )
 target_link_libraries(tst_uihelpers PRIVATE aide_test_support)

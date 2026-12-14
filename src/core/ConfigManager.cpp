@@ -73,6 +73,19 @@ QString ConfigManager::computePromptHash(const QString& promptText) {
     return QString::fromLatin1(QCryptographicHash::hash(norm, QCryptographicHash::Sha256).toHex());
 }
 
+QStringList ConfigManager::normalizeSkillNames(const QStringList& skills) {
+    QStringList normalized;
+    QSet<QString> seen;
+    for (const QString& raw : skills) {
+        const QString clean = raw.trimmed();
+        const QString key = clean.toLower();
+        if (key.isEmpty() || seen.contains(key)) continue;
+        seen.insert(key);
+        normalized.append(clean);
+    }
+    return normalized;
+}
+
 QVector<AiConnectionConfig> ConfigManager::defaultAiProfiles() {
     AiConnectionConfig ollamaLocal;
     ollamaLocal.profileName = "Ollama (Offline)";
@@ -121,8 +134,10 @@ AiBehaviorConfig ConfigManager::defaultAiBehavior() {
         ".*",
         "build",
         "build-*",
+        "_build",
         "cmake-build-*",
         "out",
+        "out-*",
         "dist",
         "bin",
         "obj",
@@ -132,8 +147,11 @@ AiBehaviorConfig ConfigManager::defaultAiBehavior() {
         ".venv",
         "vendor",
         "third_party",
+        "third-party",
         "3rdparty",
+        "3rd_party",
         "external",
+        "deps",
         "target",
         "Debug",
         "Release"
@@ -190,6 +208,10 @@ QJsonObject ConfigManager::defaultPromptTemplates() {
          "without any internal omissions or placeholders:"},
         {"FileSummary",
          "Analyze this source file and output a compact structured technical summary in Markdown format (use ### headings, bullet points, and `inline code`): 1) Purpose, 2) Exported classes/structs/functions with signatures, 3) Key dependencies."},
+        {"TextFileSummary",
+         "Analyze this text document and output a compact structured summary in Markdown format (use ### headings and bullet points): "
+         "1) Purpose and scope, 2) Main sections and key points in order, "
+         "3) Key terms, requirements, decisions, or references, 4) Open questions or action items (if any)."},
         {"ProjectSummary",
          "Synthesize a concise architectural summary of the entire project in Markdown format (use ### headings, bullet points, and `inline code`) based on the following individual file summaries:"},
         {"AgentExploreProject",
@@ -203,13 +225,15 @@ QJsonObject ConfigManager::defaultPromptTemplates() {
         {"AgentRefactorSafely",
          "Perform a behavior-preserving refactor within the stated scope. Avoid unrelated cleanup and public API changes unless explicitly required. Explain compatibility risks and leave build/test validation to the user."},
         {"AgentDocumentation",
-         "Create or improve documentation based on verified source. Use clear Markdown, correct file references, and avoid inventing behavior. In edit mode modify only existing files through approved patches."},
+         "Create or improve documentation based on verified source. Use clear Markdown, correct file references, and avoid inventing behavior. In edit mode use apply_patch for existing files and create_file only when a new document is needed."},
         {"AgentDraftTests",
          "Draft useful focused tests for the stated behavior, following frameworks already present in the project. Return complete test code and setup notes in the final answer; do not claim to create files or run tests."},
         {"AgentDocumentEdit",
-         "Work on the document as prose, not source code. Preserve facts, established terminology and authorial voice. In edit mode propose only focused changes to the existing document through diff approval."},
+         "Work on the document as prose, not source code. Preserve facts, established terminology and authorial voice. In edit mode make only focused changes to the existing document with apply_patch."},
         {"AgentSummaryCrawler",
-         "Search the entire project to gather all information relevant to the given topic. Summarize the findings into a structured overview, including references to the source files, and save the final result to the single specified output file."},
+         "Search the project within the stated scope to gather all information relevant to the given topic. "
+         "If the target file exists, inspect it first and update it through apply_patch; if it does not exist, synthesize the complete structured overview and use create_file. "
+         "Include project-relative source references and write only that single target file."},
         {"ExplainText",
          "Explain the meaning, structure, central ideas or events, and notable details of the following text clearly and concisely. "
          "Do not rewrite the source text; provide the explanation in Markdown:"},
@@ -305,6 +329,8 @@ void ConfigManager::setPromptHistory(const QVector<PromptHistoryItem>& items) {
     for (auto it : items) {
         it.text = it.text.trimmed();
         if (it.text.isEmpty()) continue;
+        it.advanced = it.advanced.trimmed();
+        it.selectedSkills = normalizeSkillNames(it.selectedSkills);
         it.sha256 = computePromptHash(it.text);
         if (seenHashes.contains(it.sha256)) continue;
         seenHashes.insert(it.sha256);
@@ -318,11 +344,33 @@ void ConfigManager::setPromptHistory(const QVector<PromptHistoryItem>& items) {
 }
 
 void ConfigManager::addPromptToHistory(const QString& promptText) {
-    QString clean = promptText.trimmed();
+    addPromptToHistory(promptText, PromptHistoryAdvancedFields{}, QStringList{}, false, false);
+}
+
+void ConfigManager::addPromptToHistory(const QString& promptText,
+                                       const PromptHistoryAdvancedFields& advanced,
+                                       bool overwriteWhenEmpty) {
+    addPromptToHistory(promptText, advanced, QStringList{}, overwriteWhenEmpty, false);
+}
+
+void ConfigManager::addPromptToHistoryWithSkills(const QString& promptText,
+                                                 const QStringList& selectedSkills,
+                                                 bool overwriteSkillsWhenEmpty) {
+    addPromptToHistory(promptText, PromptHistoryAdvancedFields{}, selectedSkills, false, overwriteSkillsWhenEmpty);
+}
+
+void ConfigManager::addPromptToHistory(const QString& promptText,
+                                       const PromptHistoryAdvancedFields& advanced,
+                                       const QStringList& selectedSkills,
+                                       bool overwriteAdvancedWhenEmpty,
+                                       bool overwriteSkillsWhenEmpty) {
+    const QString clean = promptText.trimmed();
     if (clean.isEmpty()) return;
 
-    QString hash = computePromptHash(clean);
-    QDateTime now = QDateTime::currentDateTimeUtc();
+    const PromptHistoryAdvancedFields cleanAdv = advanced.trimmed();
+    const QStringList cleanSkills = normalizeSkillNames(selectedSkills);
+    const QString hash = computePromptHash(clean);
+    const QDateTime now = QDateTime::currentDateTimeUtc();
 
     int existingIdx = -1;
     for (int i = 0; i < m_promptHistory.size(); ++i) {
@@ -341,6 +389,12 @@ void ConfigManager::addPromptToHistory(const QString& promptText) {
         PromptHistoryItem item = m_promptHistory.takeAt(existingIdx);
         item.text = clean;
         item.updatedAt = now;
+        if (!cleanAdv.isEmpty() || overwriteAdvancedWhenEmpty) {
+            item.advanced = cleanAdv;
+        }
+        if (!cleanSkills.isEmpty() || overwriteSkillsWhenEmpty) {
+            item.selectedSkills = cleanSkills;
+        }
         if (item.pinned) {
             m_promptHistory.prepend(item);
         } else {
@@ -356,6 +410,8 @@ void ConfigManager::addPromptToHistory(const QString& promptText) {
         item.sha256 = hash;
         item.pinned = false;
         item.updatedAt = now;
+        item.advanced = cleanAdv;
+        item.selectedSkills = cleanSkills;
         m_promptHistory.insert(firstUnpinnedIdx, item);
     }
 
@@ -376,12 +432,12 @@ void ConfigManager::setPromptHistoryLimit(int limit) {
 
 void ConfigManager::initDefaultFileTypes() {
     m_fileTypes = {
-        {"cpp",        "C++",        "cpp.xml",        {"cpp", "cxx", "cc", "hpp", "hxx", "hh", "h"}},
-        {"c",          "C",          "c.xml",          {"c"}},
-        {"python",     "Python",     "python.xml",     {"py", "pyw", "pyi"}},
-        {"bash",       "Bash",       "bash.xml",       {"sh", "bash", "zsh"}},
-        {"sql",        "SQL",        "sql.xml",        {"sql", "ddl", "dml"}},
-        {"javascript", "JavaScript", "javascript.xml", {"js", "mjs", "cjs", "jsx", "ts", "tsx"}}
+        {"cpp",        "C++",        "cpp.xml",        {"cpp", "cxx", "cc", "hpp", "hxx", "hh", "h"}, "Sources"},
+        {"c",          "C",          "c.xml",          {"c"}, "Sources"},
+        {"python",     "Python",     "python.xml",     {"py", "pyw", "pyi"}, "Scripts"},
+        {"bash",       "Bash",       "bash.xml",       {"sh", "bash", "zsh"}, "Scripts"},
+        {"sql",        "SQL",        "sql.xml",        {"sql", "ddl", "dml"}, "Database"},
+        {"javascript", "JavaScript", "javascript.xml", {"js", "mjs", "cjs", "jsx", "ts", "tsx"}, "Sources"}
     };
 }
 
@@ -446,6 +502,7 @@ void ConfigManager::loadConfig() {
         auto obj = QJsonDocument::fromJson(cfgFile.readAll()).object();
         m_activeTheme = obj["activeTheme"].toString("dracula");
         m_projectExplorerFilterSupported = obj["projectExplorerFilterSupported"].toBool(false);
+        m_fileTypeTreeViewEnabled = obj["fileTypeTreeViewEnabled"].toBool(true);
         m_lastProjectPath = obj["lastProjectPath"].toString();
         m_lastDialogDir = obj["lastDialogDir"].toString();
         m_lastCustomPrompt = obj["lastCustomPrompt"].toString();
@@ -497,10 +554,14 @@ void ConfigManager::loadConfig() {
         m_aiBehavior = defaultAiBehavior();
         if (obj.contains("aiBehavior") && obj["aiBehavior"].isObject()) {
             auto beh = obj["aiBehavior"].toObject();
+            const int agentModeVal = beh["agentExecutionMode"].toInt(
+                static_cast<int>(AgentExecutionMode::ConfirmEachChange));
+            m_aiBehavior.agentExecutionMode = static_cast<AgentExecutionMode>(qBound(0, agentModeVal, 1));
             int modeVal = beh["autoSummaryMode"].toInt(static_cast<int>(AutoSummaryMode::None));
             m_aiBehavior.autoSummaryMode = static_cast<AutoSummaryMode>(qBound(0, modeVal, 2));
             m_aiBehavior.includeDocumentSummaryInPrompt = beh["includeDocumentSummaryInPrompt"].toBool(true);
             m_aiBehavior.includeProjectSummaryInPrompt = beh["includeProjectSummaryInPrompt"].toBool(true);
+            m_aiBehavior.forceNoThinkInSystemPrompt = beh["forceNoThinkInSystemPrompt"].toBool(true);
             int projCtxVal = beh["projectCustomPromptContextMode"].toInt(
                 static_cast<int>(ProjectCustomPromptContextMode::ProjectSummaryOnly));
             m_aiBehavior.projectCustomPromptContextMode =
@@ -556,6 +617,21 @@ void ConfigManager::loadConfig() {
                 item.pinned = po["pinned"].toBool(false);
                 item.updatedAt = QDateTime::fromString(po["updatedAt"].toString(), Qt::ISODate);
                 if (!item.updatedAt.isValid()) item.updatedAt = QDateTime::currentDateTimeUtc();
+                if (po.contains("advanced") && po["advanced"].isObject()) {
+                    const QJsonObject advObj = po["advanced"].toObject();
+                    item.advanced.expectedResult = advObj["expectedResult"].toString().trimmed();
+                    item.advanced.actualResult = advObj["actualResult"].toString().trimmed();
+                    item.advanced.acceptanceCriteria = advObj["acceptanceCriteria"].toString().trimmed();
+                    item.advanced.constraints = advObj["constraints"].toString().trimmed();
+                }
+                if (po.contains("skills") && po["skills"].isArray()) {
+                    QStringList loadedSkills;
+                    for (const auto& sv : po["skills"].toArray()) {
+                        const QString s = sv.toString().trimmed();
+                        if (!s.isEmpty()) loadedSkills.append(s);
+                    }
+                    item.selectedSkills = normalizeSkillNames(loadedSkills);
+                }
                 m_promptHistory.append(item);
             }
             enforcePromptHistoryLimit();
@@ -576,6 +652,8 @@ void ConfigManager::loadConfig() {
                 r.langId = ro["langId"].toString();
                 r.displayName = ro["displayName"].toString(r.langId);
                 r.syntaxFile = ro["syntaxFile"].toString();
+                r.category = ro["category"].toString(QStringLiteral("Other"));
+                r.enabled = ro["enabled"].toBool(true);
                 for (const auto& ext : ro["extensions"].toArray())
                     r.extensions.append(ext.toString().toLower().trimmed());
                 if (!r.langId.isEmpty()) loadedRules.append(r);
@@ -763,8 +841,17 @@ void ConfigManager::repairFileTypeExtensions() {
                     r.displayName = meta.name;
                     modified = true;
                 }
+                if (!meta.section.trimmed().isEmpty() && r.category != meta.section.trimmed()) {
+                    r.category = meta.section.trimmed();
+                    modified = true;
+                }
                 resolvedExts = meta.extensions;
             }
+        }
+
+        if (r.category.trimmed().isEmpty()) {
+            r.category = QStringLiteral("Other");
+            modified = true;
         }
 
         if (resolvedExts.isEmpty()) {
@@ -802,9 +889,11 @@ void ConfigManager::saveConfig() {
 
     QJsonObject behaviorObj{
         {"responseLocale", m_aiBehavior.responseLocale},
+        {"agentExecutionMode", static_cast<int>(m_aiBehavior.agentExecutionMode)},
         {"autoSummaryMode", static_cast<int>(m_aiBehavior.autoSummaryMode)},
         {"includeDocumentSummaryInPrompt", m_aiBehavior.includeDocumentSummaryInPrompt},
         {"includeProjectSummaryInPrompt", m_aiBehavior.includeProjectSummaryInPrompt},
+        {"forceNoThinkInSystemPrompt", m_aiBehavior.forceNoThinkInSystemPrompt},
         {"summaryUseSyntaxExtensions", m_aiBehavior.summaryUseSyntaxExtensions},
         {"promptHistoryLimit", m_aiBehavior.promptHistoryLimit},
         {"projectCustomPromptContextMode", static_cast<int>(m_aiBehavior.projectCustomPromptContextMode)},
@@ -817,12 +906,30 @@ void ConfigManager::saveConfig() {
 
     QJsonArray historyArr;
     for (const auto& item : m_promptHistory) {
-        historyArr.append(QJsonObject{
+        QJsonObject entryObj{
             {"text", item.text},
             {"sha256", item.sha256},
             {"pinned", item.pinned},
             {"updatedAt", item.updatedAt.toString(Qt::ISODate)}
-        });
+        };
+        const PromptHistoryAdvancedFields adv = item.advanced.trimmed();
+        if (!adv.isEmpty()) {
+            QJsonObject advObj;
+            if (!adv.expectedResult.isEmpty()) advObj["expectedResult"] = adv.expectedResult;
+            if (!adv.actualResult.isEmpty()) advObj["actualResult"] = adv.actualResult;
+            if (!adv.acceptanceCriteria.isEmpty()) advObj["acceptanceCriteria"] = adv.acceptanceCriteria;
+            if (!adv.constraints.isEmpty()) advObj["constraints"] = adv.constraints;
+            entryObj["advanced"] = advObj;
+        }
+        const QStringList normSkills = normalizeSkillNames(item.selectedSkills);
+        if (!normSkills.isEmpty()) {
+            QJsonArray skillsArr;
+            for (const QString& skillName : normSkills) {
+                skillsArr.append(skillName);
+            }
+            entryObj["skills"] = skillsArr;
+        }
+        historyArr.append(entryObj);
     }
 
     QJsonArray recentArr;
@@ -836,13 +943,16 @@ void ConfigManager::saveConfig() {
             {"langId", r.langId},
             {"displayName", r.displayName},
             {"syntaxFile", r.syntaxFile},
-            {"extensions", exts}
+            {"extensions", exts},
+            {"category", r.category},
+            {"enabled", r.enabled}
         });
     }
 
     QJsonObject root{
         {"activeTheme", m_activeTheme},
         {"projectExplorerFilterSupported", m_projectExplorerFilterSupported},
+        {"fileTypeTreeViewEnabled", m_fileTypeTreeViewEnabled},
         {"lastProjectPath", m_lastProjectPath},
         {"lastDialogDir", m_lastDialogDir},
         {"recentProjects", recentArr},
@@ -914,6 +1024,8 @@ void ConfigManager::setActiveAiProfile(const QString& profileName) {
 
 void ConfigManager::setAiBehavior(const AiBehaviorConfig& behavior) {
     m_aiBehavior = behavior;
+    m_aiBehavior.agentExecutionMode = static_cast<AgentExecutionMode>(
+        qBound(0, static_cast<int>(m_aiBehavior.agentExecutionMode), 1));
     m_aiBehavior.promptHistoryLimit = qBound(5, m_aiBehavior.promptHistoryLimit, 1000);
     enforcePromptHistoryLimit();
     saveConfig();
@@ -939,7 +1051,13 @@ QStringList ConfigManager::extensionsFromLoadedSyntaxes() const {
     }
 
     QSet<QString> uniqueExts;
+    QSet<QString> disabledSyntaxFiles;
     for (const auto& r : m_fileTypes) {
+        if (!r.enabled) {
+            disabledSyntaxFiles.insert(r.syntaxFile.trimmed().toLower());
+            disabledSyntaxFiles.insert((r.langId + ".xml").toLower());
+            continue;
+        }
         for (const QString& e : r.extensions) {
             QString clean = e.trimmed().toLower();
             if (clean.startsWith("*.")) clean = clean.mid(2);
@@ -951,6 +1069,7 @@ QStringList ConfigManager::extensionsFromLoadedSyntaxes() const {
     QDir synDir(syntaxDirPath());
     const QStringList xmlFiles = synDir.entryList({"*.xml"}, QDir::Files);
     for (const QString& fn : xmlFiles) {
+        if (disabledSyntaxFiles.contains(fn.toLower())) continue;
         auto meta = LexicalHighlighter::inspectSyntaxXml(synDir.filePath(fn));
         if (meta.valid) {
             for (const QString& ext : meta.extensions) {
@@ -981,6 +1100,7 @@ QStringList ConfigManager::supportedProjectFileNameFilters() const {
     };
 
     for (const auto& r : m_fileTypes) {
+        if (!r.enabled) continue;
         for (const QString& ext : r.extensions) {
             addExt(ext);
         }
@@ -1145,6 +1265,12 @@ void ConfigManager::setSyntaxBaseUrl(const QString& url) {
     saveConfig();
 }
 
+void ConfigManager::setFileTypeTreeViewEnabled(bool enabled) {
+    if (m_fileTypeTreeViewEnabled == enabled) return;
+    m_fileTypeTreeViewEnabled = enabled;
+    saveConfig();
+}
+
 void ConfigManager::setFileTypeRules(const QVector<FileTypeRule>& rules) {
     m_fileTypes = rules;
     invalidateSyntaxExtensionsCache();
@@ -1172,7 +1298,7 @@ QString ConfigManager::languageIdForFile(const QString& filePath) const {
     QString ext = QFileInfo(filePath).suffix().toLower();
     if (ext.isEmpty()) return "cpp";
     for (const auto& r : m_fileTypes) {
-        if (r.extensions.contains(ext)) return r.langId;
+        if (r.enabled && r.extensions.contains(ext)) return r.langId;
     }
     return ext;
 }
@@ -1208,6 +1334,72 @@ QString ConfigManager::promptKeyForProjectMode(const QString& actionKey, Project
         {"ProjectSummary", "DocumentCollectionSummary"}
     };
     return documentKeys.value(actionKey, actionKey);
+}
+
+bool ConfigManager::isTextDocumentFile(const QString& filePath) {
+    const QString trimmed = filePath.trimmed();
+    if (trimmed.isEmpty()) return false;
+
+    const QFileInfo fi(trimmed);
+    const QString lowerName = fi.fileName().toLower();
+    const QString ext = fi.suffix().toLower();
+
+    // Исключения: build/config-скрипты с текстовым расширением
+    if (lowerName == QLatin1String("cmakelists.txt") ||
+        lowerName == QLatin1String("cmakecache.txt")) {
+        return false;
+    }
+
+    static const QSet<QString> kTextExtensions = {
+        QStringLiteral("txt"),       QStringLiteral("text"),
+        QStringLiteral("md"),        QStringLiteral("markdown"),
+        QStringLiteral("mdown"),     QStringLiteral("mkd"),
+        QStringLiteral("mkdn"),      QStringLiteral("mdx"),
+        QStringLiteral("rst"),       QStringLiteral("rest"),
+        QStringLiteral("adoc"),      QStringLiteral("asciidoc"),
+        QStringLiteral("asc"),       QStringLiteral("org"),
+        QStringLiteral("tex"),       QStringLiteral("latex"),
+        QStringLiteral("rtf"),       QStringLiteral("pod"),
+        QStringLiteral("man"),       QStringLiteral("wiki"),
+        QStringLiteral("mediawiki"), QStringLiteral("textile"),
+        QStringLiteral("creole"),    QStringLiteral("fountain"),
+        QStringLiteral("nfo"),       QStringLiteral("1st"),
+        QStringLiteral("log")
+    };
+    if (!ext.isEmpty()) {
+        return kTextExtensions.contains(ext);
+    }
+
+    static const QSet<QString> kExtensionlessDocNames = {
+        QStringLiteral("readme"),          QStringLiteral("changelog"),
+        QStringLiteral("changes"),         QStringLiteral("history"),
+        QStringLiteral("news"),            QStringLiteral("license"),
+        QStringLiteral("licence"),         QStringLiteral("copying"),
+        QStringLiteral("authors"),         QStringLiteral("contributors"),
+        QStringLiteral("contributing"),    QStringLiteral("notice"),
+        QStringLiteral("patents"),         QStringLiteral("todo"),
+        QStringLiteral("notes"),           QStringLiteral("install"),
+        QStringLiteral("building"),        QStringLiteral("security"),
+        QStringLiteral("code_of_conduct"), QStringLiteral("maintainers"),
+        QStringLiteral("acknowledgments"), QStringLiteral("acknowledgements"),
+        QStringLiteral("credits"),         QStringLiteral("faq"),
+        QStringLiteral("roadmap"),         QStringLiteral("release_notes")
+    };
+    return kExtensionlessDocNames.contains(lowerName);
+}
+
+QString ConfigManager::fileSummaryPromptKey(const QString& filePath, ProjectMode projectMode) {
+    if (projectMode == ProjectMode::Documents) {
+        return QStringLiteral("DocumentSummary");
+    }
+    if (isTextDocumentFile(filePath)) {
+        return QStringLiteral("TextFileSummary");
+    }
+    return QStringLiteral("FileSummary");
+}
+
+QString ConfigManager::fileSummaryPromptTemplate(const QString& filePath, ProjectMode projectMode) const {
+    return promptTemplate(fileSummaryPromptKey(filePath, projectMode));
 }
 
 QString ConfigManager::promptTemplate(const QString& actionKey, ProjectMode projectMode) const {

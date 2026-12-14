@@ -1,6 +1,6 @@
 // src/editor/CodeEditor.h
 #pragma once
-#include <QPlainTextEdit>
+#include "SafeTextEdit.h"
 #include <QTextCursor>
 #include <QVector>
 #include "../syntax/ColorScheme.h"
@@ -14,13 +14,14 @@ class LexicalHighlighter;
 
 enum class AiEditAction {
     ExplainCode, RefactorCode, FindBugs, OptimizePerformance,
-    AddDocumentation, GenerateUnitTests, CompleteCode, CustomPrompt
+    AddDocumentation, GenerateUnitTests, CompleteCode, CustomPrompt,
+    CustomPromptToWindow
 };
 
 QString aiEditActionKey(AiEditAction action);
 QString aiEditActionLabel(AiEditAction action, ProjectMode projectMode);
 
-class CodeEditor : public QPlainTextEdit {
+class CodeEditor : public SafePlainTextEdit {
     Q_OBJECT
 public:
     explicit CodeEditor(QWidget* parent = nullptr);
@@ -42,9 +43,11 @@ public:
     void setProjectMode(ProjectMode mode) { m_projectMode = mode; }
     ProjectMode projectMode() const { return m_projectMode; }
     void setAvailableSkills(const QVector<SkillDefinition>& skills) { m_availableSkills = skills; }
+    const QVector<SkillDefinition>& availableSkills() const { return m_availableSkills; }
 
     void triggerAiAction(AiEditAction action);
-    void triggerCustomPromptWithText(const QString& initialPromptText);
+    void triggerCustomPromptWithText(const QString& initialPromptText,
+                                     const QStringList& initialSelectedSkills = {});
     void triggerContinueAiGeneration();
     void triggerFollowUpAiPrompt();
 
@@ -95,6 +98,7 @@ private:
     ColorScheme m_scheme;
     ProjectMode m_projectMode = ProjectMode::Code;
     QVector<SkillDefinition> m_availableSkills;
+    bool m_customPromptOutputToWindow = false;
 
     QWidget* m_busyBanner = nullptr;
     QLabel* m_busyLabel = nullptr;

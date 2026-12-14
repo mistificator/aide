@@ -37,6 +37,10 @@ public:
     void setProjectRootPath(const QString& rootPath);
     const QVector<SkillDefinition>& skills() const { return m_skills; }
     QString buildContext(const QStringList& selectedSkillNames) const;
+    QStringList missingSkillNames(const QStringList& selectedSkillNames) const;
+    static QStringList missingSkillNames(const QVector<SkillDefinition>& availableSkills,
+                                         const QStringList& selectedSkillNames);
+    static QString formatMissingSkillsWarning(const QStringList& missingSkills);
 
 public slots:
     void refresh();

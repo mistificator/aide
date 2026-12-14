@@ -12,6 +12,7 @@ private slots:
     void catalogHasUniqueKnownTemplates();
     void readOnlyGoalPreservesTaskContract();
     void editGoalEnforcesDiffAndFileLimit();
+    void autonomousEditGoalSkipsDiffApproval();
     void unknownTemplateFallsBackToExplore();
     void customWorkflowComesFromPreferences();
 
@@ -62,6 +63,9 @@ void TestTaskTemplates::readOnlyGoalPreservesTaskContract() {
 }
 
 void TestTaskTemplates::editGoalEnforcesDiffAndFileLimit() {
+    AiBehaviorConfig behavior = ConfigManager::instance().aiBehavior();
+    behavior.agentExecutionMode = AgentExecutionMode::ConfirmEachChange;
+    ConfigManager::instance().setAiBehavior(behavior);
     AgentTaskRequest request;
     request.taskType = QStringLiteral("feature");
     request.goal = QStringLiteral("Add a focused action");
@@ -69,9 +73,25 @@ void TestTaskTemplates::editGoalEnforcesDiffAndFileLimit() {
     request.maxChangedFiles = 2;
     const QString goal = AgentTaskTemplates::buildGoal(request);
     QVERIFY(goal.contains(QStringLiteral("at most 2 unique file(s)")));
-    QVERIFY(goal.contains(QStringLiteral("individually approved unsaved-buffer diffs")));
+    QVERIFY(goal.contains(QStringLiteral("individually approved unsaved-buffer diff")));
     QVERIFY(goal.contains(QStringLiteral("Do not save files to disk")));
     QVERIFY(!goal.contains(QStringLiteral("Do not use apply_patch")));
+}
+
+void TestTaskTemplates::autonomousEditGoalSkipsDiffApproval() {
+    AiBehaviorConfig behavior = ConfigManager::instance().aiBehavior();
+    behavior.agentExecutionMode = AgentExecutionMode::RunToCompletion;
+    ConfigManager::instance().setAiBehavior(behavior);
+    AgentTaskRequest request;
+    request.taskType = QStringLiteral("feature");
+    request.goal = QStringLiteral("Add a focused action");
+    request.accessMode = AgentTaskAccessMode::EditWithDiffApproval;
+    request.maxChangedFiles = 2;
+    const QString goal = AgentTaskTemplates::buildGoal(request);
+    QVERIFY(goal.contains(QStringLiteral("Run-to-completion mode applies changes automatically")));
+    QVERIFY(!goal.contains(QStringLiteral("individually approved unsaved-buffer diff")));
+    behavior.agentExecutionMode = AgentExecutionMode::ConfirmEachChange;
+    ConfigManager::instance().setAiBehavior(behavior);
 }
 
 void TestTaskTemplates::unknownTemplateFallsBackToExplore() {

@@ -15,6 +15,7 @@ private slots:
     void skipsSensitiveUntrackedContents();
     void rejectsInvalidRevisionRanges();
     void defaultRangeUsesFirstParentAndHandlesEmptyRepository();
+    void findsNestedRepositoriesAndSubmodules();
 
 private:
     static QString gitPath;
@@ -213,6 +214,59 @@ void TestGitRepository::defaultRangeUsesFirstParentAndHandlesEmptyRepository() {
     QCOMPARE(mergeRange.baseCommit, head.parentHash);
     QCOMPARE(mergeRange.targetCommit, head.hash);
     QVERIFY(!GitRepository::defaultReviewRange(false, {}).valid);
+}
+
+void TestGitRepository::findsNestedRepositoriesAndSubmodules() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString root = temp.path();
+    QVERIFY(GitRepository::findNestedRepositories(root).isEmpty());
+
+    // Nested repositories at different depths.
+    const QString sub = QDir(root).filePath(QStringLiteral("sub"));
+    QVERIFY(QDir().mkpath(sub));
+    QVERIFY(initializeRepository(sub));
+    const QString deeper = QDir(root).filePath(QStringLiteral("parent/child"));
+    QVERIFY(QDir().mkpath(deeper));
+    QVERIFY(initializeRepository(deeper));
+
+    // A submodule-style entry: ".git" is a file pointing at a git directory.
+    QTemporaryDir external;
+    QVERIFY(external.isValid());
+    QVERIFY(initializeRepository(external.path()));
+    const QString submodule = QDir(root).filePath(QStringLiteral("mod"));
+    QVERIFY(QDir().mkpath(submodule));
+    QVERIFY(writeFile(submodule, QStringLiteral(".git"),
+                      QByteArray("gitdir: ") +
+                          QDir::cleanPath(QDir(external.path()).filePath(QStringLiteral(".git"))).toUtf8() +
+                          '\n'));
+
+    const QVector<QString> repos = GitRepository::findNestedRepositories(root);
+    QVERIFY(repos.size() >= 3);
+    QVERIFY(repos.contains(QDir::cleanPath(sub)));
+    QVERIFY(repos.contains(QDir::cleanPath(deeper)));
+    QVERIFY(repos.contains(QDir::cleanPath(submodule)));
+    QVERIFY(repos.indexOf(QDir::cleanPath(sub)) < repos.indexOf(QDir::cleanPath(deeper)));
+
+    // The submodule directory is a valid repository discoverable through its ".git" file.
+    GitRepository submoduleRepo(submodule, gitPath);
+    QString error;
+    QVERIFY2(submoduleRepo.discover(&error), qPrintable(error));
+    QCOMPARE(QDir::cleanPath(submoduleRepo.repositoryRootPath()), QDir::cleanPath(submodule));
+
+    // Repositories deeper than the default depth limit are skipped unless the limit is raised.
+    QString deepPath = root;
+    for (int i = 0; i < 10; ++i) {
+        deepPath = QDir(deepPath).filePath(QStringLiteral("d%1").arg(i));
+    }
+    QVERIFY(QDir().mkpath(QDir(deepPath).filePath(QStringLiteral(".git"))));
+    QVERIFY(!GitRepository::findNestedRepositories(root).contains(QDir::cleanPath(deepPath)));
+    QVERIFY(GitRepository::findNestedRepositories(root, 12).contains(QDir::cleanPath(deepPath)));
+
+    // The root itself is reported first when it is a repository root.
+    QVERIFY(initializeRepository(root));
+    const QVector<QString> withRoot = GitRepository::findNestedRepositories(root);
+    QCOMPARE(withRoot.first(), QDir::cleanPath(root));
 }
 
 QTEST_GUILESS_MAIN(TestGitRepository)
