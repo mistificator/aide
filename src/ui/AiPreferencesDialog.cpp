@@ -2,6 +2,7 @@
 #include "AiPreferencesDialog.h"
 #include "../ai/AiProvider.h"
 #include "../core/ModelPresets.h"
+#include "../syntax/ColorScheme.h"
 #include <QTabWidget>
 #include <QFormLayout>
 #include <QVBoxLayout>
@@ -936,23 +937,14 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
 
     auto* procCtrlRow = new QHBoxLayout();
     m_startLocalExecBtn = new QPushButton("Start", m_localExecGroup);
-    m_startLocalExecBtn->setStyleSheet(
-        "QPushButton { background-color: #50fa7b; color: #191a24; font-weight: bold; border-radius: 4px; padding: 4px 12px; }"
-        "QPushButton:hover { background-color: #69ff94; }"
-        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_startLocalExecBtn, SemanticColor::Success, 4, 12);
 
     m_stopLocalExecBtn = new QPushButton("Stop", m_localExecGroup);
-    m_stopLocalExecBtn->setStyleSheet(
-        "QPushButton { background-color: #ff5555; color: #ffffff; font-weight: bold; border-radius: 4px; padding: 4px 12px; }"
-        "QPushButton:hover { background-color: #ff6e6e; }"
-        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_stopLocalExecBtn, SemanticColor::Error, 4, 12);
 
     m_restartLocalExecBtn = new QPushButton("Restart", m_localExecGroup);
     m_restartLocalExecBtn->setToolTip("Restart local executable (use when command-line parameters or executable path changed)");
-    m_restartLocalExecBtn->setStyleSheet(
-        "QPushButton { background-color: #ffb86c; color: #191a24; font-weight: bold; border-radius: 4px; padding: 4px 12px; }"
-        "QPushButton:hover { background-color: #ffc98a; }"
-        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_restartLocalExecBtn, SemanticColor::Warning, 4, 12);
 
     m_localExecStatusLabel = new QLabel("Status: Not running", m_localExecGroup);
     m_localExecStatusLabel->setWordWrap(true);
@@ -970,8 +962,8 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     m_localExecProgressBar->setRange(0, 0);
     m_localExecProgressBar->setTextVisible(false);
     m_localExecProgressBar->setStyleSheet(
-        "QProgressBar { border: 1px solid #44475a; border-radius: 4px; background: #191a22; }"
-        "QProgressBar::chunk { background-color: #bd93f9; border-radius: 3px; }");
+        "QProgressBar { border: 1px solid palette(mid); border-radius: 4px; background: palette(base); }"
+        "QProgressBar::chunk { background-color: palette(highlight); border-radius: 3px; }");
     m_localExecProgressBar->hide();
     localExecLay->addWidget(m_localExecProgressBar);
 
@@ -1281,7 +1273,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     promptsGroupLay->addLayout(actionRow);
 
     m_promptHintLabel = new QLabel(promptsGroup);
-    m_promptHintLabel->setStyleSheet("color: #888899; font-size: 11px;");
+    m_promptHintLabel->setStyleSheet("color: palette(placeholder-text); font-size: 11px;");
     m_promptHintLabel->setWordWrap(true);
     promptsGroupLay->addWidget(m_promptHintLabel);
 
@@ -1410,19 +1402,19 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
             if (localAlive) {
                 if (m_autoFetchRetriesLeft > 0) {
                     --m_autoFetchRetriesLeft;
-                    m_statusLabel->setStyleSheet("color: #f1fa8c;");
+                    m_statusLabel->setStyleSheet("color: palette(link-visited);");
                     m_statusLabel->setText(
                         QString("Local process is running — waiting for HTTP port to become ready (retries left: %1)...")
                             .arg(m_autoFetchRetriesLeft));
                     m_autoFetchRetryTimer.start(2000);
                     return;
                 }
-                m_statusLabel->setStyleSheet("color: #f1fa8c;");
+                m_statusLabel->setStyleSheet("color: palette(link-visited);");
                 m_statusLabel->setText("Local process is running, but HTTP port did not respond yet. Click 'Test / Fetch Models' to retry.");
                 return;
             }
             m_autoFetchRetriesLeft = 0;
-            m_statusLabel->setStyleSheet("color: #ff5555;");
+            m_statusLabel->setStyleSheet("color: palette(bright-text);");
             m_statusLabel->setText("No models returned or connection failed.");
             return;
         }
@@ -1454,7 +1446,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
         m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(resultConfig()));
         saveUiIntoCurrentProfile();
 
-        m_statusLabel->setStyleSheet("color: #50fa7b;");
+        m_statusLabel->setStyleSheet("color: palette(link);");
         m_statusLabel->setText(QString("Connected! Found %1 model(s). Active model: %2")
                                    .arg(models.size())
                                    .arg(selectedModel.isEmpty() ? QStringLiteral("(none)") : selectedModel));
@@ -1473,7 +1465,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
                 const AiConnectionConfig cfg = resultConfig();
                 m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
                 saveUiIntoCurrentProfile();
-                m_statusLabel->setStyleSheet("color: #50fa7b;");
+                m_statusLabel->setStyleSheet("color: palette(link);");
                 m_statusLabel->setText(QStringLiteral("Connected! Model: %1 | Context window detected via API: %2 tokens.")
                                            .arg(modelName)
                                            .arg(m_ctxWindowSpin->value()));
@@ -1493,7 +1485,7 @@ void AiPreferencesDialog::triggerFetchModels(bool allowLocalRetries) {
     const AiConnectionConfig cfg = resultConfig();
     if (cfg.endpointUrl.trimmed().isEmpty()) {
         m_fetchBtn->setEnabled(true);
-        m_statusLabel->setStyleSheet("color: #ff5555;");
+        m_statusLabel->setStyleSheet("color: palette(bright-text);");
         m_statusLabel->setText("Endpoint URL is empty.");
         return;
     }
@@ -1509,7 +1501,7 @@ void AiPreferencesDialog::triggerFetchModels(bool allowLocalRetries) {
     }
 
     m_fetchBtn->setEnabled(false);
-    m_statusLabel->setStyleSheet("color: #f1fa8c;");
+    m_statusLabel->setStyleSheet("color: palette(link-visited);");
     m_statusLabel->setText(localAlive ? "Connecting to local LLM endpoint..." : "Connecting to endpoint...");
     m_modelsRequestId = m_provider->fetchAvailableModels(cfg);
 }
@@ -1678,7 +1670,7 @@ void AiPreferencesDialog::onStartLocalExecClicked() {
     m_autoFetchRetryTimer.stop();
     m_autoFetchRetriesLeft = 60;
     m_waitingForLocalStartFetch = true;
-    m_statusLabel->setStyleSheet("color: #f1fa8c;");
+    m_statusLabel->setStyleSheet("color: palette(link-visited);");
     m_statusLabel->setText("Starting local LLM process — will automatically fetch models once port opens...");
     procMgr.startProcess(execPath, cliArgs);
 }
@@ -1703,7 +1695,7 @@ void AiPreferencesDialog::onRestartLocalExecClicked() {
     m_autoFetchRetryTimer.stop();
     m_autoFetchRetriesLeft = 60;
     m_waitingForLocalStartFetch = true;
-    m_statusLabel->setStyleSheet("color: #f1fa8c;");
+    m_statusLabel->setStyleSheet("color: palette(link-visited);");
     m_statusLabel->setText("Restarting local LLM process — will automatically fetch models once port opens...");
     LocalLlmProcessManager::instance().restartProcess(execPath, cliArgs);
 }
@@ -1722,7 +1714,7 @@ void AiPreferencesDialog::onLocalProcessStateChanged() {
         m_waitingForLocalStartFetch = false;
         if (running) {
             m_autoFetchRetriesLeft = 60;
-            m_statusLabel->setStyleSheet("color: #f1fa8c;");
+            m_statusLabel->setStyleSheet("color: palette(link-visited);");
             m_statusLabel->setText("Local process started — waiting for HTTP port to fetch models...");
             m_autoFetchRetryTimer.start(700);
         } else {
@@ -1745,7 +1737,7 @@ void AiPreferencesDialog::updateLocalExecProcessUi() {
         m_startLocalExecBtn->setEnabled(false);
         m_stopLocalExecBtn->setEnabled(false);
         m_restartLocalExecBtn->setEnabled(false);
-        m_localExecStatusLabel->setStyleSheet("color: #bd93f9; font-weight: bold;");
+        m_localExecStatusLabel->setStyleSheet("color: palette(link); font-weight: bold;");
 
         if (tState == LocalLlmProcessManager::TransitionState::Starting) {
             m_localExecStatusLabel->setText("Starting local LLM executable...");
@@ -1777,7 +1769,7 @@ void AiPreferencesDialog::updateLocalExecProcessUi() {
 
     if (otherManagedRunning) {
         m_restartLocalExecBtn->setText("Restart (Switch Executable)");
-        m_localExecStatusLabel->setStyleSheet("color: #ffb86c; font-weight: bold;");
+        m_localExecStatusLabel->setStyleSheet("color: palette(link-visited); font-weight: bold;");
         m_localExecStatusLabel->setText(
             QString("Another local LLM process is running (PID: %1): %2\n"
                     "Click 'Stop' to stop it or 'Restart' to switch to the selected executable.")
@@ -1786,31 +1778,31 @@ void AiPreferencesDialog::updateLocalExecProcessUi() {
     } else if (running) {
         if (configChanged) {
             m_restartLocalExecBtn->setText("Restart (Apply Changes)");
-            m_localExecStatusLabel->setStyleSheet("color: #ffb86c; font-weight: bold;");
+            m_localExecStatusLabel->setStyleSheet("color: palette(link-visited); font-weight: bold;");
             m_localExecStatusLabel->setText(
                 QString("Running (PID: %1) — Executable or CLI args modified. Click 'Restart' to apply.")
                     .arg(pid));
         } else if (isExternal) {
             m_restartLocalExecBtn->setText("Restart");
-            m_localExecStatusLabel->setStyleSheet("color: #8be9fd; font-weight: bold;");
+            m_localExecStatusLabel->setStyleSheet("color: palette(link); font-weight: bold;");
             m_localExecStatusLabel->setText(
                 QString("Already running in OS (PID: %1). Click 'Restart' to relaunch with current CLI args.")
                     .arg(pid));
         } else {
             m_restartLocalExecBtn->setText("Restart");
-            m_localExecStatusLabel->setStyleSheet("color: #50fa7b; font-weight: bold;");
+            m_localExecStatusLabel->setStyleSheet("color: palette(link); font-weight: bold;");
             m_localExecStatusLabel->setText(QString("Running (PID: %1)").arg(pid));
         }
     } else {
         m_restartLocalExecBtn->setText("Restart");
         if (execPath.isEmpty()) {
-            m_localExecStatusLabel->setStyleSheet("color: #888899;");
+            m_localExecStatusLabel->setStyleSheet("color: palette(placeholder-text);");
             m_localExecStatusLabel->setText("Status: Stopped (select an executable file)");
         } else if (!execExists) {
-            m_localExecStatusLabel->setStyleSheet("color: #ff5555; font-weight: bold;");
+            m_localExecStatusLabel->setStyleSheet("color: palette(bright-text); font-weight: bold;");
             m_localExecStatusLabel->setText("Status: Executable file not found on disk");
         } else {
-            m_localExecStatusLabel->setStyleSheet("color: #888899;");
+            m_localExecStatusLabel->setStyleSheet("color: palette(placeholder-text);");
             m_localExecStatusLabel->setText("Status: Stopped (Ready to start)");
         }
     }
@@ -1946,7 +1938,7 @@ void AiPreferencesDialog::onApplyModelPresetClicked() {
     m_updatingProfileUi = false;
     m_contextWindowSource = cfg.contextWindowSource;
     m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
-    m_statusLabel->setStyleSheet("color: #8be9fd;");
+    m_statusLabel->setStyleSheet("color: palette(link);");
     m_statusLabel->setText(QStringLiteral("Applied %1. Use Test / Fetch Models to query context metadata.")
                                .arg(preset.displayName));
 }

@@ -226,4 +226,5 @@ private:
     quint64 m_llmProbeRequestId = 0;
     bool m_updatingProfileCombos = false;
     bool m_gitRepositoryAvailable = false;
+    quint64 m_gitAvailabilityGeneration = 0;
 };

@@ -2,6 +2,7 @@
 #include "AiTaskQueue.h"
 #include "AiProvider.h"
 #include "ContextBroker.h"
+#include "../core/PathUtils.h"
 #include <QUuid>
 #include <QTimer>
 #include <QHash>
@@ -135,16 +136,16 @@ void AiTaskQueue::emitStatus() {
 
 bool AiTaskQueue::hasPendingOrActiveTask(TaskTargetType targetType, const QString& filePath) const {
     if (m_isProcessing && m_currentTask.targetType == targetType &&
-        m_currentTask.filePath.compare(filePath, Qt::CaseInsensitive) == 0) {
+        PathUtils::equal(m_currentTask.filePath, filePath)) {
         return true;
     }
     for (const auto& t : m_highQueue) {
-        if (t.targetType == targetType && t.filePath.compare(filePath, Qt::CaseInsensitive) == 0) {
+        if (t.targetType == targetType && PathUtils::equal(t.filePath, filePath)) {
             return true;
         }
     }
     for (const auto& t : m_lowQueue) {
-        if (t.targetType == targetType && t.filePath.compare(filePath, Qt::CaseInsensitive) == 0) {
+        if (t.targetType == targetType && PathUtils::equal(t.filePath, filePath)) {
             return true;
         }
     }
@@ -169,7 +170,7 @@ QString AiTaskQueue::enqueueTask(const AiTask& inputTask) {
     } else {
         for (auto& existing : m_lowQueue) {
             if (existing.targetType == task.targetType &&
-                existing.filePath.compare(task.filePath, Qt::CaseInsensitive) == 0) {
+                PathUtils::equal(existing.filePath, task.filePath)) {
                 existing.fileSha256 = task.fileSha256;
                 existing.llmModel = task.llmModel;
                 existing.maxOutputTokens = task.maxOutputTokens;
@@ -202,7 +203,7 @@ void AiTaskQueue::enqueueTasksBatch(const QVector<AiTask>& inputTasks) {
     lowQueueIndexByKey.reserve(m_lowQueue.size() + inputTasks.size());
     for (int i = 0; i < m_lowQueue.size(); ++i) {
         const QString key = QString::number(static_cast<int>(m_lowQueue[i].targetType))
-        + QLatin1Char(':') + m_lowQueue[i].filePath.toLower();
+        + QLatin1Char(':') + PathUtils::normalizedKey(m_lowQueue[i].filePath);
         lowQueueIndexByKey.insert(key, i);
     }
 
@@ -218,7 +219,7 @@ void AiTaskQueue::enqueueTasksBatch(const QVector<AiTask>& inputTasks) {
             insertForegroundTask(task);
         } else {
             const QString key = QString::number(static_cast<int>(task.targetType))
-            + QLatin1Char(':') + task.filePath.toLower();
+            + QLatin1Char(':') + PathUtils::normalizedKey(task.filePath);
             auto it = lowQueueIndexByKey.find(key);
             if (it != lowQueueIndexByKey.end()) {
                 AiTask& existing = m_lowQueue[it.value()];
@@ -500,10 +501,25 @@ void AiTaskQueue::processNext() {
     if (m_currentTask.targetEditor) {
         m_currentTask.targetEditor->setAiBusy(true, "Generating...");
         if (m_currentTask.targetType == TaskTargetType::ModifyEditorCode) {
+            bool streamReady = true;
             if (m_currentTask.appendToPreviousOutput) {
                 m_currentTask.targetEditor->beginAiStreamContinueEdit();
             } else {
-                m_currentTask.targetEditor->beginAiStreamEdit();
+                streamReady = m_currentTask.targetEditor->beginAiStreamEdit(
+                    m_currentTask.editorSelectionStart,
+                    m_currentTask.editorSelectionEnd,
+                    m_currentTask.editorDocumentRevision);
+            }
+            if (!streamReady) {
+                AiTask failed = m_currentTask;
+                const QString error = failed.targetEditor->lastError();
+                m_isProcessing = false;
+                failed.targetEditor->setAiBusy(false);
+                emit taskFailed(failed, error);
+                finalizeBatchTimerIfIdle();
+                emitStatus();
+                QTimer::singleShot(0, this, &AiTaskQueue::processNext);
+                return;
             }
         }
     }
@@ -536,6 +552,9 @@ void AiTaskQueue::processNext() {
 
 void AiTaskQueue::onProviderChunk(const QString& taskId, const QString& chunk) {
     if (!m_isProcessing || m_currentTask.taskId != taskId) return;
+    if (m_currentTask.targetEditor && m_currentTask.targetType == TaskTargetType::ModifyEditorCode) {
+        m_currentTask.targetEditor->appendAiStreamChunk(chunk);
+    }
     emit taskStreamChunk(m_currentTask, chunk);
 }
 

@@ -213,6 +213,8 @@ public:
     // Темы, пути и геометрия окна
     QString activeTheme() const { return m_activeTheme; }
     void setActiveTheme(const QString& themeName);
+    bool colorCodedButtons() const { return m_colorCodedButtons; }
+    void setColorCodedButtons(bool enabled);
 
     QString lastProjectPath() const { return m_lastProjectPath; }
     void setLastProjectPath(const QString& path);
@@ -260,6 +262,7 @@ signals:
     void promptsChanged();
     void promptHistoryChanged();
     void themeChanged(const QString& themeName);
+    void colorCodedButtonsChanged(bool enabled);
     void fileTypesChanged();
     void recentProjectsChanged();
     void projectExplorerFilterChanged(bool filterOnlySupported);
@@ -279,6 +282,7 @@ private:
     QVector<PromptHistoryItem> m_promptHistory;
 
     QString m_activeTheme = "dracula";
+    bool m_colorCodedButtons = true;
     QString m_lastProjectPath;
     QString m_lastDialogDir;
     QStringList m_recentProjects;

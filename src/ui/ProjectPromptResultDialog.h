@@ -81,6 +81,7 @@ signals:
     void openContentInEditorRequested(const QString& suggestedPath, const QString& code, const QString& langId);
     void replaceFileInEditorRequested(const QString& existingFilePath, const QString& newCode, const QString& langId);
     void fileSavedToDisk(const QString& filePath);
+    void filesAboutToBeSaved(const QStringList& filePaths, bool* proceed);
 
 private slots:
     void onStreamRenderTick();
@@ -100,6 +101,9 @@ private slots:
     void onDiffSnippetWithProjectFile();
     void onSaveAllDetectedFiles();
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
 private:
     void buildUi(const QString& promptTitle);
     void refreshProjectFilesIndex();
@@ -107,6 +111,8 @@ private:
     void renderMarkdownView(bool scrollToBottom = false);
     void parseCodeSnippetsFromMarkdown();
     void updateAgentFollowUpButtonState();
+    void setStatusText(const QString& text);
+    void updateStatusElision();
 
     static QVector<ExtractedCodeSnippet> extractSnippets(const QString& markdown);
     static QString detectFilePathFromLine(const QString& line);
@@ -135,6 +141,7 @@ private:
 
     QWidget* m_topBarWidget = nullptr;
     QLabel* m_statusLabel = nullptr;
+    QString m_statusText;
     QPushButton* m_cancelBtn = nullptr;
     QPushButton* m_continueGenBtn = nullptr;
     QPushButton* m_newAgentTaskBtn = nullptr;

@@ -442,8 +442,8 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     m_missingSkillsWarningLabel->setObjectName(QStringLiteral("missingSkillsWarningLabel"));
     m_missingSkillsWarningLabel->setWordWrap(true);
     m_missingSkillsWarningLabel->setStyleSheet(
-        QStringLiteral("QLabel { color: #ffb86c; background-color: rgba(255, 184, 108, 28); "
-                       "border: 1px solid #ffb86c; border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
+        QStringLiteral("QLabel { color: palette(link-visited); background-color: palette(alternate-base); "
+                       "border: 1px solid palette(link-visited); border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
     m_missingSkillsWarningLabel->setVisible(false);
     skillsFieldLay->addWidget(m_skillCombo);
     skillsFieldLay->addWidget(m_missingSkillsWarningLabel);
@@ -701,19 +701,19 @@ void AgentTaskWizard::updateTargetFileStatus() {
                  : QStringLiteral("New file: %1 does not exist yet. Run-to-completion mode will open it in an unsaved editor tab without a diff prompt; nothing is written to disk automatically."))
                 .arg(normalizedTarget));
         m_targetFileStatusLabel->setStyleSheet(
-            QStringLiteral("QLabel { color: #ffb86c; background-color: rgba(255, 184, 108, 24); "
-                           "border: 1px solid #ffb86c; border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
+            QStringLiteral("QLabel { color: palette(link-visited); background-color: palette(alternate-base); "
+                           "border: 1px solid palette(link-visited); border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
         m_targetFileEdit->setStyleSheet(
-            QStringLiteral("QLineEdit { border: 1px solid #ffb86c; background-color: rgba(255, 184, 108, 18); }"));
+            QStringLiteral("QLineEdit { border: 1px solid palette(link-visited); background-color: palette(base); }"));
     } else {
         m_targetFileStatusLabel->setText(
             QStringLiteral("Cannot create %1: its parent directory must already exist and symbolic links must be allowed.")
                 .arg(normalizedTarget));
         m_targetFileStatusLabel->setStyleSheet(
-            QStringLiteral("QLabel { color: #ff7777; background-color: rgba(255, 85, 85, 24); "
-                           "border: 1px solid #ff5555; border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
+            QStringLiteral("QLabel { color: palette(bright-text); background-color: palette(alternate-base); "
+                           "border: 1px solid palette(bright-text); border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
         m_targetFileEdit->setStyleSheet(
-            QStringLiteral("QLineEdit { border: 1px solid #ff5555; background-color: rgba(255, 85, 85, 18); }"));
+            QStringLiteral("QLineEdit { border: 1px solid palette(bright-text); background-color: palette(base); }"));
     }
     m_targetFileStatusLabel->setVisible(true);
 }

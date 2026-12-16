@@ -11,6 +11,7 @@ private slots:
     void documentLifecycleDeduplicationAndTitles();
     void projectModeRenameAndMarkdownModes();
     void saveAllAndCloseWithoutNativeDialogs();
+    void externalReloadAndProjectScopedClose();
     void forwardsEditorSignals();
 
 private:
@@ -142,6 +143,30 @@ void TestEditorTabs::forwardsEditorSignals() {
     QCOMPARE(diff.size(), 1);
     QCOMPARE(cancel.size(), 1);
     QCOMPARE(action.first().at(2).toString(), QStringLiteral("content"));
+}
+
+void TestEditorTabs::externalReloadAndProjectScopedClose() {
+    QTemporaryDir project;
+    QTemporaryDir outside;
+    QVERIFY(project.isValid() && outside.isValid());
+    const QString internalPath = project.filePath("inside.txt");
+    const QString externalPath = outside.filePath("outside.txt");
+    QVERIFY(TestUtils::writeFile(internalPath, "before"));
+    QVERIFY(TestUtils::writeFile(externalPath, "external"));
+
+    EditorTabWidget tabs;
+    tabs.setProjectRootPath(project.path());
+    CodeEditor* internal = tabs.openFile(internalPath);
+    CodeEditor* external = tabs.openFile(externalPath);
+    QVERIFY(internal && external);
+    QVERIFY(TestUtils::writeFile(internalPath, "after"));
+    QVERIFY(TestUtils::waitUntil([internal] { return internal->toPlainText() == QStringLiteral("after"); }));
+    QVERIFY(!internal->document()->isModified());
+
+    QVERIFY(tabs.closeProjectDocuments());
+    QCOMPARE(tabs.count(), 1);
+    QCOMPARE(tabs.currentEditor(), external);
+    QCOMPARE(tabs.findEditorByPath(internalPath), nullptr);
 }
 
 QTEST_MAIN(TestEditorTabs)

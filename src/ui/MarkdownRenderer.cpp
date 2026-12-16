@@ -1,5 +1,8 @@
 // src/ui/MarkdownRenderer.cpp
 #include "MarkdownRenderer.h"
+#include "../syntax/ColorScheme.h"
+#include <QApplication>
+#include <QPalette>
 #include <QStringList>
 #include <QRegularExpression>
 #include <QFontDatabase>
@@ -539,6 +542,23 @@ QString MarkdownRenderer::toHtml(const QString& markdown) {
     closeLists();
 
     html += "</div>";
+    const QPalette palette = QApplication::palette();
+    const auto replaceColor = [&html](const QString& token, const QColor& color) {
+        html.replace(token, color.name(), Qt::CaseInsensitive);
+    };
+    replaceColor(QStringLiteral("#f8f8f2"), palette.color(QPalette::WindowText));
+    replaceColor(QStringLiteral("#e2e2dc"), palette.color(QPalette::WindowText));
+    replaceColor(QStringLiteral("#ffffff"), palette.color(QPalette::WindowText));
+    replaceColor(QStringLiteral("#44475a"), palette.color(QPalette::Mid));
+    replaceColor(QStringLiteral("#282a36"), palette.color(QPalette::AlternateBase));
+    replaceColor(QStringLiteral("#1e1f29"), palette.color(QPalette::Base));
+    replaceColor(QStringLiteral("#232530"), palette.color(QPalette::AlternateBase));
+    replaceColor(QStringLiteral("#191a22"), palette.color(QPalette::Base));
+    replaceColor(QStringLiteral("#bd93f9"), ColorScheme::semanticColor(SemanticColor::Accent));
+    replaceColor(QStringLiteral("#8be9fd"), ColorScheme::semanticColor(SemanticColor::Info));
+    replaceColor(QStringLiteral("#ffb86c"), ColorScheme::semanticColor(SemanticColor::Warning));
+    replaceColor(QStringLiteral("#f1fa8c"), ColorScheme::semanticColor(SemanticColor::Warning));
+    replaceColor(QStringLiteral("#50fa7b"), ColorScheme::semanticColor(SemanticColor::Success));
     return html;
 }
 

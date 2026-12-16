@@ -501,6 +501,7 @@ void ConfigManager::loadConfig() {
     if (cfgFile.open(QIODevice::ReadOnly)) {
         auto obj = QJsonDocument::fromJson(cfgFile.readAll()).object();
         m_activeTheme = obj["activeTheme"].toString("dracula");
+        m_colorCodedButtons = obj["colorCodedButtons"].toBool(true);
         m_projectExplorerFilterSupported = obj["projectExplorerFilterSupported"].toBool(false);
         m_fileTypeTreeViewEnabled = obj["fileTypeTreeViewEnabled"].toBool(true);
         m_lastProjectPath = obj["lastProjectPath"].toString();
@@ -951,6 +952,7 @@ void ConfigManager::saveConfig() {
 
     QJsonObject root{
         {"activeTheme", m_activeTheme},
+        {"colorCodedButtons", m_colorCodedButtons},
         {"projectExplorerFilterSupported", m_projectExplorerFilterSupported},
         {"fileTypeTreeViewEnabled", m_fileTypeTreeViewEnabled},
         {"lastProjectPath", m_lastProjectPath},
@@ -1183,6 +1185,13 @@ void ConfigManager::setActiveTheme(const QString& themeName) {
     m_activeTheme = themeName;
     saveConfig();
     emit themeChanged(m_activeTheme);
+}
+
+void ConfigManager::setColorCodedButtons(bool enabled) {
+    if (m_colorCodedButtons == enabled) return;
+    m_colorCodedButtons = enabled;
+    saveConfig();
+    emit colorCodedButtonsChanged(m_colorCodedButtons);
 }
 
 void ConfigManager::setLastProjectPath(const QString& path) {

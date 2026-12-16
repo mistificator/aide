@@ -1,6 +1,7 @@
 // src/ui/RecursiveSummaryDialog.cpp
 #include "RecursiveSummaryDialog.h"
 #include "../core/ProjectManager.h"
+#include "../syntax/ColorScheme.h"
 #include "../core/ConfigManager.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -143,8 +144,8 @@ ProjectFileSelectorWidget::ProjectFileSelectorWidget(ProjectManager* projMgr,
     m_progressBar->setRange(0, 0);
     m_progressBar->setFormat("Preparing project file tree...");
     m_progressBar->setStyleSheet(
-        "QProgressBar { border: 1px solid #44475a; border-radius: 4px; background: #191a22; text-align: center; color: #f8f8f2; font-size: 11px; }"
-        "QProgressBar::chunk { background-color: #bd93f9; border-radius: 3px; }");
+        "QProgressBar { border: 1px solid palette(mid); border-radius: 4px; background: palette(base); text-align: center; color: palette(text); font-size: 11px; }"
+        "QProgressBar::chunk { background-color: palette(highlight); border-radius: 3px; }");
     lay->addWidget(m_progressBar);
 
     m_tree = new QTreeWidget(this);
@@ -299,11 +300,11 @@ bool ProjectFileSelectorWidget::populateDirectoryItem(const QString& dirPath,
         if (isStandaloneAide) {
             displayName += " [.aide]";
             dirItem->setIcon(0, m_subprojectIcon);
-            dirItem->setForeground(1, QColor("#bd93f9"));
+            dirItem->setForeground(1, ColorScheme::semanticColor(SemanticColor::Accent));
             dirItem->setText(1, hasFolderSum ? "Subproject (.aide • Summary Ready)" : "Subproject (.aide)");
         } else if (hasFolderSum) {
             dirItem->setIcon(0, m_subprojectIcon);
-            dirItem->setForeground(1, QColor("#8be9fd"));
+            dirItem->setForeground(1, ColorScheme::semanticColor(SemanticColor::Info));
             dirItem->setText(1, "Virtual Subproject (Summary Ready)");
         } else {
             dirItem->setIcon(0, m_dirIcon);
@@ -359,22 +360,22 @@ bool ProjectFileSelectorWidget::populateDirectoryItem(const QString& dirPath,
 
         if (isPending) {
             fileItem->setText(1, "Indexing in Queue...");
-            fileItem->setForeground(1, QColor("#8be9fd"));
+            fileItem->setForeground(1, ColorScheme::semanticColor(SemanticColor::Info));
         } else if (hasSummary) {
             if (fc.aiSummary.trimmed().isEmpty()) {
                 fileItem->setText(1, "Summary Ready (Empty / Cleared)");
             } else {
                 fileItem->setText(1, QString("Summary Ready (%1)").arg(fc.llmModel.isEmpty() ? "cached" : fc.llmModel));
             }
-            fileItem->setForeground(1, QColor("#50fa7b"));
+            fileItem->setForeground(1, ColorScheme::semanticColor(SemanticColor::Success));
         } else if (allowed) {
             fileItem->setText(1, m_preset == FileSelectorPreset::IndexedFilesDefault
                                      ? "Not Indexed"
                                      : "No Summary (Will Generate)");
-            fileItem->setForeground(1, QColor("#ffb86c"));
+            fileItem->setForeground(1, ColorScheme::semanticColor(SemanticColor::Warning));
         } else {
             fileItem->setText(1, "Skipped by Rules");
-            fileItem->setForeground(1, QColor("#888899"));
+            fileItem->setForeground(1, ColorScheme::semanticColor(SemanticColor::Muted));
         }
 
         parentItem->addChild(fileItem);
@@ -513,7 +514,7 @@ RecursiveSummaryDialog::RecursiveSummaryDialog(ProjectManager* projMgr,
 
     auto* infoLabel = new QLabel(
         QString("<b>Target Directory:</b> %1<br>"
-                "<span style='color:#888899;'>Files without an existing summary are pre-selected. "
+                "<span>Files without an existing summary are pre-selected. "
                 "Files that already have a summary are unchecked by default (check them to force regeneration).</span>")
             .arg(QDir::toNativeSeparators(cleanRoot)),
         this);
@@ -525,7 +526,7 @@ RecursiveSummaryDialog::RecursiveSummaryDialog(ProjectManager* projMgr,
 
     auto* bottomRow = new QHBoxLayout();
     m_countLabel = new QLabel("Loading files...", this);
-    m_countLabel->setStyleSheet("font-weight: bold; color: #bd93f9;");
+    m_countLabel->setStyleSheet("font-weight: bold; color: palette(link);");
 
     auto* btnBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
     if (auto* okBtn = btnBox->button(QDialogButtonBox::Ok)) {

@@ -22,7 +22,7 @@
 
 namespace {
 const QString kEditToggleBtnStyle = QStringLiteral(
-    "QPushButton:checked { background-color: #50fa7b; color: #191a24; font-weight: bold; }");
+    "QPushButton:checked { background-color: palette(highlight); color: palette(highlighted-text); font-weight: bold; }");
 } // namespace
 
 ContextInspectorDock::ContextInspectorDock(ProjectManager* projMgr, QWidget* parent)
@@ -58,7 +58,7 @@ ContextInspectorDock::ContextInspectorDock(ProjectManager* projMgr, QWidget* par
     m_fileHeaderLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
 
     m_fileMetaLabel = new QLabel("LLM: - | SHA-256: -", docTop);
-    m_fileMetaLabel->setStyleSheet("color: #888899; font-size: 11px;");
+    m_fileMetaLabel->setStyleSheet("color: palette(placeholder-text); font-size: 11px;");
     m_fileMetaLabel->setWordWrap(true);
     m_fileMetaLabel->setMinimumWidth(0);
     m_fileMetaLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
@@ -146,7 +146,7 @@ ContextInspectorDock::ContextInspectorDock(ProjectManager* projMgr, QWidget* par
     scopeRow->addWidget(m_projectScopeCombo, 1);
 
     m_projectMetaLabel = new QLabel("LLM: - | Indexed files: 0", projTop);
-    m_projectMetaLabel->setStyleSheet("color: #888899; font-size: 11px;");
+    m_projectMetaLabel->setStyleSheet("color: palette(placeholder-text); font-size: 11px;");
     m_projectMetaLabel->setWordWrap(true);
     m_projectMetaLabel->setMinimumWidth(0);
     m_projectMetaLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);

@@ -103,6 +103,7 @@ private:
     int m_activeMaxTokensOverride = -1;
 
     QByteArray m_streamBuffer;
+    QString m_protocolError;
     QString m_finishReason;
     bool m_responseTruncated = false;
 

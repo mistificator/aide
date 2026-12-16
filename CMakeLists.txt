@@ -161,6 +161,8 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/ui/AiPreferencesDialog.cpp
     src/ui/EditorPreferencesDialog.h
     src/ui/EditorPreferencesDialog.cpp
+    src/ui/FindReplaceDialog.h
+    src/ui/FindReplaceDialog.cpp
     src/ui/DiffViewerDialog.h
     src/ui/DiffViewerDialog.cpp
     src/ui/AiDebugConsoleDock.h

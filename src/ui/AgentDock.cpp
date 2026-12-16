@@ -1,8 +1,10 @@
 // src/ui/AgentDock.cpp
 #include "AgentDock.h"
 #include "AppIcon.h"
+#include "../syntax/ColorScheme.h"
 #include <QColor>
 #include <QHBoxLayout>
+#include <QGridLayout>
 #include <QLabel>
 #include "../editor/SafeTextEdit.h"
 #include <QProgressBar>
@@ -21,6 +23,10 @@ QTextCharFormat makeFormat(const QColor& color, bool bold = false, bool italic =
     if (italic) fmt.setFontItalic(true);
     return fmt;
 }
+
+QTextCharFormat makeFormat(SemanticColor role, bool bold = false, bool italic = false) {
+    return makeFormat(ColorScheme::semanticColor(role), bold, italic);
+}
 } // namespace
 
 AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), parent) {
@@ -29,7 +35,9 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
     auto* layout = new QVBoxLayout(page);
     layout->setContentsMargins(6, 6, 6, 6);
 
-    auto* buttonRow = new QHBoxLayout();
+    auto* buttonGrid = new QGridLayout();
+    buttonGrid->setHorizontalSpacing(4);
+    buttonGrid->setVerticalSpacing(4);
     m_startButton = new QPushButton(QStringLiteral("New Task..."), page);
     m_startButton->setIcon(AppIcon::actionIcon(AppIcon::ActionIcon::AgentTaskWizard));
     m_startButton->setToolTip(QStringLiteral("Open Agent Task Wizard to configure and start a new task"));
@@ -42,13 +50,15 @@ AgentDock::AgentDock(QWidget* parent) : QDockWidget(QStringLiteral("AI Agent"), 
     m_sessionsButton = new QPushButton(QStringLiteral("Sessions..."), page);
     m_sessionsButton->setObjectName(QStringLiteral("agentSessionsButton"));
     m_sessionsButton->setToolTip(QStringLiteral("Browse, inspect, resume, or delete saved agent sessions for this project"));
-    buttonRow->addWidget(m_startButton);
-    buttonRow->addWidget(m_resumeButton);
-    buttonRow->addWidget(m_cancelButton);
-    buttonRow->addWidget(m_openResultButton);
-    buttonRow->addWidget(m_sessionsButton);
-    buttonRow->addStretch();
-    layout->addLayout(buttonRow);
+    buttonGrid->addWidget(m_startButton, 0, 0);
+    buttonGrid->addWidget(m_resumeButton, 0, 1);
+    buttonGrid->addWidget(m_cancelButton, 0, 2);
+    buttonGrid->addWidget(m_openResultButton, 1, 0, 1, 2);
+    buttonGrid->addWidget(m_sessionsButton, 1, 2);
+    buttonGrid->setColumnStretch(0, 1);
+    buttonGrid->setColumnStretch(1, 1);
+    buttonGrid->setColumnStretch(2, 1);
+    layout->addLayout(buttonGrid);
 
     m_statusLabel = new QLabel(QStringLiteral("No project session"), page);
     m_statusLabel->setWordWrap(true);
@@ -172,36 +182,36 @@ void AgentDock::appendTrace(const QString& text) {
     QTextCharFormat headerFmt;
     if (header.startsWith(QStringLiteral("OK: "))) {
         header = QString::fromUtf8("\xE2\x9C\x93 ") + header; // ✓
-        headerFmt = makeFormat(QColor(QStringLiteral("#50fa7b")), true);
+        headerFmt = makeFormat(SemanticColor::Success, true);
     } else if (header.startsWith(QStringLiteral("ERROR: loop_warning"))) {
         header = QString::fromUtf8("\xE2\x9A\xA0 ") + header; // ⚠
-        headerFmt = makeFormat(QColor(QStringLiteral("#ffb86c")), true);
+        headerFmt = makeFormat(SemanticColor::Warning, true);
     } else if (header.startsWith(QStringLiteral("ERROR: "))) {
         header = QString::fromUtf8("\xE2\x9C\x97 ") + header; // ✗
-        headerFmt = makeFormat(QColor(QStringLiteral("#ff5555")), true);
+        headerFmt = makeFormat(SemanticColor::Error, true);
     } else if (header.startsWith(QStringLiteral("Session completed:"))) {
         header = QString::fromUtf8("\xE2\x9C\x93 ") + header;
-        headerFmt = makeFormat(QColor(QStringLiteral("#50fa7b")), true);
+        headerFmt = makeFormat(SemanticColor::Success, true);
     } else if (header.startsWith(QStringLiteral("Session error:"))) {
         header = QString::fromUtf8("\xE2\x9C\x97 ") + header;
-        headerFmt = makeFormat(QColor(QStringLiteral("#ff5555")), true);
+        headerFmt = makeFormat(SemanticColor::Error, true);
     } else if (header.startsWith(QStringLiteral("Session paused:")) ||
                header.startsWith(QStringLiteral("Session cancelled:"))) {
         header = QString::fromUtf8("\xE2\x9A\xA0 ") + header;
-        headerFmt = makeFormat(QColor(QStringLiteral("#ffb86c")), true);
+        headerFmt = makeFormat(SemanticColor::Warning, true);
     } else if (header.contains(QStringLiteral("HYPOTHESIS RESET"))) {
         header = QString::fromUtf8("\xE2\x9A\xA0 ") + header;
-        headerFmt = makeFormat(QColor(QStringLiteral("#ffb86c")), true);
+        headerFmt = makeFormat(SemanticColor::Warning, true);
     } else if (header.contains(QStringLiteral(" thought: "))) {
-        headerFmt = makeFormat(QColor(QStringLiteral("#bd93f9")), false, true);
+        headerFmt = makeFormat(SemanticColor::Accent, false, true);
     } else if (header.startsWith(QStringLiteral("Step ")) && header.contains(QStringLiteral(" queued"))) {
-        headerFmt = makeFormat(QColor(QStringLiteral("#888899")));
+        headerFmt = makeFormat(SemanticColor::Muted);
     } else if (header.startsWith(QStringLiteral("Step "))) {
-        headerFmt = makeFormat(QColor(QStringLiteral("#8be9fd")), true);
+        headerFmt = makeFormat(SemanticColor::Info, true);
     } else if (header.startsWith(QStringLiteral("Context budget:")) ||
                header.startsWith(QStringLiteral("Session ")) ||
                header.startsWith(QStringLiteral("Resumed session "))) {
-        headerFmt = makeFormat(QColor(QStringLiteral("#888899")));
+        headerFmt = makeFormat(SemanticColor::Muted);
     }
 
     QTextCursor cursor = m_activityView->textCursor();
@@ -246,20 +256,20 @@ void AgentDock::setStateText(const QString& text) {
             line == QStringLiteral("SESSION DETAILS") ||
             line == QStringLiteral("Recent activity:") ||
             line.startsWith(QStringLiteral("Changed unsaved files"))) {
-            fmt = makeFormat(QColor(QStringLiteral("#bd93f9")), true);
+            fmt = makeFormat(SemanticColor::Accent, true);
         } else if (line.contains(QLatin1String(". ") + okMark + QLatin1Char(' '))) {
-            fmt = makeFormat(QColor(QStringLiteral("#50fa7b")), true);
+            fmt = makeFormat(SemanticColor::Success, true);
         } else if (line.contains(QLatin1String(". ") + warnMark + QLatin1Char(' '))) {
-            fmt = makeFormat(QColor(QStringLiteral("#ffb86c")), true);
+            fmt = makeFormat(SemanticColor::Warning, true);
         } else if (line.contains(QLatin1String(". ") + errMark + QLatin1Char(' '))) {
-            fmt = makeFormat(QColor(QStringLiteral("#ff5555")), true);
+            fmt = makeFormat(SemanticColor::Error, true);
         } else if (line.startsWith(QStringLiteral("Status: completed"))) {
-            fmt = makeFormat(QColor(QStringLiteral("#50fa7b")), true);
+            fmt = makeFormat(SemanticColor::Success, true);
         } else if (line.startsWith(QStringLiteral("Status: error"))) {
-            fmt = makeFormat(QColor(QStringLiteral("#ff5555")), true);
+            fmt = makeFormat(SemanticColor::Error, true);
         } else if (line.startsWith(QStringLiteral("Status: paused")) ||
                    line.startsWith(QStringLiteral("Status: cancelled"))) {
-            fmt = makeFormat(QColor(QStringLiteral("#ffb86c")), true);
+            fmt = makeFormat(SemanticColor::Warning, true);
         }
         cursor.insertText(line, fmt);
     }

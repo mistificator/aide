@@ -1,5 +1,6 @@
 // src/agent/WorkspaceSearch.cpp
 #include "WorkspaceSearch.h"
+#include "../core/PathUtils.h"
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -151,8 +152,8 @@ bool isAllowedProjectRelPath(const QString& rootPath,
 
 bool isRelPathInScope(const QString& relPath, const QString& scope) {
     if (scope.isEmpty()) return true;
-    return relPath.compare(scope, Qt::CaseInsensitive) == 0 ||
-           relPath.startsWith(scope + QLatin1Char('/'), Qt::CaseInsensitive);
+    return PathUtils::equal(relPath, scope)
+           || PathUtils::startsWith(relPath, scope + QLatin1Char('/'));
 }
 
 QString clippedLine(QString line, int maxChars = 260) {
@@ -377,7 +378,7 @@ void scanOpenBuffers(const WorkspaceSearchRequest& req,
             }
         }
 
-        outOpenRelKeys.insert(rel.toLower());
+        outOpenRelKeys.insert(PathUtils::normalizedKey(rel));
         FileMatchBucket bucket;
         scanTextIntoBucket(rel, text, mode, req.query, req.caseSensitive, rx,
                            req.filesOnly, effectivePerFileCap, &bucket);
@@ -606,7 +607,7 @@ bool tryRunRipgrep(const WorkspaceSearchRequest& req,
             const QString rel = normalizeRelPath(line.left(lastColon));
             const int count = line.mid(lastColon + 1).trimmed().toInt();
             if (rel.isEmpty() || count <= 0) continue;
-            if (openRelKeys.contains(rel.toLower())) continue;
+            if (openRelKeys.contains(PathUtils::normalizedKey(rel))) continue;
             if (!isPathSafe(rel)) continue;
             FileMatchBucket bucket;
             bucket.relPath = rel;
@@ -622,7 +623,7 @@ bool tryRunRipgrep(const WorkspaceSearchRequest& req,
             const int lineNo = line.mid(c1 + 1, c2 - c1 - 1).toInt(&numOk);
             if (!numOk || lineNo <= 0) continue;
             const QString rel = normalizeRelPath(line.left(c1));
-            if (rel.isEmpty() || openRelKeys.contains(rel.toLower())) continue;
+            if (rel.isEmpty() || openRelKeys.contains(PathUtils::normalizedKey(rel))) continue;
             if (!isPathSafe(rel)) continue;
 
             FileMatchBucket& bucket = inOutBuckets[rel];
@@ -720,7 +721,7 @@ bool tryRunGitGrep(const WorkspaceSearchRequest& req,
             const QString rel = normalizeRelPath(line.left(lastColon));
             const int count = line.mid(lastColon + 1).trimmed().toInt();
             if (rel.isEmpty() || count <= 0) continue;
-            if (openRelKeys.contains(rel.toLower())) continue;
+            if (openRelKeys.contains(PathUtils::normalizedKey(rel))) continue;
             if (!isRelPathInScope(rel, req.scope) || !globMatcher.matches(rel)) continue;
             if (WorkspaceSearch::isLikelyBinaryExtension(rel)) continue;
             if (!isAllowedProjectRelPath(req.rootPath, req.canonicalRoot, rel)) continue;
@@ -738,7 +739,7 @@ bool tryRunGitGrep(const WorkspaceSearchRequest& req,
             const int lineNo = line.mid(c1 + 1, c2 - c1 - 1).toInt(&numOk);
             if (!numOk || lineNo <= 0) continue;
             const QString rel = normalizeRelPath(line.left(c1));
-            if (rel.isEmpty() || openRelKeys.contains(rel.toLower())) continue;
+            if (rel.isEmpty() || openRelKeys.contains(PathUtils::normalizedKey(rel))) continue;
             if (!isRelPathInScope(rel, req.scope) || !globMatcher.matches(rel)) continue;
             if (WorkspaceSearch::isLikelyBinaryExtension(rel)) continue;
             if (!isAllowedProjectRelPath(req.rootPath, req.canonicalRoot, rel)) continue;
@@ -786,7 +787,7 @@ void runBuiltinParallelScan(const WorkspaceSearchRequest& req,
         if (rel.isEmpty()) continue;
         if (!isRelPathInScope(rel, req.scope)) continue;
         if (!globMatcher.matches(rel)) continue;
-        if (openRelKeys.contains(rel.toLower())) continue;
+        if (openRelKeys.contains(PathUtils::normalizedKey(rel))) continue;
         if (WorkspaceSearch::isLikelyBinaryExtension(rel)) {
             ++outStats.skippedBinaryFiles;
             continue;

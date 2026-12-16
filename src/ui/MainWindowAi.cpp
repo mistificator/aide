@@ -1,5 +1,6 @@
 // src/ui/MainWindowAi.cpp
 #include "MainWindow.h"
+#include "../syntax/ColorScheme.h"
 #include "ContextInspectorDock.h"
 #include "AiPreferencesDialog.h"
 #include "RecursiveSummaryDialog.h"
@@ -45,6 +46,7 @@
 #include <QStatusBar>
 #include <QTimer>
 #include <QTreeView>
+#include <QThreadPool>
 #include <QVBoxLayout>
 
 namespace {
@@ -126,14 +128,17 @@ void MainWindow::setLlmConnectionState(LlmConnectionState state,
     m_llmConnState = state;
     if (!m_llmConnStatusBtn) return;
 
-    static const QIcon grayLamp   = createStatusLampIcon(QColor("#7c7f93"), QColor("#6272a4"));
-    static const QIcon yellowLamp = createStatusLampIcon(QColor("#f1fa8c"), QColor("#ffb86c"));
-    static const QIcon greenLamp  = createStatusLampIcon(QColor("#50fa7b"), QColor("#50fa7b"));
+    const QIcon grayLamp = createStatusLampIcon(ColorScheme::semanticColor(SemanticColor::Muted),
+                                                ColorScheme::semanticColor(SemanticColor::Muted));
+    const QIcon yellowLamp = createStatusLampIcon(ColorScheme::semanticColor(SemanticColor::Warning),
+                                                  ColorScheme::semanticColor(SemanticColor::Warning));
+    const QIcon greenLamp = createStatusLampIcon(ColorScheme::semanticColor(SemanticColor::Success),
+                                                 ColorScheme::semanticColor(SemanticColor::Success));
 
     const auto& cfg = ConfigManager::instance().aiConfig();
     if (state == LlmConnectionState::Connected) {
         m_llmConnStatusBtn->setIcon(greenLamp);
-        m_llmConnStatusBtn->setStyleSheet("QPushButton { color: #50fa7b; font-weight: bold; }");
+        m_llmConnStatusBtn->setStyleSheet("QPushButton { color: palette(link); font-weight: bold; }");
         m_llmConnStatusBtn->setText(statusText.isEmpty() ? "LLM: Connected" : statusText);
         m_llmConnStatusBtn->setToolTip(
             toolTipText.isEmpty()
@@ -142,7 +147,7 @@ void MainWindow::setLlmConnectionState(LlmConnectionState state,
                 : toolTipText);
     } else if (state == LlmConnectionState::Connecting) {
         m_llmConnStatusBtn->setIcon(yellowLamp);
-        m_llmConnStatusBtn->setStyleSheet("QPushButton { color: #f1fa8c; font-weight: bold; }");
+        m_llmConnStatusBtn->setStyleSheet("QPushButton { color: palette(link-visited); font-weight: bold; }");
         m_llmConnStatusBtn->setText(statusText.isEmpty() ? "LLM: Connecting..." : statusText);
         m_llmConnStatusBtn->setToolTip(
             toolTipText.isEmpty()
@@ -152,7 +157,7 @@ void MainWindow::setLlmConnectionState(LlmConnectionState state,
                 : toolTipText);
     } else {
         m_llmConnStatusBtn->setIcon(grayLamp);
-        m_llmConnStatusBtn->setStyleSheet("QPushButton { color: #888899; }");
+        m_llmConnStatusBtn->setStyleSheet("QPushButton { color: palette(placeholder-text); }");
         m_llmConnStatusBtn->setText(statusText.isEmpty() ? "LLM: Disconnected" : statusText);
         m_llmConnStatusBtn->setToolTip(
             toolTipText.isEmpty()
@@ -649,9 +654,11 @@ bool MainWindow::verifyAndAdjustContextLimits(const QString& taskTitle,
             .arg(promptChars)
             .arg(minOutNeeded)
             .arg(neededCtxWithSuggestedOut)
-            .arg(contextTooSmall ? "#ff5555" : "#50fa7b")
+            .arg(contextTooSmall ? ColorScheme::semanticColor(SemanticColor::Error).name()
+                                  : ColorScheme::semanticColor(SemanticColor::Success).name())
             .arg(inOutContextWindow)
-            .arg(outputLimitTooSmall ? "#ff5555" : "#50fa7b")
+            .arg(outputLimitTooSmall ? ColorScheme::semanticColor(SemanticColor::Error).name()
+                                  : ColorScheme::semanticColor(SemanticColor::Success).name())
             .arg(inOutMaxOutputTokens),
         &dlg);
     infoLbl->setWordWrap(true);
@@ -684,9 +691,7 @@ bool MainWindow::verifyAndAdjustContextLimits(const QString& taskTitle,
     auto* btnRow = new QHBoxLayout();
     auto* increaseBtn = new QPushButton("Increase && Run", &dlg);
     increaseBtn->setDefault(true);
-    increaseBtn->setStyleSheet(
-        "QPushButton { background-color: #50fa7b; color: #191a24; font-weight: bold; border-radius: 4px; padding: 6px 12px; }"
-        "QPushButton:hover { background-color: #69ff94; }");
+    ColorScheme::applyActionButtonStyle(increaseBtn, SemanticColor::Success, 6, 12);
 
     auto* continueAsIsBtn = new QPushButton("Continue Without Changes", &dlg);
     continueAsIsBtn->setToolTip("Run the prompt immediately using the current context window and token limits");
@@ -1140,35 +1145,53 @@ void MainWindow::onAgentResume() {
 }
 
 void MainWindow::refreshGitAvailability() {
+    const quint64 generation = ++m_gitAvailabilityGeneration;
     m_gitRepositoryAvailable = false;
+    updateAiActionsState();
     if (!m_projectMgr || !m_projectMgr->hasOpenProject()) return;
     const QString rootPath = m_projectMgr->projectRootPath();
-    GitRepository repository(rootPath,
-                             ConfigManager::instance().aiBehavior().gitExecutablePath);
-    QString error;
-    m_gitRepositoryAvailable = repository.discover(&error);
-    int nestedCount = 0;
-    if (!m_gitRepositoryAvailable) {
-        nestedCount = static_cast<int>(GitRepository::findNestedRepositories(rootPath).size());
-        m_gitRepositoryAvailable = nestedCount > 0;
-    }
-    if (m_actGitReview) {
-        QString tooltip;
-        if (repository.isRepository()) {
-            tooltip = QStringLiteral("Read-only AI review | Repository: %1 | Git: %2")
-                          .arg(QDir::toNativeSeparators(repository.repositoryRootPath()),
-                               QDir::toNativeSeparators(repository.gitExecutablePath()));
-        } else if (m_gitRepositoryAvailable) {
-            tooltip = QStringLiteral(
-                "Read-only AI review | %1 Git repositories found in project subfolders (including submodules)")
-                .arg(nestedCount);
-        } else {
-            tooltip = QStringLiteral(
-                "Available only for code projects inside a Git repository or containing Git repositories in subfolders. %1")
-                .arg(error);
-        }
-        m_actGitReview->setToolTip(tooltip);
-    }
+    const QString gitPath = ConfigManager::instance().aiBehavior().gitExecutablePath;
+    if (m_actGitReview) m_actGitReview->setToolTip(QStringLiteral("Checking Git repositories in the background..."));
+
+    QPointer<MainWindow> self(this);
+    QThreadPool::globalInstance()->start([self, generation, rootPath, gitPath]() {
+        GitRepository repository(rootPath, gitPath);
+        QString error;
+        const bool rootAvailable = repository.discover(&error);
+        int nestedCount = 0;
+        if (!rootAvailable) nestedCount = static_cast<int>(GitRepository::findNestedRepositories(rootPath).size());
+        const bool available = rootAvailable || nestedCount > 0;
+        const QString repositoryRoot = repository.repositoryRootPath();
+        const QString executable = repository.gitExecutablePath();
+        if (!self) return;
+        QMetaObject::invokeMethod(self, [self, generation, rootPath, available, nestedCount,
+                                         repositoryRoot, executable, error]() {
+            if (!self || generation != self->m_gitAvailabilityGeneration
+                || !self->m_projectMgr->hasOpenProject()
+                || self->m_projectMgr->projectRootPath() != rootPath) {
+                return;
+            }
+            self->m_gitRepositoryAvailable = available;
+            if (self->m_actGitReview) {
+                QString tooltip;
+                if (!repositoryRoot.isEmpty()) {
+                    tooltip = QStringLiteral("Read-only AI review | Repository: %1 | Git: %2")
+                                  .arg(QDir::toNativeSeparators(repositoryRoot),
+                                       QDir::toNativeSeparators(executable));
+                } else if (available) {
+                    tooltip = QStringLiteral(
+                        "Read-only AI review | %1 Git repositories found in project subfolders (including submodules)")
+                        .arg(nestedCount);
+                } else {
+                    tooltip = QStringLiteral(
+                        "Available only for code projects inside a Git repository or containing Git repositories in subfolders. %1")
+                        .arg(error);
+                }
+                self->m_actGitReview->setToolTip(tooltip);
+            }
+            self->updateAiActionsState();
+        }, Qt::QueuedConnection);
+    });
 }
 
 void MainWindow::onGitReview() {
@@ -1265,7 +1288,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
     bool hasSummary = !m_projectMgr->projectSummary().trimmed().isEmpty() || (indexedCount > 0);
     auto* statusLbl = new QLabel(
         QString("<b>Project:</b> %1<br>"
-                "<span style='color:#888899;'>Project Summary Ready: <b>%2</b> | Indexed Project Files: <b>%3</b> | Indexed Subprojects: <b>%4</b></span>")
+                "<span>Project Summary Ready: <b>%2</b> | Indexed Project Files: <b>%3</b> | Indexed Subprojects: <b>%4</b></span>")
             .arg(QDir::toNativeSeparators(m_projectMgr->projectRootPath()),
                  hasSummary ? "Yes" : "No (Empty)",
                  QString::number(indexedCount),
@@ -1308,8 +1331,8 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
         warningLabel->setObjectName(QStringLiteral("missingSkillsWarningLabel"));
         warningLabel->setWordWrap(true);
         warningLabel->setStyleSheet(
-            QStringLiteral("QLabel { color: #ffb86c; background-color: rgba(255, 184, 108, 28); "
-                           "border: 1px solid #ffb86c; border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
+            QStringLiteral("QLabel { color: palette(link-visited); background-color: rgba(255, 184, 108, 28); "
+                           "border: 1px solid palette(link-visited); border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
         lay->addWidget(warningLabel);
     }
 
@@ -1328,7 +1351,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
         FileSelectorPreset::IndexedFilesDefault,
         filesBox);
     auto* selectedCountLbl = new QLabel(filesBox);
-    selectedCountLbl->setStyleSheet("font-weight: bold; color: #bd93f9;");
+    selectedCountLbl->setStyleSheet("font-weight: bold; color: palette(link);");
     filesLay->addWidget(fileSelector, 1);
     filesLay->addWidget(selectedCountLbl);
 
@@ -1418,7 +1441,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
         bool exceedsOut = (recOutTok > aiCfg.maxOutputCodeTokens);
 
         if (exceedsCtx || exceedsOut) {
-            estimateLbl->setStyleSheet("color: #ffb86c; font-weight: bold;");
+            estimateLbl->setStyleSheet("color: palette(link-visited); font-weight: bold;");
             estimateLbl->setText(
                 QString("Estimated Context: ~%1 tok (Prompt: ~%2 tok + Output reserve: ~%3 tok) | "
                         "Configured Context Window: %4 tok, Max Output: %5 tok — Adjust limits on run if needed.")
@@ -1428,7 +1451,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
                     .arg(aiCfg.contextWindow)
                     .arg(aiCfg.maxOutputCodeTokens));
         } else {
-            estimateLbl->setStyleSheet("color: #50fa7b;");
+            estimateLbl->setStyleSheet("color: palette(link);");
             estimateLbl->setText(
                 QString("Estimated Context: ~%1 tok (Prompt: ~%2 tok + Output reserve: ~%3 tok) | "
                         "Fits within Context Window (%4 tok)")
@@ -1667,8 +1690,13 @@ ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString&
                         5000);
                 }
             });
+    connect(resWin, &ProjectPromptResultDialog::filesAboutToBeSaved,
+            m_tabWidget, &EditorTabWidget::confirmExternalSave);
     connect(resWin, &ProjectPromptResultDialog::fileSavedToDisk, this, [this](const QString& savedPath) {
-        if (auto* ed = m_tabWidget->findEditorByPath(savedPath)) ed->loadFile(savedPath);
+        if (auto* ed = m_tabWidget->findEditorByPath(savedPath);
+            ed && !ed->document()->isModified()) {
+            ed->loadFile(savedPath);
+        }
         if (m_projectMgr && m_projectMgr->hasOpenProject()) {
             m_projectMgr->reconcileProjectStructure();
         }
@@ -1794,6 +1822,11 @@ void MainWindow::onEditorAiAction(CodeEditor* editor,
                           ? TaskTargetType::ExplainToDialog
                           : TaskTargetType::ModifyEditorCode;
     task.targetEditor = editor;
+    QTextCursor targetCursor = editor->textCursor();
+    if (!targetCursor.hasSelection()) targetCursor.select(QTextCursor::Document);
+    task.editorSelectionStart = targetCursor.selectionStart();
+    task.editorSelectionEnd = targetCursor.selectionEnd();
+    task.editorDocumentRevision = editor->document()->revision();
     task.filePath = editor->filePath();
     task.llmModel = cfg.llmIdentifier();
     task.maxOutputTokens = maxTokens;
@@ -1836,6 +1869,11 @@ void MainWindow::onEditorAiContinue(CodeEditor* editor, const QString& followUpI
                           ? TaskTargetType::ExplainToDialog
                           : TaskTargetType::ModifyEditorCode;
     task.targetEditor = editor;
+    QTextCursor targetCursor = editor->textCursor();
+    if (!targetCursor.hasSelection()) targetCursor.select(QTextCursor::Document);
+    task.editorSelectionStart = targetCursor.selectionStart();
+    task.editorSelectionEnd = targetCursor.selectionEnd();
+    task.editorDocumentRevision = editor->document()->revision();
     task.filePath = editor->filePath();
     task.llmModel = cfg.llmIdentifier();
     task.maxOutputTokens = cfg.maxOutputCodeTokens;

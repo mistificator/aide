@@ -3,6 +3,7 @@
 #include "SafeTextEdit.h"
 #include <QTextCursor>
 #include <QVector>
+#include <QStringConverter>
 #include "../syntax/ColorScheme.h"
 #include "../core/ConfigManager.h"
 #include "../core/SkillRegistry.h"
@@ -35,6 +36,8 @@ public:
     QString filePath() const { return m_filePath; }
     QString savedDiskContent() const { return m_savedDiskContent; }
     QString displayName() const;
+    QString lastError() const { return m_lastError; }
+    bool hasExternalModifications() const;
 
     void applyColorScheme(const ColorScheme& scheme);
     void setSyntaxLanguage(const QString& langId);
@@ -62,7 +65,9 @@ public:
     void setAiBusy(bool busy, const QString& statusText = {});
     bool isAiBusy() const { return m_isAiBusy; }
 
-    void beginAiStreamEdit();
+    bool beginAiStreamEdit(int selectionStart = -1,
+                           int selectionEnd = -1,
+                           int expectedDocumentRevision = -1);
     void beginAiStreamContinueEdit();
     void appendAiStreamChunk(const QString& chunk);
     void finishAiStreamEdit(const QString& resultText);
@@ -90,9 +95,16 @@ private slots:
 
 private:
     void setupOverlayBanner();
+    QByteArray encodeForDisk(const QString& text, bool* ok) const;
+    void updateDiskSnapshot(const QByteArray& rawContent);
 
     QString m_filePath;
     QString m_savedDiskContent;
+    QString m_lastError;
+    QStringConverter::Encoding m_fileEncoding = QStringConverter::Utf8;
+    bool m_fileHasBom = false;
+    QByteArray m_lineEnding = "\n";
+    QByteArray m_diskContentHash;
     QWidget* m_lineNumberArea = nullptr;
     LexicalHighlighter* m_highlighter = nullptr;
     ColorScheme m_scheme;
@@ -109,8 +121,11 @@ private:
     bool m_isFirstChunk = true, m_headerResolved = false;
     bool m_userScrolledUpDuringStream = false;
     bool m_updatingStreamText = false;
+    bool m_streamReceivedChunk = false;
+    int m_streamOriginalStart = -1;
+    int m_streamOriginalEnd = -1;
     int m_lastAutoScrollValue = 0;
-    QString m_headerBuf, m_tailBuf;
+    QString m_headerBuf, m_tailBuf, m_streamCommittedText;
 
     QString m_lastAiSystemPrompt;
     QVector<AiChatMessage> m_lastAiHistory;

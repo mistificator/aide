@@ -7,6 +7,7 @@
 #include "AiDebugConsoleDock.h"
 #include "AiTaskQueueDock.h"
 #include "AgentDock.h"
+#include "FindReplaceDialog.h"
 #include "DiffViewerDialog.h"
 #include "PromptHistoryDock.h"
 #include "../core/ConfigManager.h"
@@ -20,6 +21,7 @@
 #include "../agent/AgentSession.h"
 #include "../agent/WorkspaceTools.h"
 #include "../syntax/ThemeAndSyntaxDownloader.h"
+#include "../syntax/ColorScheme.h"
 
 #include <QApplication>
 #include <QCloseEvent>
@@ -96,9 +98,9 @@ public:
                             return QFileSystemModel::data(index, Qt::DisplayRole).toString() + " [.aide]";
                         }
                     } else if (role == Qt::ForegroundRole) {
-                        if (hasSearchMatch) return QColor("#f1fa8c");
-                        if (hasStandalone) return QColor("#bd93f9");
-                        if (hasSum) return QColor("#8be9fd");
+                        if (hasSearchMatch) return ColorScheme::semanticColor(SemanticColor::Warning);
+                        if (hasStandalone) return ColorScheme::semanticColor(SemanticColor::Accent);
+                        if (hasSum) return ColorScheme::semanticColor(SemanticColor::Info);
                     } else if (role == Qt::FontRole) {
                         if (hasSearchMatch || hasStandalone || hasSum) {
                             QFont f = QFileSystemModel::data(index, Qt::FontRole).value<QFont>();
@@ -135,9 +137,9 @@ public:
                     auto fc = m_pm->fileContext(path);
                     bool hasCreatedSummary = fc.summaryCreated || !fc.aiSummary.isEmpty();
                     if (role == Qt::ForegroundRole) {
-                        if (hasSearchMatch) return QColor("#f1fa8c");
-                        if (fc.isSummaryPending) return QColor("#ffb86c");
-                        if (hasCreatedSummary) return QColor("#50fa7b");
+                        if (hasSearchMatch) return ColorScheme::semanticColor(SemanticColor::Warning);
+                        if (fc.isSummaryPending) return ColorScheme::semanticColor(SemanticColor::Warning);
+                        if (hasCreatedSummary) return ColorScheme::semanticColor(SemanticColor::Success);
                     } else if (role == Qt::ToolTipRole) {
                         QString ownerNote = fc.subprojectRelPath.isEmpty()
                         ? QString()
@@ -510,8 +512,8 @@ void MainWindow::setupUiAndDocks() {
 
     auto* welcomeLabel = new QLabel(
         "<div align='center'>"
-        "<h2 style='color:#bd93f9;'>No Project or File open</h2>"
-        "<p style='color:#888899; font-size:14px;'>"
+        "<h2>No Project or File open</h2>"
+        "<p style='font-size:14px;'>"
         "Open a project folder via <b>File &rarr; Open Folder / Project... (Ctrl+Shift+O)</b><br>"
         "or open a file via <b>File &rarr; Open File... (Ctrl+O)</b><br>"
         "or <b>drag and drop</b> a project folder or source files into this area."
@@ -549,17 +551,17 @@ void MainWindow::setupUiAndDocks() {
     pathHeaderLay->setSpacing(3);
 
     auto* pathTitleLbl = new QLabel("PROJECT PATH:", pathHeaderBox);
-    pathTitleLbl->setStyleSheet("color: #888899; font-size: 9px; font-weight: bold; border: none; background: transparent;");
+    pathTitleLbl->setStyleSheet("color: palette(placeholder-text); font-size: 9px; font-weight: bold; border: none; background: transparent;");
 
     m_projectPathLabel = new QLabel("-", pathHeaderBox);
-    m_projectPathLabel->setStyleSheet("color: #bd93f9; font-size: 11px; font-weight: bold; border: none; background: transparent;");
+    m_projectPathLabel->setStyleSheet("color: palette(link); font-size: 11px; font-weight: bold; border: none; background: transparent;");
     m_projectPathLabel->setWordWrap(true);
     m_projectPathLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
 
     auto* filterRow = new QHBoxLayout();
     filterRow->setContentsMargins(0, 2, 0, 0);
     auto* filterLbl = new QLabel("Files:", pathHeaderBox);
-    filterLbl->setStyleSheet("color: #888899; font-size: 10px; font-weight: bold; border: none; background: transparent;");
+    filterLbl->setStyleSheet("color: palette(placeholder-text); font-size: 10px; font-weight: bold; border: none; background: transparent;");
     m_projectFilterCombo = new QComboBox(pathHeaderBox);
     m_projectFilterCombo->addItem("All Files (*)", false);
     m_projectFilterCombo->addItem("Supported Extensions Only", true);
@@ -570,7 +572,7 @@ void MainWindow::setupUiAndDocks() {
     auto* modeRow = new QHBoxLayout();
     modeRow->setContentsMargins(0, 2, 0, 0);
     auto* modeLbl = new QLabel("AI Mode:", pathHeaderBox);
-    modeLbl->setStyleSheet("color: #888899; font-size: 10px; font-weight: bold; border: none; background: transparent;");
+    modeLbl->setStyleSheet("color: palette(placeholder-text); font-size: 10px; font-weight: bold; border: none; background: transparent;");
     m_projectModeCombo = new QComboBox(pathHeaderBox);
     m_projectModeCombo->addItem("Code", static_cast<int>(ProjectMode::Code));
     m_projectModeCombo->addItem("Documents / Book", static_cast<int>(ProjectMode::Documents));
@@ -611,7 +613,7 @@ void MainWindow::setupUiAndDocks() {
     m_projectSearchEdit->setToolTip("Case-insensitive file name search. Press Enter for next match.");
 
     m_projectSearchCountLabel = new QLabel("0/0", searchFooterBox);
-    m_projectSearchCountLabel->setStyleSheet("color: #888899; font-size: 10px; font-weight: bold; border: none; background: transparent;");
+    m_projectSearchCountLabel->setStyleSheet("color: palette(placeholder-text); font-size: 10px; font-weight: bold; border: none; background: transparent;");
     m_projectSearchCountLabel->hide();
 
     m_projectSearchPrevBtn = new QPushButton(QString::fromUtf8("▲"), searchFooterBox);
@@ -670,7 +672,7 @@ void MainWindow::setupUiAndDocks() {
 
     // Комбобокс выбора профиля ИИ в статусбаре
     auto* statusProfLbl = new QLabel("Profile:", this);
-    statusProfLbl->setStyleSheet("color: #888899; font-size: 11px; margin-left: 4px;");
+    statusProfLbl->setStyleSheet("color: palette(placeholder-text); font-size: 11px; margin-left: 4px;");
     m_statusProfileCombo = new QComboBox(this);
     m_statusProfileCombo->setMinimumWidth(150);
     m_statusProfileCombo->setToolTip("Switch active AI Connection Profile");
@@ -713,7 +715,7 @@ void MainWindow::setupMenus() {
     m_recentProjectsMenu = static_cast<QMenuCompat *>(fileMenu->addMenu("Recent Projects"));
     connect(m_recentProjectsMenu, &QMenu::aboutToShow, this, &MainWindow::populateRecentProjectsMenu);
 
-    fileMenu->addAction("Close All Projects", QKeySequence("Ctrl+Shift+W"), this, &MainWindow::onCloseAllProjects);
+    fileMenu->addAction("Close Project", QKeySequence("Ctrl+Shift+W"), this, &MainWindow::onCloseAllProjects);
     fileMenu->addSeparator();
     fileMenu->addAction("Save", QKeySequence::Save, m_tabWidget, &EditorTabWidget::saveCurrentDocument);
     fileMenu->addAction("Save As...", QKeySequence::SaveAs, m_tabWidget, &EditorTabWidget::saveCurrentDocumentAs);
@@ -943,7 +945,7 @@ void MainWindow::setupMenus() {
     m_actProjExportWiki->setToolTip("Export project, subproject, and file AI summaries as a structured Markdown Wiki");
 
     auto* tbProfLabel = new QLabel(" AI Profile: ", m_aiToolBar);
-    tbProfLabel->setStyleSheet("color: #888899; font-size: 11px; font-weight: bold;");
+    tbProfLabel->setStyleSheet("color: palette(placeholder-text); font-size: 11px; font-weight: bold;");
     m_aiToolBar->addWidget(tbProfLabel);
 
     m_toolbarProfileCombo = new QComboBox(m_aiToolBar);
@@ -1145,6 +1147,7 @@ void MainWindow::setupConnections() {
         refreshAgentSessionUi();
     });
     connect(m_projectMgr, &ProjectManager::projectClosed, this, [this]() {
+        ++m_gitAvailabilityGeneration;
         m_gitRepositoryAvailable = false;
         updateProjectModeUi();
         updateAiActionsState();
@@ -1295,7 +1298,7 @@ void MainWindow::onProjectSearchTextChanged(const QString& text) {
         if (auto* helper = revealHelperForTree(m_projectTree, m_fsModel)) {
             helper->cancel();
         }
-        m_projectSearchCountLabel->setStyleSheet("color: #ff5555; font-size: 10px; font-weight: bold; border: none; background: transparent;");
+        m_projectSearchCountLabel->setStyleSheet("color: palette(bright-text); font-size: 10px; font-weight: bold; border: none; background: transparent;");
         m_projectSearchCountLabel->setText("0/0");
         m_projectSearchPrevBtn->setEnabled(false);
         m_projectSearchNextBtn->setEnabled(false);
@@ -1303,7 +1306,7 @@ void MainWindow::onProjectSearchTextChanged(const QString& text) {
     }
 
     m_projectSearchIndex = 0;
-    m_projectSearchCountLabel->setStyleSheet("color: #f1fa8c; font-size: 10px; font-weight: bold; border: none; background: transparent;");
+    m_projectSearchCountLabel->setStyleSheet("color: palette(link-visited); font-size: 10px; font-weight: bold; border: none; background: transparent;");
     m_projectSearchCountLabel->setText(QString("1/%1").arg(m_projectSearchMatches.size()));
     m_projectSearchPrevBtn->setEnabled(m_projectSearchMatches.size() > 1);
     m_projectSearchNextBtn->setEnabled(m_projectSearchMatches.size() > 1);
@@ -1693,6 +1696,11 @@ void MainWindow::applyProjectExplorerFilter() {
 
 void MainWindow::openProjectAtPath(const QString& dirPath) {
     if (dirPath.isEmpty() || !QDir(dirPath).exists()) return;
+    if (m_projectMgr->hasOpenProject() && !m_projectMgr->saveProjectFile()) {
+        QMessageBox::warning(this, QStringLiteral("Save Project Failed"),
+                             QStringLiteral("The current project could not be saved. Check file permissions and available disk space before opening another project."));
+        return;
+    }
 
     if (m_agentSession) m_agentSession->cancel();
     m_summaryWorker->cancelProjectWork();
@@ -1782,13 +1790,22 @@ void MainWindow::onOpenFolder() {
 }
 
 void MainWindow::onCloseAllProjects() {
-    if (!m_tabWidget->closeAllDocuments()) return;
+    if (m_projectMgr->hasOpenProject() && !m_projectMgr->saveProjectFile()) {
+        QMessageBox::warning(this, QStringLiteral("Save Project Failed"),
+                             QStringLiteral("The project could not be saved. Check file permissions and available disk space."));
+        return;
+    }
+    if (!m_tabWidget->closeProjectDocuments()) return;
     if (m_agentSession) m_agentSession->cancel();
     m_summaryWorker->cancelProjectWork();
     if (auto* helper = revealHelperForTree(m_projectTree, m_fsModel)) {
         helper->cancel();
     }
-    m_projectMgr->closeProject();
+    if (!m_projectMgr->closeProject()) {
+        QMessageBox::warning(this, QStringLiteral("Close Project Failed"),
+                             QStringLiteral("The project metadata could not be saved, so the project remains open."));
+        return;
+    }
     m_tabWidget->setProjectRootPath({});
     m_projectPathLabel->setText("-");
     m_projectPathLabel->setToolTip({});
@@ -1796,7 +1813,7 @@ void MainWindow::onCloseAllProjects() {
     ConfigManager::instance().setLastProjectPath({});
     m_inspectorDock->setActiveFile({});
     updateCentralViewState();
-    statusBar()->showMessage("All projects closed.", 3000);
+    statusBar()->showMessage("Project closed. External documents remain open.", 3000);
 }
 
 void MainWindow::onCompareUnsavedDiff(CodeEditor* targetEditor) {
@@ -1878,37 +1895,8 @@ void MainWindow::onActiveEditorChanged(CodeEditor* editor) {
 }
 
 void MainWindow::onFindReplaceDialog() {
-    auto* dlg = new QDialog(this);
-    dlg->setAttribute(Qt::WA_DeleteOnClose);
-    dlg->setWindowTitle("Find & Replace");
-    auto* lay = new QVBoxLayout(dlg);
-    auto* findEdit = new QLineEdit(dlg); findEdit->setPlaceholderText("Find text...");
-    auto* replEdit = new QLineEdit(dlg); replEdit->setPlaceholderText("Replace with...");
-    auto* btnRow = new QHBoxLayout();
-    auto* findNextBtn = new QPushButton("Find Next", dlg);
-    auto* replBtn = new QPushButton("Replace", dlg);
-    auto* replAllBtn = new QPushButton("Replace All", dlg);
-    btnRow->addWidget(findNextBtn); btnRow->addWidget(replBtn); btnRow->addWidget(replAllBtn);
-    lay->addWidget(findEdit); lay->addWidget(replEdit); lay->addLayout(btnRow);
-
-    connect(findNextBtn, &QPushButton::clicked, dlg, [this, findEdit]() {
-        if (auto* e = m_tabWidget->currentEditor()) e->find(findEdit->text());
-    });
-    connect(replBtn, &QPushButton::clicked, dlg, [this, findEdit, replEdit]() {
-        if (auto* e = m_tabWidget->currentEditor(); e && !e->isReadOnly()) {
-            if (e->textCursor().selectedText() == findEdit->text()) e->textCursor().insertText(replEdit->text());
-            e->find(findEdit->text());
-        }
-    });
-    connect(replAllBtn, &QPushButton::clicked, dlg, [this, findEdit, replEdit]() {
-        auto* e = m_tabWidget->currentEditor();
-        if (!e || e->isReadOnly() || findEdit->text().isEmpty()) return;
-        e->moveCursor(QTextCursor::Start);
-        e->textCursor().beginEditBlock();
-        while (e->find(findEdit->text())) e->textCursor().insertText(replEdit->text());
-        e->textCursor().endEditBlock();
-    });
-    dlg->show();
+    auto* dialog = new FindReplaceDialog(m_tabWidget->currentEditor(), this);
+    dialog->show();
 }
 
 void MainWindow::populateThemeMenu() {
@@ -1924,6 +1912,14 @@ void MainWindow::populateThemeMenu() {
         act->setChecked(ConfigManager::instance().activeTheme() == name);
         connect(act, &QAction::triggered, this, [name]() { ConfigManager::instance().setActiveTheme(name); });
     }
+
+    m_themeMenu->addSeparator();
+    QAction* colorButtons = m_themeMenu->addAction("Color-code Action Buttons");
+    colorButtons->setCheckable(true);
+    colorButtons->setChecked(ConfigManager::instance().colorCodedButtons());
+    connect(colorButtons, &QAction::triggered, this, [](bool checked) {
+        ConfigManager::instance().setColorCodedButtons(checked);
+    });
 }
 
 void MainWindow::populateWindowMenu() {
@@ -1978,6 +1974,18 @@ void MainWindow::closeEvent(QCloseEvent* event) {
     }
     if (m_agentSession) m_agentSession->cancel();
     ConfigManager::instance().setWindowGeometryAndState(saveGeometry(), saveState());
-    m_projectMgr->saveProjectFile();
+    while (m_projectMgr->hasOpenProject() && !m_projectMgr->saveProjectFile()) {
+        const auto answer = QMessageBox::warning(
+            this,
+            QStringLiteral("Save Project Failed"),
+            QStringLiteral("The project metadata could not be saved.\n\nRetry, exit without saving the project metadata, or cancel closing?"),
+            QMessageBox::Retry | QMessageBox::Discard | QMessageBox::Cancel,
+            QMessageBox::Retry);
+        if (answer == QMessageBox::Cancel) {
+            event->ignore();
+            return;
+        }
+        if (answer == QMessageBox::Discard) break;
+    }
     event->accept();
 }

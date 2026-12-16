@@ -173,6 +173,7 @@ target_link_libraries(tst_editorpreferences PRIVATE aide_test_support)
 
 aide_add_qt_test(tst_uihelpers
     tst_uihelpers.cpp
+    "${CMAKE_SOURCE_DIR}/src/ui/FindReplaceDialog.cpp"
     "${CMAKE_SOURCE_DIR}/src/core/ModelPresets.cpp"
     "${CMAKE_SOURCE_DIR}/src/ui/AppIcon.cpp"
     "${CMAKE_SOURCE_DIR}/src/ui/AgentDock.cpp"

@@ -2,6 +2,7 @@
 #include "AgentSessionBrowserDialog.h"
 #include "MarkdownRenderer.h"
 #include "../agent/AgentTaskTemplates.h"
+#include "../syntax/ColorScheme.h"
 #include <QColor>
 #include <QComboBox>
 #include <QDesktopServices>
@@ -31,13 +32,13 @@ bool isSameSessionFile(const QString& a, const QString& b) {
 }
 
 QColor statusColor(const QString& status) {
-    if (status == QStringLiteral("completed")) return QColor(QStringLiteral("#50fa7b"));
-    if (status == QStringLiteral("running")) return QColor(QStringLiteral("#8be9fd"));
+    if (status == QStringLiteral("completed")) return ColorScheme::semanticColor(SemanticColor::Success);
+    if (status == QStringLiteral("running")) return ColorScheme::semanticColor(SemanticColor::Info);
     if (status == QStringLiteral("paused") || status == QStringLiteral("cancelled")) {
-        return QColor(QStringLiteral("#ffb86c"));
+        return ColorScheme::semanticColor(SemanticColor::Warning);
     }
-    if (status == QStringLiteral("error")) return QColor(QStringLiteral("#ff5555"));
-    return QColor(QStringLiteral("#f8f8f2"));
+    if (status == QStringLiteral("error")) return ColorScheme::semanticColor(SemanticColor::Error);
+    return QGuiApplication::palette().color(QPalette::Text);
 }
 
 QString formatScopeTarget(const AgentSessionSummary& s) {
@@ -86,7 +87,7 @@ AgentSessionBrowserDialog::AgentSessionBrowserDialog(AgentSession* session, QWid
     m_statusFilterCombo->addItem(QStringLiteral("Running"), QStringLiteral("running"));
 
     m_countLabel = new QLabel(QStringLiteral("0 sessions"), this);
-    m_countLabel->setStyleSheet(QStringLiteral("color: #888899; font-weight: bold;"));
+    m_countLabel->setStyleSheet(QStringLiteral("color: palette(placeholder-text); font-weight: bold;"));
 
     m_refreshBtn = new QPushButton(QStringLiteral("Refresh"), this);
     m_openFolderBtn = new QPushButton(QStringLiteral("Open Folder"), this);
@@ -165,18 +166,12 @@ AgentSessionBrowserDialog::AgentSessionBrowserDialog(AgentSession* session, QWid
     m_openResultBtn = new QPushButton(QStringLiteral("Open Result"), this);
     m_openResultBtn->setObjectName(QStringLiteral("browserOpenResultButton"));
     m_openResultBtn->setToolTip(QStringLiteral("Open this session's final report in the Markdown viewer"));
-    m_openResultBtn->setStyleSheet(
-        "QPushButton { background-color: #bd93f9; color: #191a24; font-weight: bold; border-radius: 4px; padding: 5px 12px; }"
-        "QPushButton:hover { background-color: #caa6ff; }"
-        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_openResultBtn, SemanticColor::Accent, 5, 12);
 
     m_newTaskFromResultBtn = new QPushButton(QStringLiteral("New Task from Result..."), this);
     m_newTaskFromResultBtn->setObjectName(QStringLiteral("browserNewTaskFromResultButton"));
     m_newTaskFromResultBtn->setToolTip(QStringLiteral("Open Agent Task Wizard with this session's result prefilled as the goal"));
-    m_newTaskFromResultBtn->setStyleSheet(
-        "QPushButton { background-color: #50fa7b; color: #191a24; font-weight: bold; border-radius: 4px; padding: 5px 12px; }"
-        "QPushButton:hover { background-color: #69ff94; }"
-        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_newTaskFromResultBtn, SemanticColor::Success, 5, 12);
 
     m_loadInDockBtn = new QPushButton(QStringLiteral("Load in Dock"), this);
     m_loadInDockBtn->setObjectName(QStringLiteral("browserLoadInDockButton"));
@@ -185,18 +180,12 @@ AgentSessionBrowserDialog::AgentSessionBrowserDialog(AgentSession* session, QWid
     m_resumeBtn = new QPushButton(QStringLiteral("Resume"), this);
     m_resumeBtn->setObjectName(QStringLiteral("browserResumeButton"));
     m_resumeBtn->setToolTip(QStringLiteral("Resume this unfinished session from its saved journal"));
-    m_resumeBtn->setStyleSheet(
-        "QPushButton { background-color: #8be9fd; color: #191a24; font-weight: bold; border-radius: 4px; padding: 5px 12px; }"
-        "QPushButton:hover { background-color: #a4f0ff; }"
-        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_resumeBtn, SemanticColor::Info, 5, 12);
 
     m_deleteBtn = new QPushButton(QStringLiteral("Delete"), this);
     m_deleteBtn->setObjectName(QStringLiteral("browserDeleteButton"));
     m_deleteBtn->setToolTip(QStringLiteral("Delete the selected session journal from disk"));
-    m_deleteBtn->setStyleSheet(
-        "QPushButton { background-color: #ff5555; color: #ffffff; font-weight: bold; border-radius: 4px; padding: 5px 12px; }"
-        "QPushButton:hover { background-color: #ff6e6e; }"
-        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_deleteBtn, SemanticColor::Error, 5, 12);
 
     auto* closeBtn = new QPushButton(QStringLiteral("Close"), this);
 
@@ -249,6 +238,13 @@ QString AgentSessionBrowserDialog::selectedSessionFilePath() const {
 
 int AgentSessionBrowserDialog::visibleSessionCount() const {
     return m_filteredSessions.size();
+}
+
+void AgentSessionBrowserDialog::showModeless() {
+    setModal(false);
+    show();
+    raise();
+    activateWindow();
 }
 
 bool AgentSessionBrowserDialog::matchesFilters(const AgentSessionSummary& summary) const {

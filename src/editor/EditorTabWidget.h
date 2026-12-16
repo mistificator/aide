@@ -1,7 +1,10 @@
 // src/editor/EditorTabWidget.h
 #pragma once
 #include <QTabWidget>
+#include <QSet>
 #include "CodeEditor.h"
+
+class QFileSystemWatcher;
 
 enum class MarkdownTabViewMode {
     RawMarkdown = 0,
@@ -34,6 +37,8 @@ public:
     bool saveAllDocuments();
     bool closeDocument(int index);
     bool closeAllDocuments();
+    bool closeProjectDocuments();
+    bool confirmExternalSave(const QStringList& filePaths, bool* proceed);
 
     static bool isMarkdownEditor(const CodeEditor* ed);
     static void openContainingFolder(const QString& fileOrDirPath);
@@ -58,8 +63,13 @@ private:
     void registerEditor(CodeEditor* ed);
     void updateTabTitle(CodeEditor* ed);
     bool maybeSave(CodeEditor* ed);
+    void watchEditorFile(CodeEditor* ed);
+    void handleExternalFileChange(const QString& filePath);
+    bool showSaveError(CodeEditor* ed);
 
     QString m_projectRootPath;
     ProjectMode m_projectMode = ProjectMode::Code;
     QVector<SkillDefinition> m_availableSkills;
+    QFileSystemWatcher* m_fileWatcher = nullptr;
+    QSet<QString> m_externalChangePrompts;
 };

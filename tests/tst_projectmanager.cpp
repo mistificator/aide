@@ -8,6 +8,7 @@ class TestProjectManager : public QObject {
 private slots:
     void initTestCase();
     void opensScansAndPersistsProject();
+    void switchingProjectsSavesPrompts();
     void cancelledOpenRestoresPreviousProject();
     void summaryLifecycleAndHashes();
     void subprojectsOwnershipAndDirtyOrdering();
@@ -248,6 +249,29 @@ void TestProjectManager::renameDeleteAndWikiExport() {
     QVERIFY(!QFileInfo::exists(newPath));
     QVERIFY(!project.allProjectFileRelPaths().contains(QStringLiteral("src/new.cpp")));
     QVERIFY(!project.deleteProjectFile(newPath));
+}
+
+void TestProjectManager::switchingProjectsSavesPrompts() {
+    QTemporaryDir first;
+    QTemporaryDir second;
+    QVERIFY(first.isValid() && second.isValid());
+    QVERIFY(TestUtils::writeFile(first.filePath("first.txt"), "first"));
+    QVERIFY(TestUtils::writeFile(second.filePath("second.txt"), "second"));
+
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(first.path()));
+    project.setProjectSystemPrompt(QStringLiteral("First project rules"));
+    project.updateFileUserPrompt(QStringLiteral("first.txt"), QStringLiteral("First file instructions"));
+    QVERIFY(project.openProjectFolder(second.path()));
+    QCOMPARE(project.projectRootPath(), QDir::cleanPath(second.path()));
+    project.setProjectSystemPrompt(QStringLiteral("Second project rules"));
+
+    QVERIFY(project.openProjectFolder(first.path()));
+    QCOMPARE(project.projectSystemPrompt(), QStringLiteral("First project rules"));
+    QCOMPARE(project.fileContext(QStringLiteral("first.txt")).userPrompt,
+             QStringLiteral("First file instructions"));
+    QVERIFY(project.openProjectFolder(second.path()));
+    QCOMPARE(project.projectSystemPrompt(), QStringLiteral("Second project rules"));
 }
 
 QTEST_GUILESS_MAIN(TestProjectManager)

@@ -11,7 +11,9 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
 ### 1. Editor & Streaming AI Code Transformations
 * **Multi-Document Tabbed Interface**: Built on `QTabWidget` and `QPlainTextEdit` with line numbering, active line highlighting, syntax highlighting, and tab state badges for unsaved edits (`*`) and active AI tasks (`[AI]`).
 * **Per-Document Non-Blocking AI Lock**: Triggering an AI operation locks only the target editor tab into read-only mode with an overlay banner and a **Cancel** button, leaving all other open documents completely responsive.
-* **Buffered Streaming with Atomic Undo (`Ctrl+Z`)**: Network tokens are buffered while the model responds. Only a successfully completed response is inserted into the document, as one edit block, so an entire AI edit can be reverted with a single `Ctrl+Z`. Truncated responses are rejected instead of leaving partial code in the editor.
+* **Incremental Streaming with Atomic Undo (`Ctrl+Z`)**: Network tokens are inserted incrementally while the model responds, without duplicating the completed response. One edit block covers the entire AI edit, so it can be reverted with a single `Ctrl+Z`. Truncated responses are rejected and streamed changes are rolled back instead of leaving partial code in the editor.
+* **Encoding and External-Change Safety**: UTF-8 (with or without BOM), UTF-16 LE/BE BOM, and Latin-1 fallback are supported. Saving preserves the original BOM and dominant line endings, verifies complete atomic writes, and offers explicit UTF-8 conversion when characters cannot be represented. Binary files and invalid declared Unicode are rejected. Disk-content hashes and file watching prevent silent overwrites: clean buffers reload automatically, while modified buffers prompt before reload or overwrite.
+* **Find & Replace (`Ctrl+F`)**: Search forward/backward with wrap-around, match-case and whole-word options, regular expressions with capture-group replacements, single/all replacement, match/error feedback, and persistent search/replace history.
 * **Safe Failure and Cancellation**: Network errors, timeouts, and **Cancel** leave the original document unchanged. Cancellation before a response is applied does not invoke editor undo or revert unrelated user edits.
 * **Multi-Turn Continuation & Follow-Ups**: Continue cut-off generations seamlessly from the exact stopping point (`Continue Last AI Generation`) or send follow-up instructions (`Continue Last AI Request (Follow-up)...`) while preserving full conversation history.
 * **Two-Pane Side-by-Side Diff Viewer (`Ctrl+D`)**: Built-in LCS diff viewer with synchronized scrollbars and syntax highlighting to compare unsaved editor changes against disk or inspect AI-generated code replacements before applying them.
@@ -37,6 +39,7 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
 
 ### 3. Hierarchical Project Context & Subprojects (`.aide`)
 * **Project-Wide Code / Documents Mode**: Choose **AI Mode: Code** or **Documents / Book** in the Project Explorer. The root `.aide` file stores the choice as `"project_mode": "code"` or `"documents"`; it applies to all nested subprojects and open editors. Document mode substitutes writing-oriented action labels and prompt templates, including document and collection summaries. Both prompt sets can be edited independently in **AI -> Preferences -> Prompts**. Existing projects default to Code, and switching modes preserves existing summaries without automatically regenerating them.
+* **Persistent Project State**: Project and per-file prompts are saved before switching or closing projects. **Close Project** closes project documents while preserving unrelated external tabs; **Window -> Close All Documents** is available separately. Save failures keep the project open and are reported to the user.
 * **Nested "Matryoshka" Subprojects**:
   * Supports both **Standalone `.aide` Subprojects** (stored in `<subfolder>/<subfolder>.aide`) and **Virtual Subprojects** (stored inside the parent `.aide` file).
   * Convert any folder between a Virtual Subproject and a Standalone `.aide` file via the Project Explorer context menu without touching source files on disk; existing file summaries migrate automatically.
@@ -52,9 +55,9 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
 
 ### 4. Guided Agent Sessions for Large Projects
 * **Task Wizard (`AI -> Project -> Agent Session (Auto Context)...`, `Ctrl+Shift+A`)**: Guided templates cover Explore, Diagnose, Fix Bug, Small Feature, Refactor, Documentation, Draft Tests, and Document Edit. The wizard collects the goal, expected/actual behavior, acceptance criteria, hard constraints, scope, skills, step/file limits, and access mode, then shows the generated pinned task before launch.
-* **Technically Enforced Access Modes**: Read-only and Plan-only modes reject `apply_patch`. Edit mode requires individual diff approval. A blank scope means the project root; a file/directory scope is enforced for every read, search, and patch, including `..`, absolute-path, and symlink escape checks. The maximum changed-file count includes files changed before resuming a session.
+* **Technically Enforced Access Modes**: Read-only and Plan-only modes reject `apply_patch`. Edit mode requires individual diff approval. A blank scope means the project root; a file/directory scope is enforced for every read, search, and patch, including `..`, absolute-path, and external-file checks. Internal project symlinks are skipped to prevent recursive traversal, while links leading outside the project remain available for virtual workspaces assembled from other projects. The maximum changed-file count includes files changed before resuming a session.
 * **One Action per Response**: Uses strict JSON actions through the existing AI task queue and does not depend on native tool calling. This keeps requests serial and works with small local models served by Ollama, KoboldCpp, or OpenAI-compatible servers.
-* **Bounded Workspace Navigation**: Built-in `search_files`, `search_text`, `outline_file`, and `read_file` actions search first and return bounded excerpts. Exact source reads are limited to 400 lines / 30,000 characters per call. There are deliberately no shell, terminal, build, test, MCP, or other external-tool actions.
+* **Bounded Workspace Navigation**: Built-in `search_files`, `search_text`, `outline_file`, and `read_file` actions search first and return bounded excerpts. Exact source reads are limited to 500 lines / 50,000 characters per call (and an 8 MiB source-file safety limit). There are deliberately no shell, terminal, build, test, MCP, or other external-tool actions.
 * **Persistent, Budget-Compacted Context**: The complete goal, constraints, access policy, and changed-file state stay pinned. Before each step AIDE tries successively smaller event budgets, aggregates old actions and failures, and reduces excerpts without altering the full journal on disk under `~/.aide/agent-sessions/<project-hash>/<session-id>.json`. If the fixed goal/instructions themselves cannot fit, the session stops with an explicit error rather than silently truncating them. Unfinished sessions can be resumed after cancellation, errors, or the step limit.
 * **Verified, User-Approved Patches**: `apply_patch` requires the SHA-256 returned by a current read and a unique exact `old_text` fragment. Every proposal is shown in a diff dialog and is applied only to an unsaved editor buffer, never directly to disk. The user reviews and saves the result.
 * **Small-Model Loop Guards**: Consecutive invalid responses, repeated identical actions, output truncation, context overflow, and the step limit stop or pause the session with a visible reason. The **AI Agent** dock exposes Task Wizard, Resume, Cancel, selected Skills, Activity, and State / Result.
@@ -62,6 +65,7 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
 ### 5. Read-Only Git Change Review
 * **Configurable Git Discovery**: Leave **AI -> Preferences -> Behavior & Summary Rules -> Git Executable** empty to auto-detect `git` from `PATH`, or select an explicit executable. The **AI -> Project -> Review Git Changes...** action is enabled only for Code projects located inside a Git repository.
 * **Conservative Read-Only Commands**: Integration uses repository discovery, status, log, diff, and untracked-file enumeration only. It sets `GIT_OPTIONAL_LOCKS=0`, disables terminal prompts, pager, external diff drivers, and textconv, and never stages, commits, checks out, fetches, pulls, or otherwise modifies the repository. Git is not exposed as a general shell or agent tool.
+* **Asynchronous, Bounded Discovery**: Repository detection, history, and change enumeration run through `QThreadPool` with progress feedback; stale results are ignored after a newer request or project switch. Scanning excludes `.git`, build/output, dependency, cache, and virtual-environment directories.
 * **Useful Default Range**: With staged, unstaged, or untracked changes, the default review is `HEAD -> working tree`. For a clean working tree, it is `first parent -> last commit`, including root-commit and merge-aware handling. The review dialog also allows any two commits from recent history and shows a diff preview before starting.
 * **Bounded, Honest Review Context**: Patch output and untracked files have explicit size limits. Untracked symlinks and common secret-file names (`.env`, private keys, credential files) are listed without reading their contents. Oversized input is further reduced at file-section boundaries to fit the model context; every truncated or context-limited review is visibly marked, and the model is instructed not to claim complete coverage or unexecuted build/test validation.
 * **Streaming Review Results**: Findings arrive in the standard Markdown result window with severity ordering, file/line references, cancellation, and follow-up requests.
@@ -82,7 +86,8 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
      * **Open & Replace in Editor (Unsaved)** (reversible via `Ctrl+Z`)
      * **View Diff...** (two-pane comparison against the existing project file on disk)
      * **Open as New Tab**
-     * **Save File / Fragment As...** or **Save All Detected Files...**
+     * **Save File / Fragment As...** or **Save All Detected Files...** (with unsaved-open-document protection and reported partial failures)
+* **Resilient Result Window**: The two-row toolbar leaves room for document controls. Long saved-file names and status messages are elided to fit the available width, retain the full text in tooltips/accessibility text, and no longer force the window wider or prevent shrinking it.
 
 ### 8. Docks, Token Guard & Dynamic KDE Syntax Highlighting
 * **AI Context Inspector Dock**: Inspect and edit the active **Document** summary and instructions, switch between the root project and any **Subproject** scope (with in-place Markdown editing and `Continue` generation), and preview the assembled **Effective Context** with character and token estimates.
@@ -91,6 +96,7 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
 * **AI API Debug Console Dock**: Logs raw HTTP requests/responses, optional SSE/NDJSON stream chunks, completion statistics, and local LLM process `stdout`/`stderr`.
 * **Context Window & Token Limit Check**: Automatically estimates prompt + output token requirements before execution and offers an interactive dialog to raise `Context Window` and `Max Output Tokens` (with optional saving to the active profile) if limits are exceeded.
 * **Dynamic KDE Kate XML Syntax Highlighting**: Ships with built-in support for C, C++, Python, Bash, SQL, and JavaScript, plus an indexer in `Edit -> File Types & Syntax Preferences...` that fetches and installs any of the 300+ syntax XML definitions from the official KDE `syntax-highlighting` repository or imports local `.xml` files.
+* **Palette-Aware Interface Themes**: Editor, docks, dialogs, Markdown views, status indicators, and code-diff controls use `QPalette` and semantic colors that follow the active dark/light theme. Open Markdown views refresh when the theme changes. Color-coded action buttons are enabled by default and can be toggled via **View -> Color Scheme -> Color-code Action Buttons**; disabling the option uses neutral buttons from the active palette.
 * **Localization**: Configurable output language in `AI -> Preferences -> Behavior & Summary Rules` instructing the LLM to write Markdown explanations, summaries, and code comments in your preferred language.
 
 ---
@@ -142,11 +148,11 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
 | Directory | Primary Classes | Responsibilities |
 | :--- | :--- | :--- |
 | `src/core/` | `ConfigManager`, `ModelPresets`, `GitRepository`, `ProjectManager`, `AgentInstructions`, `SkillRegistry` | Manages global configuration, hierarchical `AGENTS.md` instructions, user/project skill discovery, connection profiles, prompt history, root and nested `.aide` files, virtual subprojects, `SHA-256` verification, and Wiki export. |
-| `src/editor/` | `CodeEditor`, `EditorTabWidget` | Line number gutter, per-tab AI lock banner, atomic completed-response edits, Raw/Rendered/Extended Markdown tab modes, and OS Explorer/Terminal launchers. |
+| `src/editor/` | `CodeEditor`, `EditorTabWidget` | Line number gutter, encoding/BOM/EOL preservation, external-change protection, per-tab AI lock banner, incremental atomic AI edits, Raw/Rendered/Extended Markdown tab modes, and OS Explorer/Terminal launchers. |
 | `src/ai/` | `AiProvider`, `AiTaskQueue`, `ContextBroker`, `SummaryWorker` | Asynchronous NDJSON/SSE streaming, `<think>` tag separation, truncation detection, prompt/output context budgeting, connection-gated two-tier FIFO queue, and bottom-up file/subproject/project summary scheduling. |
 | `src/agent/` | `AgentSession`, `AgentTaskTemplates`, `WorkspaceTools` | Guided task definitions, strict-JSON agent loop, persistent budget-compacted state, enforced scope/access/file limits, bounded project search/read, and SHA-256-checked diff-approved unsaved patches. |
 | `src/syntax/` | `LexicalHighlighter`, `ColorScheme`, `ThemeAndSyntaxDownloader` | KDE Kate XML syntax parsing, MIME/extension mapping, Dracula/Monokai/GitHub-Light themes, and Windows dark title bar / Fusion proxy styling. |
-| `src/ui/` | `MainWindow`, `AgentDock`, `AgentTaskWizard`, `GitReviewDialog`, `ContextInspectorDock`, `SkillSelectionComboBox`, `AiPreferencesDialog`, `LocalLlmProcessManager`, `ProjectPromptResultDialog`, `DiffViewerDialog`, `RecursiveSummaryDialog`, `PromptHistoryDock`, `AiTaskQueueDock`, `AiDebugConsoleDock`, `EditorPreferencesDialog`, `MarkdownRenderer`, `AppIcon` | Full GUI layout, agent session controls and trace, checkbox-based skill selection, local LLM process lifecycle, Markdown/LaTeX rendering, code block extraction, two-pane diffing, and preference dialogs. |
+| `src/ui/` | `MainWindow`, `AgentDock`, `AgentTaskWizard`, `GitReviewDialog`, `FindReplaceDialog`, `ContextInspectorDock`, `SkillSelectionComboBox`, `AiPreferencesDialog`, `LocalLlmProcessManager`, `ProjectPromptResultDialog`, `DiffViewerDialog`, `RecursiveSummaryDialog`, `PromptHistoryDock`, `AiTaskQueueDock`, `AiDebugConsoleDock`, `EditorPreferencesDialog`, `MarkdownRenderer`, `AppIcon` | Full GUI layout, agent session controls and trace, asynchronous Git review, find/replace, checkbox-based skill selection, local LLM process lifecycle, Markdown/LaTeX rendering, code block extraction, two-pane diffing, and preference dialogs. |
 | `src/tools/` | `IconGenerator` | Build-time utility that procedurally renders `aide.ico`, `aide.svg`, and action SVG icons. |
 
 ---
@@ -200,7 +206,7 @@ cmake --build build --config Release --parallel
 ```
 
 ### Run Automated Tests
-The separate `tests/` subproject uses Qt Test and builds by default when `BUILD_TESTING=ON`. Its 19 test programs cover configuration and project storage, instructions and skills, proxy rules, model/task presets, context budgeting and compaction, chunked summaries, AI providers and streaming, task queue behavior, agent sessions, workspace search/read/patch operations, read-only Git integration, editors and tabs, syntax highlighting/downloads, and key UI helpers.
+The separate `tests/` subproject uses Qt Test and builds by default when `BUILD_TESTING=ON`. Its 20 test programs cover configuration and project storage, instructions and skills, proxy rules, model/task presets, context budgeting and compaction, chunked summaries, AI providers and streaming, task queue behavior, agent sessions, workspace search/read/patch operations, read-only Git integration, editors and tabs, encoding/external-change handling, syntax highlighting/downloads, and key UI helpers.
 
 AI tests use an in-process fake HTTP server on loopback for Ollama, OpenAI-compatible, and KoboldCpp-style responses, including errors, delays, and streaming. They never require an external LLM. GUI tests run with Qt's `offscreen` platform plugin, and temporary directories isolate user settings and project files.
 
@@ -334,7 +340,7 @@ description: Review project architecture and module boundaries.
 | `Ctrl + N` | New Document |
 | `Ctrl + O` | Open File... |
 | `Ctrl + Shift + O` | Open Folder / Project... |
-| `Ctrl + Shift + W` | Close All Projects |
+| `Ctrl + Shift + W` | Close Project (external documents remain open) |
 | `Ctrl + S` | Save Current Document (schedules background summary if enabled) |
 | `Ctrl + Shift + S` | Save Current Document As... |
 | `Ctrl + Alt + S` | Save All Modified Documents |

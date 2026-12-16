@@ -18,6 +18,7 @@ private slots:
     void openAiStreamingAndReasoning();
     void koboldNativeRequests();
     void reportsHttpAndTruncationErrors();
+    void rejectsMalformedResponsesAndHttp200Errors();
     void abortAndTimeout();
 
 private:
@@ -357,6 +358,39 @@ void TestAiProvider::abortAndTimeout() {
         QVERIFY(timedOut.wait(7000));
         QCOMPARE(timedOut.first().at(0).toString(), QStringLiteral("timeout"));
     }
+}
+
+void TestAiProvider::rejectsMalformedResponsesAndHttp200Errors() {
+    auto checkResponse = [](const FakeHttpResponse& response, bool stream, AiBackendType backend,
+                            const QString& expectedError) {
+        FakeLlmServer server;
+        if (!server.start()) return false;
+        server.enqueueResponse(response);
+        AiProvider provider;
+        QSignalSpy errors(&provider, &AiProvider::requestError);
+        QSignalSpy finished(&provider, &AiProvider::requestFinished);
+        provider.sendRequest(QStringLiteral("protocol"), {}, QStringLiteral("Prompt"), stream,
+                             configFor(server, backend));
+        return errors.wait(5000) && errors.first().at(1).toString().contains(expectedError) && finished.isEmpty();
+    };
+
+    FakeHttpResponse malformedJson;
+    malformedJson.body = "not-json";
+    QVERIFY(checkResponse(malformedJson, false, AiBackendType::Ollama, QStringLiteral("Invalid JSON response")));
+
+    FakeHttpResponse http200Error;
+    http200Error.body = R"({"error":{"message":"model unavailable"}})";
+    QVERIFY(checkResponse(http200Error, false, AiBackendType::Ollama, QStringLiteral("model unavailable")));
+
+    FakeHttpResponse malformedNdjson;
+    malformedNdjson.body = "{\"response\":\"partial\"}\nnot-json\n";
+    QVERIFY(checkResponse(malformedNdjson, true, AiBackendType::Ollama, QStringLiteral("Invalid JSON in Ollama stream")));
+
+    FakeHttpResponse malformedSse;
+    malformedSse.contentType = "text/event-stream";
+    malformedSse.chunks = {"data: {not-json}\n\n", "data: [DONE]\n\n"};
+    QVERIFY(checkResponse(malformedSse, true, AiBackendType::OpenAiCompatible,
+                          QStringLiteral("Invalid JSON in SSE stream")));
 }
 
 QTEST_GUILESS_MAIN(TestAiProvider)

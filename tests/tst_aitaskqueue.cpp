@@ -2,6 +2,7 @@
 #include <QTemporaryDir>
 #include "ai/AiProvider.h"
 #include "ai/AiTaskQueue.h"
+#include "core/PathUtils.h"
 #include "fakellmserver.h"
 #include "testutils.h"
 
@@ -17,6 +18,9 @@ private slots:
     void contextFailureDoesNotBlockNextTask();
     void activeCancellationContinuesQueue();
     void editorTaskLifecycle();
+    void editorUsesStableRangesAndStreamsWithoutDuplication();
+    void staleEditorRevisionFailsBeforeRequest();
+    void pathIdentityUsesPlatformCaseRules();
 
 private:
     static AiTask task(const QString& id, TaskPriority priority = TaskPriority::High_UserAction);
@@ -79,7 +83,8 @@ void TestAiTaskQueue::disconnectedQueueDefaultsAndCancellation() {
     QCOMPARE(prepared.maxOutputTokens, ConfigManager::instance().aiConfig().maxOutputCodeTokens);
     QCOMPARE(prepared.contextWindow, ConfigManager::instance().aiConfig().contextWindow);
     QVERIFY(prepared.expectedTokens > 0);
-    QVERIFY(queue.hasPendingOrActiveTask(input.targetType, input.filePath.toUpper()));
+    QCOMPARE(queue.hasPendingOrActiveTask(input.targetType, input.filePath.toUpper()),
+             PathUtils::caseSensitivity() == Qt::CaseInsensitive);
     QSignalSpy cancelled(&queue, &AiTaskQueue::taskCancelled);
     queue.cancelTaskById(id);
     QCOMPARE(cancelled.size(), 1);
@@ -97,7 +102,7 @@ void TestAiTaskQueue::backgroundCoalescingAndBatchCancellation() {
     const QString firstId = queue.enqueueTask(first);
     AiTask replacement = first;
     replacement.taskId.clear();
-    replacement.filePath = QStringLiteral("src/file.CPP");
+    replacement.filePath = first.filePath;
     replacement.fileSha256 = QStringLiteral("new-sha");
     replacement.userPrompt = QStringLiteral("New prompt");
     QCOMPARE(queue.enqueueTask(replacement), firstId);
@@ -229,6 +234,92 @@ void TestAiTaskQueue::editorTaskLifecycle() {
     QCOMPARE(editor.toPlainText(), QStringLiteral("int updated = 2;"));
     QVERIFY(!editor.isAiBusy());
     QVERIFY(editor.document()->isModified());
+}
+
+void TestAiTaskQueue::editorUsesStableRangesAndStreamsWithoutDuplication() {
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configureServer(server);
+    FakeHttpResponse streamed;
+    streamed.chunks = {
+        "{\"response\":\"new selected\"}\n",
+        "{\"response\":\" text\",\"done\":true}\n"
+    };
+    streamed.chunkIntervalMs = 5;
+    server.enqueueResponse(streamed);
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    CodeEditor editor;
+    editor.setPlainText(QStringLiteral("prefix old suffix"));
+    QTextCursor originalSelection = editor.textCursor();
+    originalSelection.setPosition(7);
+    originalSelection.setPosition(10, QTextCursor::KeepAnchor);
+    editor.setTextCursor(originalSelection);
+    const int revision = editor.document()->revision();
+
+    AiTask editTask = task(QStringLiteral("stable-stream"));
+    editTask.targetType = TaskTargetType::ModifyEditorCode;
+    editTask.targetEditor = &editor;
+    editTask.editorSelectionStart = 7;
+    editTask.editorSelectionEnd = 10;
+    editTask.editorDocumentRevision = revision;
+    editTask.stream = true;
+
+    QTextCursor differentSelection = editor.textCursor();
+    differentSelection.setPosition(0);
+    differentSelection.setPosition(6, QTextCursor::KeepAnchor);
+    editor.setTextCursor(differentSelection);
+    QSignalSpy completed(&queue, &AiTaskQueue::taskCompleted);
+    QSignalSpy failed(&queue, &AiTaskQueue::taskFailed);
+    queue.enqueueTask(editTask);
+    queue.setLlmConnected(true);
+    QVERIFY(TestUtils::waitUntil([&] { return !completed.isEmpty() && queue.isIdle(); }));
+    QCOMPARE(failed.size(), 0);
+    QCOMPARE(editor.toPlainText(), QStringLiteral("prefix new selected text suffix"));
+    QCOMPARE(editor.toPlainText().count(QStringLiteral("new selected")), 1);
+}
+
+void TestAiTaskQueue::staleEditorRevisionFailsBeforeRequest() {
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configureServer(server);
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    CodeEditor editor;
+    editor.setPlainText(QStringLiteral("before"));
+    const int revision = editor.document()->revision();
+    editor.replaceContentUnsaved(QStringLiteral("after"));
+
+    AiTask staleTask = task(QStringLiteral("stale-revision"));
+    staleTask.targetType = TaskTargetType::ModifyEditorCode;
+    staleTask.targetEditor = &editor;
+    staleTask.editorSelectionStart = 0;
+    staleTask.editorSelectionEnd = 4;
+    staleTask.editorDocumentRevision = revision;
+    QSignalSpy failed(&queue, &AiTaskQueue::taskFailed);
+    QSignalSpy started(&queue, &AiTaskQueue::taskStarted);
+    queue.enqueueTask(staleTask);
+    queue.setLlmConnected(true);
+    QVERIFY(TestUtils::waitUntil([&] { return !failed.isEmpty() && queue.isIdle(); }));
+    QCOMPARE(started.size(), 0);
+    QCOMPARE(server.requestCount(), 0);
+    QVERIFY(failed.first().at(1).toString().contains(QStringLiteral("document changed")));
+    QCOMPARE(editor.toPlainText(), QStringLiteral("after"));
+    QVERIFY(!editor.isAiBusy());
+}
+
+void TestAiTaskQueue::pathIdentityUsesPlatformCaseRules() {
+    QVERIFY(PathUtils::equal(QStringLiteral("src\\folder\\file.cpp"), QStringLiteral("src/folder/file.cpp")));
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+    QVERIFY(PathUtils::equal(QStringLiteral("SRC/File.cpp"), QStringLiteral("src/file.CPP")));
+    QCOMPARE(PathUtils::normalizedKey(QStringLiteral("SRC/File.cpp")),
+             PathUtils::normalizedKey(QStringLiteral("src/file.CPP")));
+#else
+    QVERIFY(!PathUtils::equal(QStringLiteral("SRC/File.cpp"), QStringLiteral("src/file.CPP")));
+#endif
+    QVERIFY(PathUtils::isInside(QStringLiteral("root/src/file.cpp"), QStringLiteral("root")));
+    QVERIFY(!PathUtils::isInside(QStringLiteral("root-other/file.cpp"), QStringLiteral("root")));
 }
 
 QTEST_MAIN(TestAiTaskQueue)

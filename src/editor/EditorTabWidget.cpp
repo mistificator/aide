@@ -21,6 +21,8 @@
 #include <QStackedWidget>
 #include <QTextEdit>
 #include <QScrollBar>
+#include <QFileSystemWatcher>
+#include <QTimer>
 
 namespace {
 class EditorTabPage : public QWidget {
@@ -53,6 +55,11 @@ EditorTabWidget::EditorTabWidget(QWidget* parent) : QTabWidget(parent) {
         }
         emit activeEditorChanged(currentEditor());
     });
+
+    m_fileWatcher = new QFileSystemWatcher(this);
+    connect(m_fileWatcher, &QFileSystemWatcher::fileChanged, this, [this](const QString& path) {
+        QTimer::singleShot(0, this, [this, path]() { handleExternalFileChange(path); });
+    });
 }
 
 bool EditorTabWidget::isMarkdownEditor(const CodeEditor* ed) {
@@ -82,19 +89,19 @@ QWidget* EditorTabWidget::createTabPageForEditor(CodeEditor* ed) {
     // Верхняя панель переключения 3 режимов просмотра для Markdown-документов
     page->modeBar = new QWidget(page);
     page->modeBar->setStyleSheet(
-        "QWidget { background-color: #191a22; border-bottom: 1px solid #44475a; }");
+        "QWidget { background-color: palette(window); border-bottom: 1px solid palette(mid); }");
     auto* barLay = new QHBoxLayout(page->modeBar);
     barLay->setContentsMargins(10, 4, 10, 4);
     barLay->setSpacing(6);
 
     auto* titleLbl = new QLabel("Markdown View:", page->modeBar);
-    titleLbl->setStyleSheet("color: #888899; font-size: 11px; font-weight: bold; border: none; background: transparent;");
+    titleLbl->setStyleSheet("color: palette(placeholder-text); font-size: 11px; font-weight: bold; border: none; background: transparent;");
 
     const QString btnStyle =
-        "QPushButton { background-color: #282a36; color: #f8f8f2; border: 1px solid #44475a; "
+        "QPushButton { background-color: palette(button); color: palette(button-text); border: 1px solid palette(mid); "
         "border-radius: 4px; padding: 3px 10px; font-size: 11px; font-weight: bold; }"
-        "QPushButton:hover { background-color: #343746; }"
-        "QPushButton:checked { background-color: #bd93f9; color: #191a24; border-color: #bd93f9; }";
+        "QPushButton:hover { background-color: palette(midlight); }"
+        "QPushButton:checked { background-color: palette(highlight); color: palette(highlighted-text); border-color: palette(highlight); }";
 
     page->rawViewBtn = new QPushButton("View Raw Markdown", page->modeBar);
     page->rawViewBtn->setCheckable(true);
@@ -144,6 +151,14 @@ QWidget* EditorTabWidget::createTabPageForEditor(CodeEditor* ed) {
             int oldScroll = page->renderedViewer->verticalScrollBar()->value();
             page->renderedViewer->setHtml(MarkdownRenderer::toHtml(page->editor->toPlainText()));
             page->renderedViewer->verticalScrollBar()->setValue(oldScroll);
+        } else if (page->viewMode == MarkdownTabViewMode::ExtendedCodeView && page->mdViewer) {
+            page->mdViewer->setDocumentContent(page->editor->toPlainText(), m_projectRootPath);
+        }
+    });
+
+    connect(&ConfigManager::instance(), &ConfigManager::themeChanged, page, [this, page]() {
+        if (page->viewMode == MarkdownTabViewMode::RenderedMarkdown && page->renderedViewer) {
+            page->renderedViewer->setHtml(MarkdownRenderer::toHtml(page->editor->toPlainText()));
         } else if (page->viewMode == MarkdownTabViewMode::ExtendedCodeView && page->mdViewer) {
             page->mdViewer->setDocumentContent(page->editor->toPlainText(), m_projectRootPath);
         }
@@ -223,11 +238,16 @@ void EditorTabWidget::setTabMarkdownViewMode(QWidget* rawPage, MarkdownTabViewMo
                     }
                 });
 
+        connect(page->mdViewer, &ProjectPromptResultDialog::filesAboutToBeSaved, this,
+                &EditorTabWidget::confirmExternalSave);
+
         connect(page->mdViewer, &ProjectPromptResultDialog::fileSavedToDisk, this,
                 [this](const QString& savedPath) {
                     if (auto* openEd = findEditorByPath(savedPath)) {
-                        openEd->loadFile(savedPath);
-                        refreshEditorModeBar(openEd);
+                        if (!openEd->document()->isModified() && openEd->loadFile(savedPath)) {
+                            watchEditorFile(openEd);
+                            refreshEditorModeBar(openEd);
+                        }
                     }
                 });
     }
@@ -284,7 +304,12 @@ void EditorTabWidget::refreshEditorModeBar(CodeEditor* ed) {
 
 void EditorTabWidget::handleFileRenamed(CodeEditor* ed, const QString& newFilePath) {
     if (!ed || indexOfEditor(ed) < 0) return;
+    const QString oldFilePath = ed->filePath();
+    if (!oldFilePath.isEmpty() && m_fileWatcher->files().contains(oldFilePath)) {
+        m_fileWatcher->removePath(oldFilePath);
+    }
     ed->setFilePathAfterRename(newFilePath);
+    watchEditorFile(ed);
     updateTabTitle(ed);
     refreshEditorModeBar(ed);
     if (ed == currentEditor()) emit activeEditorChanged(ed);
@@ -500,6 +525,7 @@ CodeEditor* EditorTabWidget::openFile(const QString& filePath) {
 void EditorTabWidget::registerEditor(CodeEditor* ed) {
     ed->setProjectMode(m_projectMode);
     ed->setAvailableSkills(m_availableSkills);
+    watchEditorFile(ed);
     connect(ed->document(), &QTextDocument::modificationChanged, this, [this, ed](bool) {
         updateTabTitle(ed);
     });
@@ -519,6 +545,7 @@ void EditorTabWidget::registerEditor(CodeEditor* ed) {
         }
     });
     connect(ed, &CodeEditor::fileSaved, this, [this, ed](const QString& path, const QByteArray& content) {
+        watchEditorFile(ed);
         updateTabTitle(ed);
         refreshEditorModeBar(ed);
         emit documentSaved(path, content);
@@ -540,10 +567,67 @@ void EditorTabWidget::updateTabTitle(CodeEditor* ed) {
     setTabToolTip(idx, ed->filePath().isEmpty() ? "Unsaved Document" : ed->filePath());
 }
 
+void EditorTabWidget::watchEditorFile(CodeEditor* ed) {
+    if (!ed || ed->filePath().isEmpty() || !QFileInfo::exists(ed->filePath())) return;
+    if (!m_fileWatcher->files().contains(ed->filePath())) m_fileWatcher->addPath(ed->filePath());
+}
+
+void EditorTabWidget::handleExternalFileChange(const QString& filePath) {
+    CodeEditor* ed = findEditorByPath(filePath);
+    if (!ed) return;
+    watchEditorFile(ed);
+    if (!ed->hasExternalModifications()) return;
+
+    const QString promptKey = QDir::cleanPath(QFileInfo(filePath).absoluteFilePath());
+    if (m_externalChangePrompts.contains(promptKey)) return;
+    m_externalChangePrompts.insert(promptKey);
+    const bool exists = QFileInfo::exists(filePath);
+    if (!ed->document()->isModified() && exists) {
+        ed->loadFile(filePath);
+        watchEditorFile(ed);
+        refreshEditorModeBar(ed);
+        m_externalChangePrompts.remove(promptKey);
+        return;
+    }
+
+    QMessageBox prompt(this);
+    prompt.setIcon(QMessageBox::Warning);
+    prompt.setWindowTitle(QStringLiteral("File Changed on Disk"));
+    prompt.setText(exists
+                       ? QStringLiteral("'%1' was changed outside AIDE.").arg(ed->displayName())
+                       : QStringLiteral("'%1' was removed outside AIDE.").arg(ed->displayName()));
+    prompt.setInformativeText(ed->document()->isModified()
+                                  ? QStringLiteral("Reloading will discard the unsaved editor changes.")
+                                  : QStringLiteral("The editor content has been kept."));
+    if (exists && ed->document()->isModified()) {
+        auto* reload = prompt.addButton(QStringLiteral("Reload from Disk"), QMessageBox::DestructiveRole);
+        prompt.addButton(QStringLiteral("Keep Editor Content"), QMessageBox::RejectRole);
+        prompt.exec();
+        if (prompt.clickedButton() == reload) {
+            ed->loadFile(filePath);
+            refreshEditorModeBar(ed);
+        }
+    } else {
+        prompt.addButton(QMessageBox::Ok);
+        prompt.exec();
+    }
+    watchEditorFile(ed);
+    m_externalChangePrompts.remove(promptKey);
+}
+
+bool EditorTabWidget::showSaveError(CodeEditor* ed) {
+    if (!ed || ed->lastError().isEmpty()) return false;
+    QMessageBox::warning(this, QStringLiteral("Save Error"),
+                         QStringLiteral("Could not save '%1'.\n\n%2")
+                             .arg(ed->displayName(), ed->lastError()));
+    return false;
+}
+
 bool EditorTabWidget::saveCurrentDocument() {
     auto* ed = currentEditor();
     if (!ed) return false;
-    return ed->filePath().isEmpty() ? saveCurrentDocumentAs() : ed->saveFile();
+    const bool ok = ed->filePath().isEmpty() ? saveCurrentDocumentAs() : ed->saveFile();
+    return ok || showSaveError(ed);
 }
 
 bool EditorTabWidget::saveCurrentDocumentAs() {
@@ -558,26 +642,32 @@ bool EditorTabWidget::saveCurrentDocumentAs() {
     bool ok = ed->saveFileAs(path);
     updateTabTitle(ed);
     refreshEditorModeBar(ed);
+    watchEditorFile(ed);
     if (ok) {
         emit activeEditorChanged(ed);
+        return true;
     }
-    return ok;
+    return showSaveError(ed);
 }
 
 bool EditorTabWidget::saveAllDocuments() {
-    bool allOk = true;
     for (int i = 0; i < count(); ++i) {
         auto* ed = editorAt(i);
         if (ed && ed->document()->isModified()) {
+            bool ok = false;
             if (ed->filePath().isEmpty()) {
                 setCurrentIndex(i);
-                allOk &= saveCurrentDocumentAs();
+                ok = saveCurrentDocumentAs();
             } else {
-                allOk &= ed->saveFile();
+                ok = ed->saveFile();
+            }
+            if (!ok) {
+                showSaveError(ed);
+                return false;
             }
         }
     }
-    return allOk;
+    return true;
 }
 
 bool EditorTabWidget::maybeSave(CodeEditor* ed) {
@@ -606,6 +696,9 @@ bool EditorTabWidget::closeDocument(int index) {
         emit cancelAiTriggered(ed);
     }
     if (!maybeSave(ed)) return false;
+    if (!ed->filePath().isEmpty() && m_fileWatcher->files().contains(ed->filePath())) {
+        m_fileWatcher->removePath(ed->filePath());
+    }
     QWidget* page = widget(index);
     removeTab(index);
     if (page) page->deleteLater();
@@ -615,5 +708,47 @@ bool EditorTabWidget::closeDocument(int index) {
 bool EditorTabWidget::closeAllDocuments() {
     while (count() > 0)
         if (!closeDocument(0)) return false;
+    return true;
+}
+
+bool EditorTabWidget::closeProjectDocuments() {
+    if (m_projectRootPath.isEmpty()) return true;
+    const QDir root(m_projectRootPath);
+    for (int i = count() - 1; i >= 0; --i) {
+        CodeEditor* ed = editorAt(i);
+        if (!ed || ed->filePath().isEmpty()) continue;
+        const QString relative = root.relativeFilePath(ed->filePath());
+        const bool outside = relative == QStringLiteral("..")
+                             || relative.startsWith(QStringLiteral("../"))
+                             || QDir::isAbsolutePath(relative);
+        if (!outside && !closeDocument(i)) return false;
+    }
+    return true;
+}
+
+bool EditorTabWidget::confirmExternalSave(const QStringList& filePaths, bool* proceed) {
+    if (!proceed) return false;
+    *proceed = true;
+    for (const QString& path : filePaths) {
+        CodeEditor* ed = findEditorByPath(path);
+        if (!ed || !ed->document()->isModified()) continue;
+        const int index = indexOfEditor(ed);
+        if (index >= 0) setCurrentIndex(index);
+        const auto answer = QMessageBox::warning(
+            this,
+            QStringLiteral("Open Document Has Unsaved Changes"),
+            QStringLiteral("Saving generated content will overwrite '%1' on disk.\n\nSave the editor changes first, discard them in favor of the generated content, or cancel?")
+                .arg(ed->displayName()),
+            QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
+            QMessageBox::Save);
+        if (answer == QMessageBox::Cancel) {
+            *proceed = false;
+            return false;
+        }
+        if (answer == QMessageBox::Save && !saveCurrentDocument()) {
+            *proceed = false;
+            return false;
+        }
+    }
     return true;
 }

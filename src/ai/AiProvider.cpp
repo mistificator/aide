@@ -107,6 +107,7 @@ void AiProvider::resetActiveRequestState() {
     m_activeUserPrompt.clear();
     m_activeHistory.clear();
     m_streamBuffer.clear();
+    m_protocolError.clear();
     m_thinkParseBuffer.clear();
     m_inThinkTag = false;
     m_inlineThinkEnabled = true;
@@ -842,7 +843,21 @@ void AiProvider::parseOllamaStreamChunk(const QByteArray& rawData) {
         m_streamBuffer.remove(0, nl + 1);
         if (line.isEmpty()) continue;
 
-        auto obj = QJsonDocument::fromJson(line).object();
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(line, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+            if (m_protocolError.isEmpty()) {
+                m_protocolError = QStringLiteral("Invalid JSON in Ollama stream: %1")
+                                      .arg(parseError.errorString());
+            }
+            continue;
+        }
+        const auto obj = document.object();
+        const QString apiError = responseErrorText(line);
+        if (!apiError.isEmpty()) {
+            if (m_protocolError.isEmpty()) m_protocolError = QStringLiteral("LLM API error: %1").arg(apiError);
+            continue;
+        }
         extractApiUsageAndTimings(obj);
         extractFinishState(obj);
 
@@ -873,7 +888,21 @@ void AiProvider::parseSseStreamChunk(const QByteArray& rawData) {
         QByteArray payload = line.mid(5).trimmed();
         if (payload == "[DONE]") continue;
 
-        auto obj = QJsonDocument::fromJson(payload).object();
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(payload, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+            if (m_protocolError.isEmpty()) {
+                m_protocolError = QStringLiteral("Invalid JSON in SSE stream: %1")
+                                      .arg(parseError.errorString());
+            }
+            continue;
+        }
+        const auto obj = document.object();
+        const QString apiError = responseErrorText(payload);
+        if (!apiError.isEmpty()) {
+            if (m_protocolError.isEmpty()) m_protocolError = QStringLiteral("LLM API error: %1").arg(apiError);
+            continue;
+        }
         extractApiUsageAndTimings(obj);
         extractFinishState(obj);
 
@@ -983,24 +1012,43 @@ void AiProvider::onReplyFinished() {
     if (!m_isStreaming) {
         recordFirstTokenIfNeeded();
         m_streamBuffer.append(remaining);
-        auto obj = QJsonDocument::fromJson(m_streamBuffer).object();
-        extractApiUsageAndTimings(obj);
-        extractFinishState(obj);
-        if (m_activeBackend == AiBackendType::Ollama && obj.contains("message")) {
-            const QString thinkStr = obj["message"].toObject()["thinking"].toString();
-            if (!thinkStr.isEmpty()) m_thinkingChars += thinkStr.length();
-        } else if (obj.contains("choices") && obj["choices"].isArray()) {
-            const auto arr = obj["choices"].toArray();
-            if (!arr.isEmpty()) {
-                const auto msg = arr[0].toObject()["message"].toObject();
-                const QString thinkStr = !msg["reasoning_content"].toString().isEmpty()
-                                             ? msg["reasoning_content"].toString()
-                                             : msg["reasoning"].toString();
-                if (!thinkStr.isEmpty()) m_thinkingChars += thinkStr.length();
-            }
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(m_streamBuffer, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+            m_protocolError = QStringLiteral("Invalid JSON response: %1").arg(parseError.errorString());
         }
-        m_accumulatedResponse = extractNonStreamText(m_activeBackend, obj, m_activeOptions);
-        m_outputChunks = qMax(1, estimateUtf8Tokens(m_accumulatedResponse.toUtf8().size()));
+        const auto obj = document.object();
+        const QString apiError = responseErrorText(m_streamBuffer);
+        if (m_protocolError.isEmpty() && !apiError.isEmpty()) {
+            m_protocolError = QStringLiteral("LLM API error: %1").arg(apiError);
+        }
+        const bool hasSupportedPayload = m_activeBackend == AiBackendType::Ollama
+                                             ? (obj.contains(QStringLiteral("message"))
+                                                || obj.contains(QStringLiteral("response")))
+                                             : (obj.contains(QStringLiteral("results"))
+                                                || obj.contains(QStringLiteral("choices")));
+        if (m_protocolError.isEmpty() && !hasSupportedPayload) {
+            m_protocolError = QStringLiteral("The LLM response does not contain a supported content field.");
+        }
+        if (m_protocolError.isEmpty()) {
+            extractApiUsageAndTimings(obj);
+            extractFinishState(obj);
+            if (m_activeBackend == AiBackendType::Ollama && obj.contains("message")) {
+                const QString thinkStr = obj["message"].toObject()["thinking"].toString();
+                if (!thinkStr.isEmpty()) m_thinkingChars += thinkStr.length();
+            } else if (obj.contains("choices") && obj["choices"].isArray()) {
+                const auto arr = obj["choices"].toArray();
+                if (!arr.isEmpty()) {
+                    const auto msg = arr[0].toObject()["message"].toObject();
+                    const QString thinkStr = !msg["reasoning_content"].toString().isEmpty()
+                                                 ? msg["reasoning_content"].toString()
+                                                 : msg["reasoning"].toString();
+                    if (!thinkStr.isEmpty()) m_thinkingChars += thinkStr.length();
+                }
+            }
+            m_accumulatedResponse = extractNonStreamText(m_activeBackend, obj, m_activeOptions);
+            m_outputChunks = qMax(1, estimateUtf8Tokens(m_accumulatedResponse.toUtf8().size()));
+        }
         emit debugLog("RESPONSE",
                       QString("Task %1 completed (%2 bytes)").arg(taskId).arg(m_streamBuffer.size()),
                       QString::fromUtf8(m_streamBuffer));
@@ -1019,6 +1067,16 @@ void AiProvider::onReplyFinished() {
                       QString("Stream Task %1 finished (%2 chars)")
                           .arg(taskId).arg(m_accumulatedResponse.size()),
                       m_accumulatedResponse);
+    }
+
+    if (!m_protocolError.isEmpty()) {
+        const QString protocolError = m_protocolError;
+        emit debugLog("ERROR", protocolError, QString::fromUtf8(m_streamBuffer));
+        setThinkingState(false);
+        resetActiveRequestState();
+        reply->deleteLater();
+        emit requestError(taskId, protocolError);
+        return;
     }
 
     // Если модель потратила весь лимит на размышления и не выдала ни одного символа ответа

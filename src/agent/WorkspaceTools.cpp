@@ -3,6 +3,7 @@
 #include "WorkspaceSearch.h"
 #include "../core/ConfigManager.h"
 #include "../core/ProjectManager.h"
+#include "../core/PathUtils.h"
 #include "../editor/EditorTabWidget.h"
 #include "../ui/DiffViewerDialog.h"
 #include <QDir>
@@ -60,7 +61,7 @@ struct ClosestWindowResult {
 QString normalizedRelKey(const QString& path) {
     QString clean = QDir::cleanPath(path.trimmed()).replace('\\', '/');
     if (clean == QStringLiteral(".")) return {};
-    return clean.toLower();
+    return PathUtils::normalizedKey(clean);
 }
 
 bool pathInsideRoot(const QString& path, const QString& root) {
@@ -1016,16 +1017,17 @@ bool WorkspaceTools::isPathInScope(const QString& relativePath) const {
     if (m_accessPolicy.scope.isEmpty()) return true;
     if (!m_projectManager) return false;
     const QString rel = QDir::cleanPath(relativePath).replace('\\', '/');
-    if (rel.compare(m_accessPolicy.scope, Qt::CaseInsensitive) == 0) return true;
+    const Qt::CaseSensitivity pathCase = PathUtils::caseSensitivity();
+    if (rel.compare(m_accessPolicy.scope, pathCase) == 0) return true;
     const QString absoluteScope = QDir::cleanPath(m_projectManager->toAbsolutePath(m_accessPolicy.scope));
     if (QFileInfo(absoluteScope).isFile()) return false;
-    return rel.startsWith(m_accessPolicy.scope + '/', Qt::CaseInsensitive);
+    return rel.startsWith(m_accessPolicy.scope + '/', pathCase);
 }
 
 bool WorkspaceTools::isTargetFile(const QString& relativePath) const {
     if (m_accessPolicy.targetFile.isEmpty()) return false;
     const QString rel = QDir::cleanPath(relativePath).replace('\\', '/');
-    return rel.compare(m_accessPolicy.targetFile, Qt::CaseInsensitive) == 0;
+    return PathUtils::equal(rel, m_accessPolicy.targetFile);
 }
 
 bool WorkspaceTools::isPathAllowedForRead(const QString& relativePath) const {
@@ -1227,13 +1229,13 @@ WorkspaceToolResult WorkspaceTools::searchFiles(const QJsonObject& arguments) co
 
         for (const QString& rel : m_projectManager->allProjectFileRelPaths()) {
             if (!scope.isEmpty() && scope != QStringLiteral(".") &&
-                !rel.startsWith(scopePrefix, Qt::CaseInsensitive) &&
-                rel.compare(scope, Qt::CaseInsensitive) != 0) {
+                !PathUtils::startsWith(rel, scopePrefix) &&
+                !PathUtils::equal(rel, scope)) {
                 continue;
             }
             const QString relToScope = scope.isEmpty()
                                            ? rel
-                                           : (rel.startsWith(scopePrefix, Qt::CaseInsensitive)
+                                           : (PathUtils::startsWith(rel, scopePrefix)
                                                   ? rel.mid(scopePrefix.size())
                                                   : QString());
             const int slashIdx = relToScope.lastIndexOf(QLatin1Char('/'));
@@ -1294,8 +1296,8 @@ WorkspaceToolResult WorkspaceTools::searchFiles(const QJsonObject& arguments) co
     bool truncated = false;
     for (const QString& rel : m_projectManager->allProjectFileRelPaths()) {
         if (!scope.isEmpty() && scope != QStringLiteral(".") &&
-            !rel.startsWith(scope + '/', Qt::CaseInsensitive) &&
-            rel.compare(scope, Qt::CaseInsensitive) != 0) {
+            !PathUtils::startsWith(rel, scope + '/') &&
+            !PathUtils::equal(rel, scope)) {
             continue;
         }
         if (!query.isEmpty()) {

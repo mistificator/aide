@@ -400,8 +400,10 @@ DiffViewerDialog::DiffViewerDialog(const QString& fileTitle,
     m_navLabel->setStyleSheet(QStringLiteral("font-weight: bold; padding: 0 8px;"));
 
     auto* legendLabel = new QLabel(
-        QStringLiteral("<span style='color:#ff5555;'>&#9632;</span> Removed &nbsp; "
-                       "<span style='color:#50fa7b;'>&#9632;</span> Added"),
+        QStringLiteral("<span style='color:%1;'>&#9632;</span> Removed &nbsp; "
+                       "<span style='color:%2;'>&#9632;</span> Added")
+            .arg(ColorScheme::semanticColor(SemanticColor::Error).name(),
+                 ColorScheme::semanticColor(SemanticColor::Success).name()),
         this);
 
     navRow->addWidget(m_prevDiffButton);
@@ -422,7 +424,7 @@ DiffViewerDialog::DiffViewerDialog(const QString& fileTitle,
 
     m_limitedNoteLabel = new QLabel(this);
     m_limitedNoteLabel->setWordWrap(true);
-    m_limitedNoteLabel->setStyleSheet(QStringLiteral("color: #ffb86c; padding: 4px;"));
+    m_limitedNoteLabel->setStyleSheet(QStringLiteral("color: palette(link-visited); padding: 4px;"));
     m_limitedNoteLabel->hide();
     mainLay->addWidget(m_limitedNoteLabel);
 

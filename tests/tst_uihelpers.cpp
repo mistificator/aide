@@ -2,6 +2,7 @@
 #include <QAbstractItemView>
 #include <QAction>
 #include <QComboBox>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QDateTime>
@@ -36,13 +37,16 @@
 #include "ai/AiTaskQueue.h"
 #include "core/ProjectManager.h"
 #include "editor/SafeTextEdit.h"
+#include "syntax/ColorScheme.h"
 #include "ui/AgentDock.h"
 #include "ui/AgentSessionBrowserDialog.h"
 #include "ui/AiPreferencesDialog.h"
 #include "ui/AgentTaskWizard.h"
 #include "ui/AppIcon.h"
 #include "ui/DiffViewerDialog.h"
+#include "ui/FindReplaceDialog.h"
 #include "ui/MarkdownRenderer.h"
+#include "editor/CodeEditor.h"
 #include "ui/ProjectPromptResultDialog.h"
 #include "ui/PromptHistoryDock.h"
 #include "ui/RecursiveSummaryDialog.h"
@@ -65,6 +69,7 @@ class TestUiHelpers : public QObject {
     Q_OBJECT
 private slots:
     void initTestCase();
+    void colorCodedActionButtons();
     void markdownRenderingEscapesAndFormats();
     void skillSelectionAndRefresh();
     void skillComboOpensOnFirstClickAndTogglesByMouse();
@@ -80,10 +85,13 @@ private slots:
     void promptHistoryPersistsSkillsAndWarnsMissing();
     void promptResultEmitsRawMarkdownForNewAgentTask();
     void agentDockSessionsButtonAndSessionBrowserDialog();
+    void sessionBrowserAllowsResultWindowActivation();
     void diffViewerShowsBeforeAndAfter();
     void diffViewerSupportsEditingBlockActionsAndUndoRedo();
     void promptResultStreamingModesAndSnippets();
     void projectFileSelectorPresets();
+    void findReplaceSupportsOptionsRegexAndClosedDocuments();
+    void resultWindowElidesLongSavedFileNames();
 
 private:
     QTemporaryDir m_home;
@@ -93,6 +101,41 @@ void TestUiHelpers::initTestCase() {
     QVERIFY(m_home.isValid());
     TestUtils::setIsolatedHome(m_home.path());
     QVERIFY(ConfigManager::instance().initializeStorage());
+}
+
+void TestUiHelpers::colorCodedActionButtons() {
+    ConfigManager& config = ConfigManager::instance();
+    const bool originalSetting = config.colorCodedButtons();
+    const auto restoreSetting = qScopeGuard([&config, originalSetting]() {
+        config.setColorCodedButtons(originalSetting);
+        ColorScheme::refreshActionButtons();
+    });
+
+    QVERIFY(config.colorCodedButtons());
+    QWidget window;
+    QPushButton button(QStringLiteral("Run"), &window);
+    ColorScheme::applyActionButtonStyle(&button, SemanticColor::Success, 3, 7);
+    QVERIFY(button.styleSheet().contains(QStringLiteral("background-color: #50fa7b")));
+    QVERIFY(button.styleSheet().contains(QStringLiteral("padding: 3px 7px")));
+
+    config.setColorCodedButtons(false);
+    ColorScheme::refreshActionButtons();
+    QVERIFY(!button.styleSheet().contains(QStringLiteral("background-color")));
+    QVERIFY(button.styleSheet().contains(QStringLiteral("padding: 3px 7px")));
+
+    config.setColorCodedButtons(true);
+    config.saveConfig();
+    config.loadConfig();
+    QVERIFY(config.colorCodedButtons());
+    ColorScheme::refreshActionButtons();
+    QVERIFY(button.styleSheet().contains(QStringLiteral("background-color: #50fa7b")));
+
+    config.setColorCodedButtons(false);
+    config.saveConfig();
+    config.loadConfig();
+    QVERIFY(!config.colorCodedButtons());
+    ColorScheme::refreshActionButtons();
+    QVERIFY(!button.styleSheet().contains(QStringLiteral("background-color")));
 }
 
 void TestUiHelpers::markdownRenderingEscapesAndFormats() {
@@ -105,7 +148,9 @@ void TestUiHelpers::markdownRenderingEscapesAndFormats() {
         "$$\\rightarrow x^2$$\n\n---\n> Quote\n");
     const QString html = MarkdownRenderer::toHtml(markdown);
     QVERIFY(html.contains(QStringLiteral("Heading")));
-    QVERIFY(html.contains(QStringLiteral("<b style='color:#ffffff;'>bold</b>")));
+    const QString expectedBold = QStringLiteral("<b style='color:%1;'>bold</b>")
+                                     .arg(QApplication::palette().color(QPalette::WindowText).name());
+    QVERIFY(html.contains(expectedBold));
     QVERIFY(html.contains(QStringLiteral("&lt;script&gt;")));
     QVERIFY(!html.contains(QStringLiteral("<script>")));
     QVERIFY(html.contains(QStringLiteral("<ul")));
@@ -382,7 +427,7 @@ void TestUiHelpers::wizardSupportsCollectAndPatchTargetFileMode() {
     QVERIFY(!targetStatus->isHidden());
     QVERIFY(targetStatus->text().contains(QStringLiteral("New file")));
     QVERIFY(targetStatus->text().contains(QStringLiteral("docs/NEW_SUMMARY.md")));
-    QVERIFY(targetEdit->styleSheet().contains(QStringLiteral("#ffb86c")));
+    QVERIFY(targetEdit->styleSheet().contains(QStringLiteral("palette(link-visited)")));
     const AgentTaskRequest newFileReq = wizard.request();
     QCOMPARE(newFileReq.targetFile, QStringLiteral("docs/NEW_SUMMARY.md"));
     QVERIFY(newFileReq.goal.contains(QStringLiteral("create_file")));
@@ -1275,6 +1320,98 @@ void TestUiHelpers::projectFileSelectorPresets() {
     QVERIFY(dialogLoaded.wait(10000));
     QVERIFY(!dialogSelector->isLoading());
     QCOMPARE(dialog.selectedFilePaths(), QStringList{project.toAbsolutePath("missing.cpp")});
+}
+
+void TestUiHelpers::findReplaceSupportsOptionsRegexAndClosedDocuments() {
+    QSettings settings;
+    settings.remove(QStringLiteral("findReplace/findHistory"));
+    settings.remove(QStringLiteral("findReplace/replaceHistory"));
+
+    CodeEditor editor;
+    editor.setPlainText(QStringLiteral("cat catalog Cat\ncat"));
+    QTextCursor start = editor.textCursor();
+    start.movePosition(QTextCursor::Start);
+    editor.setTextCursor(start);
+    FindReplaceDialog dialog(&editor);
+    auto* findText = dialog.findChild<QComboBox*>(QStringLiteral("findTextCombo"));
+    auto* replaceText = dialog.findChild<QComboBox*>(QStringLiteral("replaceTextCombo"));
+    auto* matchCase = dialog.findChild<QCheckBox*>(QStringLiteral("findMatchCase"));
+    auto* wholeWords = dialog.findChild<QCheckBox*>(QStringLiteral("findWholeWords"));
+    auto* regex = dialog.findChild<QCheckBox*>(QStringLiteral("findRegularExpression"));
+    auto* next = dialog.findChild<QPushButton*>(QStringLiteral("findNextButton"));
+    auto* replaceAll = dialog.findChild<QPushButton*>(QStringLiteral("replaceAllButton"));
+    auto* status = dialog.findChild<QLabel*>(QStringLiteral("findStatusLabel"));
+    QVERIFY(findText && replaceText && matchCase && wholeWords && regex && next && replaceAll && status);
+
+    matchCase->setChecked(true);
+    wholeWords->setChecked(true);
+    findText->setEditText(QStringLiteral("cat"));
+    next->click();
+    QCOMPARE(editor.textCursor().selectedText(), QStringLiteral("cat"));
+    QCOMPARE(editor.textCursor().selectionStart(), 0);
+    next->click();
+    QCOMPARE(editor.textCursor().selectionStart(), 16);
+    next->click();
+    QCOMPARE(editor.textCursor().selectionStart(), 0);
+
+    findText->setEditText(QStringLiteral("missing"));
+    next->click();
+    QVERIFY(status->text().contains(QStringLiteral("No matches")));
+
+    findText->setEditText(QStringLiteral("cat"));
+    replaceText->setEditText(QStringLiteral("dog"));
+    const QTextCursor beforeReplaceAll = editor.textCursor();
+    replaceAll->click();
+    QCOMPARE(editor.toPlainText(), QStringLiteral("dog catalog Cat\ndog"));
+    QCOMPARE(editor.textCursor().position(), beforeReplaceAll.position());
+    QVERIFY(status->text().contains(QStringLiteral("2 replacement")));
+
+    matchCase->setChecked(false);
+    wholeWords->setChecked(false);
+    regex->setChecked(true);
+    QVERIFY(!wholeWords->isEnabled());
+    findText->setEditText(QStringLiteral("(\\w+) (\\w+)"));
+    replaceText->setEditText(QStringLiteral("\\2 \\1"));
+    replaceAll->click();
+    QCOMPARE(editor.toPlainText(), QStringLiteral("catalog dog Cat\ndog"));
+    QVERIFY(status->text().contains(QStringLiteral("1 replacement")));
+
+    findText->setEditText(QStringLiteral("["));
+    next->click();
+    QVERIFY(status->text().contains(QStringLiteral("Invalid regular expression")));
+
+    auto* orphanEditor = new CodeEditor;
+    auto* orphanDialog = new FindReplaceDialog(orphanEditor);
+    auto* orphanNext = orphanDialog->findChild<QPushButton*>(QStringLiteral("findNextButton"));
+    auto* documentLabel = orphanDialog->findChild<QLabel*>(QStringLiteral("findDocumentLabel"));
+    QVERIFY(orphanNext && documentLabel && orphanNext->isEnabled());
+    delete orphanEditor;
+    QVERIFY(!orphanNext->isEnabled());
+    QVERIFY(documentLabel->text().contains(QStringLiteral("closed")));
+    delete orphanDialog;
+}
+
+void TestUiHelpers::resultWindowElidesLongSavedFileNames() {
+    ProjectPromptResultDialog dialog(QStringLiteral("Result"), {}, QStringLiteral("task"), {}, {},
+                                     nullptr, false);
+    const QString savedStatus = QStringLiteral("Saved: /very/long/path/") +
+                                QString(500, QLatin1Char('x')) + QStringLiteral("/result.md");
+    dialog.markFailedOrCancelled(savedStatus);
+    auto* status = dialog.findChild<QLabel*>(QStringLiteral("resultStatusLabel"));
+    QVERIFY(status);
+    QCOMPARE(status->sizePolicy().horizontalPolicy(), QSizePolicy::Ignored);
+    QCOMPARE(status->minimumWidth(), 0);
+    QCOMPARE(status->toolTip(), savedStatus);
+    QCOMPARE(status->accessibleName(), savedStatus);
+
+    dialog.resize(900, 600);
+    dialog.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&dialog));
+    dialog.resize(480, 360);
+    QCoreApplication::processEvents();
+    QVERIFY(status->text().size() < savedStatus.size());
+    QVERIFY(status->text() != savedStatus);
+    QVERIFY(status->width() <= status->parentWidget()->width());
 }
 
 QTEST_MAIN(TestUiHelpers)

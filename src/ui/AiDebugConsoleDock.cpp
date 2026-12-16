@@ -28,7 +28,7 @@ AiDebugConsoleDock::AiDebugConsoleDock(QWidget* parent)
     m_logView->setReadOnly(true);
     m_logView->setMaximumBlockCount(5000);
     m_logView->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-    m_logView->setStyleSheet("background-color: #191a22; color: #f8f8f2;");
+    m_logView->setStyleSheet("background-color: palette(base); color: palette(text);");
 
     lay->addLayout(topBar);
     lay->addWidget(m_logView, 1);

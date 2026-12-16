@@ -30,6 +30,9 @@ struct AiTask {
     TaskPriority priority = TaskPriority::High_UserAction;
     TaskTargetType targetType = TaskTargetType::ModifyEditorCode;
     QPointer<CodeEditor> targetEditor;
+    int editorSelectionStart = -1;
+    int editorSelectionEnd = -1;
+    int editorDocumentRevision = -1;
     QString filePath;
     QString fileSha256;
     QString llmModel;

@@ -7,9 +7,14 @@
 
 class QApplication;
 class QWidget;
+class QPushButton;
 
 enum class TokenRole {
     Default, Keyword, DataType, BuiltinFunction, String, Comment, Number, Preprocessor, Operator, Error
+};
+
+enum class SemanticColor {
+    Accent, Success, Warning, Error, Info, Muted
 };
 
 struct ColorScheme {
@@ -24,6 +29,10 @@ struct ColorScheme {
     static ColorScheme defaultDracula();
 
     static bool isDarkTheme(const QString& themeName);
+    static QColor semanticColor(SemanticColor role);
+    static void applyActionButtonStyle(QPushButton* button, SemanticColor role,
+                                       int verticalPadding = 4, int horizontalPadding = 10);
+    static void refreshActionButtons();
     static void applyApplicationTheme(const QString& themeName);
     static void applyWindowDarkTitleBar(QWidget* window, bool dark);
     static void installWindowThemeFilter(QApplication* app);
