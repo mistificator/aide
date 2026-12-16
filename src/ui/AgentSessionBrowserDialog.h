@@ -19,6 +19,7 @@ public:
     explicit AgentSessionBrowserDialog(AgentSession* session, QWidget* parent = nullptr);
 
     void refresh();
+    void showModeless();
     QString selectedSessionFilePath() const;
     int visibleSessionCount() const;
     void setConfirmDelete(bool confirm) { m_confirmDelete = confirm; }

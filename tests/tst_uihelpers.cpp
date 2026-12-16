@@ -1006,6 +1006,30 @@ void TestUiHelpers::agentDockSessionsButtonAndSessionBrowserDialog() {
     QVERIFY(QFileInfo::exists(pathCompleted));
 }
 
+void TestUiHelpers::sessionBrowserAllowsResultWindowActivation() {
+    QWidget mainWindow;
+    mainWindow.show();
+    AgentSessionBrowserDialog browser(nullptr, &mainWindow);
+    browser.showModeless();
+    QTRY_VERIFY(browser.isVisible());
+    QCOMPARE(browser.windowModality(), Qt::NonModal);
+    QVERIFY(!QApplication::activeModalWidget());
+
+    auto* result = new ProjectPromptResultDialog(
+        QStringLiteral("Agent Result"), QString(), QStringLiteral("agent:test"),
+        QString(), QStringLiteral("Goal"), &mainWindow, false);
+    result->finalizeResponse(QStringLiteral("## Result\nReady."));
+    result->show();
+    result->raise();
+    result->activateWindow();
+    QTRY_VERIFY(result->isVisible());
+    QTRY_COMPARE(QApplication::activeWindow(), result);
+
+    result->close();
+    browser.close();
+    mainWindow.close();
+}
+
 void TestUiHelpers::diffViewerShowsBeforeAndAfter() {
     QStringList oldLines;
     QStringList newLines;

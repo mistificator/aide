@@ -965,10 +965,18 @@ void MainWindow::onAgentBrowseSessions() {
         return;
     }
 
-    AgentSessionBrowserDialog dlg(m_agentSession, this);
-    connect(&dlg, &AgentSessionBrowserDialog::openResultRequested,
+    if (auto* existing = findChild<AgentSessionBrowserDialog*>(
+            QStringLiteral("AgentSessionBrowserDialog"), Qt::FindDirectChildrenOnly)) {
+        existing->refresh();
+        existing->showModeless();
+        return;
+    }
+
+    auto* dlg = new AgentSessionBrowserDialog(m_agentSession, this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    connect(dlg, &AgentSessionBrowserDialog::openResultRequested,
             this, &MainWindow::showAgentResultWindowForFile);
-    connect(&dlg, &AgentSessionBrowserDialog::newTaskFromResultRequested,
+    connect(dlg, &AgentSessionBrowserDialog::newTaskFromResultRequested,
             this, [this](const QString& sessionFilePath) {
                 AgentSessionDetails details;
                 if (!m_agentSession->readSessionDetails(sessionFilePath, &details) ||
@@ -981,7 +989,7 @@ void MainWindow::onAgentBrowseSessions() {
                     onAgentStart(answer, {}, {}, scope, {});
                 });
             });
-    connect(&dlg, &AgentSessionBrowserDialog::loadInDockRequested,
+    connect(dlg, &AgentSessionBrowserDialog::loadInDockRequested,
             this, [this](const QString& sessionFilePath) {
                 if (m_agentSession->isRunning()) return;
                 if (m_agentSession->loadSessionForInspection(sessionFilePath)) {
@@ -995,15 +1003,17 @@ void MainWindow::onAgentBrowseSessions() {
                         4000);
                 }
             });
-    connect(&dlg, &AgentSessionBrowserDialog::resumeSessionRequested,
+    connect(dlg, &AgentSessionBrowserDialog::resumeSessionRequested,
             this, [this](const QString& sessionFilePath) {
                 QTimer::singleShot(0, this, [this, sessionFilePath]() {
                     resumeAgentSessionFile(sessionFilePath);
                 });
             });
+    connect(dlg, &QDialog::finished, this, [this](int) {
+        refreshAgentSessionUi();
+    });
 
-    dlg.exec();
-    refreshAgentSessionUi();
+    dlg->showModeless();
 }
 
 void MainWindow::onAgentFinished(bool success, const QString& message) {
