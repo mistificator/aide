@@ -77,9 +77,9 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
 * **Explicit Multi-Selection with Checkboxes**: Document and project custom prompts provide a **Skills (optional)** combo box with checkboxes. Only the full instructions of explicitly selected skills are added to the request. No slash commands or other command syntax is added to prompts, and follow-up requests preserve the original system context.
 * **Simple Skill Format**: Each skill requires YAML frontmatter with single-line `name` and `description` fields, followed by Markdown instructions. The `name` must match its containing directory. Invalid or incomplete skills are skipped.
 
-### 7. Interactive Markdown & Extended Code View
+### 7. Interactive Markdown, SVG & Extended Code View
 * **Built-In Markdown & LaTeX Renderer**: Renders headings, tables, blockquotes, lists, fenced code blocks, and inline/display LaTeX mathematical expressions (`$...$`, `$$...$$`, `\[...\]`, Greek symbols, fractions, superscripts/subscripts, matrices, and operators).
-* **Three Display Modes** (available for any `.md` editor tab via `Ctrl+Shift+M` and in the **Project Custom Prompt** result window):
+* **Three Display Modes** (available for any `.md` editor tab via `Ctrl+Shift+M` and in the **Project Custom Prompt** result window). Markdown editor tabs open in **View Raw Markdown** mode by default:
   1. **View Raw Markdown**: Editable raw Markdown source with syntax highlighting.
   2. **View Rendered Markdown**: Clean, formatted read-only document view.
   3. **Extended Markdown Code View**: Split-pane workbench that extracts all fenced code blocks, automatically detects target file paths from headings or leading comments, matches them against existing project files (`[Existing]` vs `[New]`), and provides one-click actions:
@@ -88,6 +88,7 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
      * **Open as New Tab**
      * **Save File / Fragment As...** or **Save All Detected Files...** (with unsaved-open-document protection and reported partial failures)
 * **Resilient Result Window**: The two-row toolbar leaves room for document controls. Long saved-file names and status messages are elided to fit the available width, retain the full text in tooltips/accessibility text, and no longer force the window wider or prevent shrinking it.
+* **SVG XML & Image Preview**: SVG editor tabs open as a read-only rendered image by default. Use the tab toolbar, tab context menu, or `Ctrl+Shift+M` to switch between the image and editable XML source with syntax highlighting. The preview reflects unsaved source edits and reports invalid SVG XML without blocking source editing.
 
 ### 8. Docks, Token Guard & Dynamic KDE Syntax Highlighting
 * **AI Context Inspector Dock**: Inspect and edit the active **Document** summary and instructions, switch between the root project and any **Subproject** scope (with in-place Markdown editing and `Continue` generation), and preview the assembled **Effective Context** with character and token estimates.
@@ -148,7 +149,7 @@ It combines a fast tabbed code editor with non-blocking token streaming, atomic 
 | Directory | Primary Classes | Responsibilities |
 | :--- | :--- | :--- |
 | `src/core/` | `ConfigManager`, `ModelPresets`, `GitRepository`, `ProjectManager`, `AgentInstructions`, `SkillRegistry` | Manages global configuration, hierarchical `AGENTS.md` instructions, user/project skill discovery, connection profiles, prompt history, root and nested `.aide` files, virtual subprojects, `SHA-256` verification, and Wiki export. |
-| `src/editor/` | `CodeEditor`, `EditorTabWidget` | Line number gutter, encoding/BOM/EOL preservation, external-change protection, per-tab AI lock banner, incremental atomic AI edits, Raw/Rendered/Extended Markdown tab modes, and OS Explorer/Terminal launchers. |
+| `src/editor/` | `CodeEditor`, `EditorTabWidget` | Line number gutter, encoding/BOM/EOL preservation, external-change protection, per-tab AI lock banner, incremental atomic AI edits, Raw/Rendered/Extended Markdown tab modes, SVG XML/image preview, and OS Explorer/Terminal launchers. |
 | `src/ai/` | `AiProvider`, `AiTaskQueue`, `ContextBroker`, `SummaryWorker` | Asynchronous NDJSON/SSE streaming, `<think>` tag separation, truncation detection, prompt/output context budgeting, connection-gated two-tier FIFO queue, and bottom-up file/subproject/project summary scheduling. |
 | `src/agent/` | `AgentSession`, `AgentTaskTemplates`, `WorkspaceTools` | Guided task definitions, strict-JSON agent loop, persistent budget-compacted state, enforced scope/access/file limits, bounded project search/read, and SHA-256-checked diff-approved unsaved patches. |
 | `src/syntax/` | `LexicalHighlighter`, `ColorScheme`, `ThemeAndSyntaxDownloader` | KDE Kate XML syntax parsing, MIME/extension mapping, Dracula/Monokai/GitHub-Light themes, and Windows dark title bar / Fusion proxy styling. |

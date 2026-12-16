@@ -42,7 +42,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build pkg-config dpkg-dev \
             libxkbcommon-dev libgl1-mesa-dev \
-            qt6-base-dev libqt6core6t64 libqt6gui6t64 libqt6widgets6t64 libqt6network6t64
+            qt6-base-dev libqt6core6t64 libqt6gui6t64 libqt6widgets6t64 libqt6network6t64 libqt6svg6-dev
 
       # ---------------- Windows Setup ----------------
       - name: Setup MSVC 2022 Environment on Windows

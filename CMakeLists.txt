@@ -51,7 +51,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network Svg SvgWidgets)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -198,7 +198,7 @@ target_compile_definitions(aide PRIVATE
 )
 
 target_include_directories(aide PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(aide PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
+target_link_libraries(aide PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Svg Qt6::SvgWidgets)
 
 if(BUILD_TESTING)
     add_subdirectory(tests)

@@ -803,7 +803,7 @@ void MainWindow::setupMenus() {
         m_downloader->forceDownloadAll();
     });
     viewMenu->addSeparator();
-    viewMenu->addAction("Toggle Markdown View Mode", QKeySequence("Ctrl+Shift+M"), this, [this]() {
+    viewMenu->addAction("Toggle Markdown / SVG View Mode", QKeySequence("Ctrl+Shift+M"), this, [this]() {
         m_tabWidget->toggleCurrentMarkdownViewMode();
     });
     viewMenu->addSeparator();

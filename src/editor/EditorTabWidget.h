@@ -41,6 +41,7 @@ public:
     bool confirmExternalSave(const QStringList& filePaths, bool* proceed);
 
     static bool isMarkdownEditor(const CodeEditor* ed);
+    static bool isSvgEditor(const CodeEditor* ed);
     static void openContainingFolder(const QString& fileOrDirPath);
     static void openTerminalAtFolder(const QString& dirPath);
 

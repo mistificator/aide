@@ -54,7 +54,7 @@ add_library(aide_test_support STATIC
     ${CMAKE_SOURCE_DIR}/src/agent/WorkspaceSearch.cpp
 )
 target_include_directories(aide_test_support PUBLIC "${CMAKE_SOURCE_DIR}/src")
-target_link_libraries(aide_test_support PUBLIC Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
+target_link_libraries(aide_test_support PUBLIC Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Svg Qt6::SvgWidgets)
 
 aide_add_qt_test(tst_contextbroker
     tst_contextbroker.cpp

@@ -1,4 +1,8 @@
 #include <QtTest>
+#include <QLabel>
+#include <QStackedWidget>
+#include <QSvgRenderer>
+#include <QSvgWidget>
 #include <QTemporaryDir>
 #include "editor/EditorTabWidget.h"
 #include "ui/ProjectPromptResultDialog.h"
@@ -10,6 +14,7 @@ private slots:
     void initTestCase();
     void documentLifecycleDeduplicationAndTitles();
     void projectModeRenameAndMarkdownModes();
+    void svgPreviewAndXmlModes();
     void saveAllAndCloseWithoutNativeDialogs();
     void externalReloadAndProjectScopedClose();
     void forwardsEditorSignals();
@@ -76,6 +81,7 @@ void TestEditorTabs::projectModeRenameAndMarkdownModes() {
 
     CodeEditor* md = tabs.openFile(markdown);
     QVERIFY(EditorTabWidget::isMarkdownEditor(md));
+    QVERIFY(tabs.isCurrentTabInRawEditMode());
     tabs.toggleCurrentMarkdownViewMode();
     QVERIFY(!tabs.isCurrentTabInRawEditMode());
     QVERIFY(tabs.currentWidget()->findChildren<QTextEdit*>().size() >= 1);
@@ -97,6 +103,63 @@ void TestEditorTabs::projectModeRenameAndMarkdownModes() {
     QCOMPARE(md->projectMode(), ProjectMode::Code);
     tabs.handleFileRenamed(nullptr, renamed);
     QVERIFY(!EditorTabWidget::isMarkdownEditor(nullptr));
+}
+
+void TestEditorTabs::svgPreviewAndXmlModes() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString svgPath = temp.filePath("image.svg");
+    const QString initialSvg = QStringLiteral(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\">"
+        "<rect width=\"40\" height=\"20\" fill=\"red\"/></svg>");
+    QVERIFY(TestUtils::writeFile(svgPath, initialSvg.toUtf8()));
+
+    EditorTabWidget tabs;
+    CodeEditor* svg = tabs.openFile(svgPath);
+    QVERIFY(svg);
+    QVERIFY(EditorTabWidget::isSvgEditor(svg));
+    QVERIFY(!EditorTabWidget::isMarkdownEditor(svg));
+    QVERIFY(!tabs.isCurrentTabInRawEditMode());
+
+    auto* stack = tabs.currentWidget()->findChild<QStackedWidget*>();
+    auto* previewPage = tabs.currentWidget()->findChild<QWidget*>(QStringLiteral("svgPreviewPage"));
+    auto* preview = tabs.currentWidget()->findChild<QSvgWidget*>(QStringLiteral("svgImagePreview"));
+    auto* status = tabs.currentWidget()->findChild<QLabel*>(QStringLiteral("svgPreviewStatus"));
+    QVERIFY(stack && previewPage && preview && status);
+    QCOMPARE(stack->currentWidget(), previewPage);
+    QVERIFY(preview->renderer()->isValid());
+    QCOMPARE(preview->renderer()->defaultSize(), QSize(40, 20));
+    QVERIFY(status->isHidden());
+
+    tabs.toggleCurrentMarkdownViewMode();
+    QVERIFY(tabs.isCurrentTabInRawEditMode());
+    QCOMPARE(stack->currentWidget(), svg);
+    const QString updatedSvg = QStringLiteral(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"64\" height=\"32\">"
+        "<circle cx=\"32\" cy=\"16\" r=\"12\" fill=\"blue\"/></svg>");
+    svg->setPlainText(updatedSvg);
+    tabs.toggleCurrentMarkdownViewMode();
+    QVERIFY(!tabs.isCurrentTabInRawEditMode());
+    QCOMPARE(stack->currentWidget(), previewPage);
+    QVERIFY(preview->renderer()->isValid());
+    QCOMPARE(preview->renderer()->defaultSize(), QSize(64, 32));
+
+    tabs.toggleCurrentMarkdownViewMode();
+    svg->setPlainText(QStringLiteral("<svg><broken>"));
+    tabs.toggleCurrentMarkdownViewMode();
+    QVERIFY(!preview->renderer()->isValid());
+    QVERIFY(!status->isHidden());
+    tabs.toggleCurrentMarkdownViewMode();
+    QVERIFY(tabs.isCurrentTabInRawEditMode());
+    QCOMPARE(svg->toPlainText(), QStringLiteral("<svg><broken>"));
+
+    const QString unsavedPath = temp.filePath("unsaved.svg");
+    CodeEditor* unsaved = tabs.openNewFile(unsavedPath, initialSvg);
+    QVERIFY(unsaved);
+    QVERIFY(!tabs.isCurrentTabInRawEditMode());
+    auto* unsavedPreview = tabs.currentWidget()->findChild<QSvgWidget*>(QStringLiteral("svgImagePreview"));
+    QVERIFY(unsavedPreview && unsavedPreview->renderer()->isValid());
+    QCOMPARE(unsavedPreview->renderer()->defaultSize(), QSize(40, 20));
 }
 
 void TestEditorTabs::saveAllAndCloseWithoutNativeDialogs() {

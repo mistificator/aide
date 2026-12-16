@@ -23,8 +23,16 @@
 #include <QScrollBar>
 #include <QFileSystemWatcher>
 #include <QTimer>
+#include <QSvgRenderer>
+#include <QSvgWidget>
 
 namespace {
+enum class TabDocumentKind {
+    Plain,
+    Markdown,
+    Svg
+};
+
 class EditorTabPage : public QWidget {
 public:
     explicit EditorTabPage(CodeEditor* ed, QWidget* parent = nullptr)
@@ -32,14 +40,48 @@ public:
 
     CodeEditor* editor = nullptr;
     QWidget* modeBar = nullptr;
+    QLabel* titleLbl = nullptr;
     QPushButton* rawViewBtn = nullptr;
     QPushButton* renderedViewBtn = nullptr;
     QPushButton* extendedViewBtn = nullptr;
     QStackedWidget* stack = nullptr;
     QTextEdit* renderedViewer = nullptr;
     ProjectPromptResultDialog* mdViewer = nullptr;
+    QWidget* svgPreviewPage = nullptr;
+    QSvgWidget* svgViewer = nullptr;
+    QLabel* svgStatusLabel = nullptr;
     MarkdownTabViewMode viewMode = MarkdownTabViewMode::RawMarkdown;
+    TabDocumentKind documentKind = TabDocumentKind::Plain;
 };
+
+TabDocumentKind documentKindForEditor(const CodeEditor* ed) {
+    if (EditorTabWidget::isMarkdownEditor(ed)) return TabDocumentKind::Markdown;
+    if (EditorTabWidget::isSvgEditor(ed)) return TabDocumentKind::Svg;
+    return TabDocumentKind::Plain;
+}
+
+void configureModeBar(EditorTabPage* page) {
+    const bool isSvg = EditorTabWidget::isSvgEditor(page->editor);
+    const bool isMd = EditorTabWidget::isMarkdownEditor(page->editor);
+    page->modeBar->setVisible(isMd || isSvg);
+    page->titleLbl->setText(isSvg ? QStringLiteral("SVG View:") : QStringLiteral("Markdown View:"));
+    page->rawViewBtn->setText(isSvg ? QStringLiteral("View SVG XML") : QStringLiteral("View Raw Markdown"));
+    page->rawViewBtn->setToolTip(isSvg
+        ? QStringLiteral("Edit SVG XML source text (editing is enabled only in XML mode)")
+        : QStringLiteral("Edit raw Markdown source text (editing is enabled only in Raw mode)"));
+    page->renderedViewBtn->setText(isSvg ? QStringLiteral("View SVG Image") : QStringLiteral("View Rendered Markdown"));
+    page->renderedViewBtn->setToolTip(isSvg
+        ? QStringLiteral("Read-only rendered SVG image")
+        : QStringLiteral("Read-only formatted Markdown document view"));
+    page->extendedViewBtn->setVisible(isMd);
+}
+
+void updateSvgPreview(EditorTabPage* page) {
+    if (!page->svgViewer) return;
+    page->svgViewer->load(page->editor->toPlainText().toUtf8());
+    const bool valid = page->svgViewer->renderer() && page->svgViewer->renderer()->isValid();
+    page->svgStatusLabel->setVisible(!valid);
+}
 } // namespace
 
 EditorTabWidget::EditorTabWidget(QWidget* parent) : QTabWidget(parent) {
@@ -72,6 +114,13 @@ bool EditorTabWidget::isMarkdownEditor(const CodeEditor* ed) {
     return (ext == "md" || ext == "markdown" || ext == "mdown" || ext == "mkd");
 }
 
+bool EditorTabWidget::isSvgEditor(const CodeEditor* ed) {
+    if (!ed) return false;
+    const QString lang = ed->syntaxLanguage().trimmed().toLower();
+    if (lang == "svg") return true;
+    return QFileInfo(ed->filePath()).suffix().compare(QStringLiteral("svg"), Qt::CaseInsensitive) == 0;
+}
+
 bool EditorTabWidget::isCurrentTabInRawEditMode() const {
     int idx = currentIndex();
     if (idx < 0) return false;
@@ -86,7 +135,7 @@ QWidget* EditorTabWidget::createTabPageForEditor(CodeEditor* ed) {
     lay->setContentsMargins(0, 0, 0, 0);
     lay->setSpacing(0);
 
-    // Верхняя панель переключения 3 режимов просмотра для Markdown-документов
+    // Верхняя панель переключения режимов просмотра Markdown и SVG
     page->modeBar = new QWidget(page);
     page->modeBar->setStyleSheet(
         "QWidget { background-color: palette(window); border-bottom: 1px solid palette(mid); }");
@@ -94,8 +143,8 @@ QWidget* EditorTabWidget::createTabPageForEditor(CodeEditor* ed) {
     barLay->setContentsMargins(10, 4, 10, 4);
     barLay->setSpacing(6);
 
-    auto* titleLbl = new QLabel("Markdown View:", page->modeBar);
-    titleLbl->setStyleSheet("color: palette(placeholder-text); font-size: 11px; font-weight: bold; border: none; background: transparent;");
+    page->titleLbl = new QLabel("Markdown View:", page->modeBar);
+    page->titleLbl->setStyleSheet("color: palette(placeholder-text); font-size: 11px; font-weight: bold; border: none; background: transparent;");
 
     const QString btnStyle =
         "QPushButton { background-color: palette(button); color: palette(button-text); border: 1px solid palette(mid); "
@@ -121,7 +170,7 @@ QWidget* EditorTabWidget::createTabPageForEditor(CodeEditor* ed) {
     page->extendedViewBtn->setToolTip("Read-only formatted Markdown with extracted files & code blocks inspector");
     page->extendedViewBtn->setStyleSheet(btnStyle);
 
-    barLay->addWidget(titleLbl);
+    barLay->addWidget(page->titleLbl);
     barLay->addWidget(page->rawViewBtn);
     barLay->addWidget(page->renderedViewBtn);
     barLay->addWidget(page->extendedViewBtn);
@@ -134,7 +183,7 @@ QWidget* EditorTabWidget::createTabPageForEditor(CodeEditor* ed) {
     lay->addWidget(page->modeBar);
     lay->addWidget(page->stack, 1);
 
-    page->modeBar->setVisible(isMarkdownEditor(ed));
+    configureModeBar(page);
 
     connect(page->rawViewBtn, &QPushButton::clicked, this, [this, page]() {
         setTabMarkdownViewMode(page, MarkdownTabViewMode::RawMarkdown);
@@ -147,7 +196,10 @@ QWidget* EditorTabWidget::createTabPageForEditor(CodeEditor* ed) {
     });
 
     connect(ed, &QPlainTextEdit::textChanged, this, [this, page]() {
-        if (page->viewMode == MarkdownTabViewMode::RenderedMarkdown && page->renderedViewer) {
+        if (isSvgEditor(page->editor) && page->viewMode == MarkdownTabViewMode::RenderedMarkdown
+            && page->svgViewer) {
+            updateSvgPreview(page);
+        } else if (page->viewMode == MarkdownTabViewMode::RenderedMarkdown && page->renderedViewer) {
             int oldScroll = page->renderedViewer->verticalScrollBar()->value();
             page->renderedViewer->setHtml(MarkdownRenderer::toHtml(page->editor->toPlainText()));
             page->renderedViewer->verticalScrollBar()->setValue(oldScroll);
@@ -171,7 +223,11 @@ void EditorTabWidget::setTabMarkdownViewMode(QWidget* rawPage, MarkdownTabViewMo
     auto* page = static_cast<EditorTabPage*>(rawPage);
     if (!page || !page->editor) return;
 
-    if (mode != MarkdownTabViewMode::RawMarkdown && !isMarkdownEditor(page->editor)) {
+    if (mode != MarkdownTabViewMode::RawMarkdown
+        && !isMarkdownEditor(page->editor) && !isSvgEditor(page->editor)) {
+        mode = MarkdownTabViewMode::RawMarkdown;
+    }
+    if (mode == MarkdownTabViewMode::ExtendedCodeView && !isMarkdownEditor(page->editor)) {
         mode = MarkdownTabViewMode::RawMarkdown;
     }
 
@@ -188,6 +244,37 @@ void EditorTabWidget::setTabMarkdownViewMode(QWidget* rawPage, MarkdownTabViewMo
     }
 
     if (mode == MarkdownTabViewMode::RenderedMarkdown) {
+        if (isSvgEditor(page->editor)) {
+            if (!page->svgPreviewPage) {
+                page->svgPreviewPage = new QWidget(page->stack);
+                page->svgPreviewPage->setObjectName(QStringLiteral("svgPreviewPage"));
+                page->svgPreviewPage->setStyleSheet(
+                    QStringLiteral("QWidget#svgPreviewPage { background-color: palette(base); }"));
+                auto* svgLay = new QVBoxLayout(page->svgPreviewPage);
+                svgLay->setContentsMargins(8, 8, 8, 8);
+
+                page->svgStatusLabel = new QLabel(
+                    QStringLiteral("SVG preview is unavailable. Check the XML source."), page->svgPreviewPage);
+                page->svgStatusLabel->setObjectName(QStringLiteral("svgPreviewStatus"));
+                page->svgStatusLabel->setAlignment(Qt::AlignCenter);
+                page->svgStatusLabel->setWordWrap(true);
+                page->svgStatusLabel->setStyleSheet(
+                    QStringLiteral("color: palette(placeholder-text); font-weight: bold;"));
+
+                page->svgViewer = new QSvgWidget(page->svgPreviewPage);
+                page->svgViewer->setObjectName(QStringLiteral("svgImagePreview"));
+                page->svgViewer->setStyleSheet(QStringLiteral("background: transparent;"));
+                svgLay->addWidget(page->svgStatusLabel);
+                svgLay->addWidget(page->svgViewer, 1);
+                page->stack->addWidget(page->svgPreviewPage);
+            }
+            updateSvgPreview(page);
+            page->stack->setCurrentWidget(page->svgPreviewPage);
+            page->svgPreviewPage->setFocus();
+            emit activeEditorChanged(page->editor);
+            return;
+        }
+
         if (!page->renderedViewer) {
             page->renderedViewer = new SafeTextEdit(page->stack);
             page->renderedViewer->setReadOnly(true);
@@ -289,16 +376,31 @@ void EditorTabWidget::refreshEditorModeBar(CodeEditor* ed) {
     auto* page = static_cast<EditorTabPage*>(widget(idx));
     if (!page) return;
 
-    const bool isMd = isMarkdownEditor(ed);
-    page->modeBar->setVisible(isMd);
-    if (!isMd && page->viewMode != MarkdownTabViewMode::RawMarkdown) {
+    const TabDocumentKind kind = documentKindForEditor(ed);
+    configureModeBar(page);
+    if (kind != page->documentKind) {
+        page->documentKind = kind;
+        const MarkdownTabViewMode defaultMode = kind == TabDocumentKind::Svg
+            ? MarkdownTabViewMode::RenderedMarkdown
+            : MarkdownTabViewMode::RawMarkdown;
+        if (page->viewMode != defaultMode
+            || (kind == TabDocumentKind::Svg && !page->svgViewer)) {
+            setTabMarkdownViewMode(page, defaultMode);
+        }
+        return;
+    }
+
+    if (kind == TabDocumentKind::Plain && page->viewMode != MarkdownTabViewMode::RawMarkdown) {
         setTabMarkdownViewMode(page, MarkdownTabViewMode::RawMarkdown);
-    } else if (isMd) {
+    } else if (kind == TabDocumentKind::Markdown) {
         if (page->viewMode == MarkdownTabViewMode::RenderedMarkdown && page->renderedViewer) {
             page->renderedViewer->setHtml(MarkdownRenderer::toHtml(ed->toPlainText()));
         } else if (page->viewMode == MarkdownTabViewMode::ExtendedCodeView && page->mdViewer) {
             page->mdViewer->setDocumentContent(ed->toPlainText(), m_projectRootPath);
         }
+    } else if (kind == TabDocumentKind::Svg
+               && page->viewMode == MarkdownTabViewMode::RenderedMarkdown) {
+        updateSvgPreview(page);
     }
 }
 
@@ -319,12 +421,14 @@ void EditorTabWidget::toggleCurrentMarkdownViewMode() {
     int idx = currentIndex();
     if (idx < 0) return;
     auto* page = static_cast<EditorTabPage*>(widget(idx));
-    if (!page || !page->editor || !isMarkdownEditor(page->editor)) return;
+    if (!page || !page->editor
+        || (!isMarkdownEditor(page->editor) && !isSvgEditor(page->editor))) return;
 
     MarkdownTabViewMode nextMode = MarkdownTabViewMode::RawMarkdown;
     if (page->viewMode == MarkdownTabViewMode::RawMarkdown) {
         nextMode = MarkdownTabViewMode::RenderedMarkdown;
-    } else if (page->viewMode == MarkdownTabViewMode::RenderedMarkdown) {
+    } else if (page->viewMode == MarkdownTabViewMode::RenderedMarkdown
+               && isMarkdownEditor(page->editor)) {
         nextMode = MarkdownTabViewMode::ExtendedCodeView;
     } else {
         nextMode = MarkdownTabViewMode::RawMarkdown;
@@ -413,28 +517,35 @@ void EditorTabWidget::onTabBarContextMenu(const QPoint& pos) {
 
     auto* page = static_cast<EditorTabPage*>(widget(idx));
     const bool isMd = isMarkdownEditor(ed);
+    const bool isSvg = isSvgEditor(ed);
     const bool hasFile = !ed->filePath().isEmpty();
-    if (!isMd && !hasFile) return;
+    if (!isMd && !isSvg && !hasFile) return;
 
     QMenu menu(this);
-    if (isMd && page) {
-        QAction* rawAct = menu.addAction("View Raw Markdown", this, [this, page]() {
+    if ((isMd || isSvg) && page) {
+        QAction* rawAct = menu.addAction(isSvg ? QStringLiteral("View SVG XML")
+                                               : QStringLiteral("View Raw Markdown"),
+                                         this, [this, page]() {
             setTabMarkdownViewMode(page, MarkdownTabViewMode::RawMarkdown);
         });
         rawAct->setCheckable(true);
         rawAct->setChecked(page->viewMode == MarkdownTabViewMode::RawMarkdown);
 
-        QAction* rendAct = menu.addAction("View Rendered Markdown", this, [this, page]() {
+        QAction* rendAct = menu.addAction(isSvg ? QStringLiteral("View SVG Image")
+                                                : QStringLiteral("View Rendered Markdown"),
+                                          this, [this, page]() {
             setTabMarkdownViewMode(page, MarkdownTabViewMode::RenderedMarkdown);
         });
         rendAct->setCheckable(true);
         rendAct->setChecked(page->viewMode == MarkdownTabViewMode::RenderedMarkdown);
 
-        QAction* extAct = menu.addAction("Extended Markdown Code View", this, [this, page]() {
-            setTabMarkdownViewMode(page, MarkdownTabViewMode::ExtendedCodeView);
-        });
-        extAct->setCheckable(true);
-        extAct->setChecked(page->viewMode == MarkdownTabViewMode::ExtendedCodeView);
+        if (isMd) {
+            QAction* extAct = menu.addAction("Extended Markdown Code View", this, [this, page]() {
+                setTabMarkdownViewMode(page, MarkdownTabViewMode::ExtendedCodeView);
+            });
+            extAct->setCheckable(true);
+            extAct->setChecked(page->viewMode == MarkdownTabViewMode::ExtendedCodeView);
+        }
 
         if (hasFile) menu.addSeparator();
     }
