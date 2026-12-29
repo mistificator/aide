@@ -69,6 +69,21 @@ struct AiConnectionConfig {
     }
 };
 
+struct WebSearchConfig {
+    bool enabled = false;
+    QString provider = QStringLiteral("searxng");
+    QString searxngEndpoint = QStringLiteral("http://127.0.0.1:8080");
+    QString braveApiKey;
+    QString tavilyApiKey;
+    int maxResults = 5;
+    int timeoutSec = 20;
+    int maxPageChars = 12000;
+    int maxRequestsPerSession = 6;
+    bool safeSearch = true;
+    bool allowPageFetch = true;
+    bool enrichProjectPrompts = false;
+};
+
 struct AiBehaviorConfig {
     QString responseLocale = "default";
     AgentExecutionMode agentExecutionMode = AgentExecutionMode::ConfirmEachChange;
@@ -169,6 +184,9 @@ public:
     void setAiBehavior(const AiBehaviorConfig& behavior);
     static AiBehaviorConfig defaultAiBehavior();
 
+    WebSearchConfig webSearchConfig() const { return m_webSearchConfig; }
+    void setWebSearchConfig(const WebSearchConfig& config);
+
     QString promptLanguageInstruction() const;
 
     // Шаблоны промптов
@@ -262,6 +280,7 @@ public:
 signals:
     void aiConfigChanged(const AiConnectionConfig& newConfig);
     void aiBehaviorChanged(const AiBehaviorConfig& newBehavior);
+    void webSearchConfigChanged(const WebSearchConfig& newConfig);
     void promptsChanged();
     void promptHistoryChanged();
     void themeChanged(const QString& themeName);
@@ -282,6 +301,7 @@ private:
     AiConnectionConfig m_aiConfig;
     QVector<AiConnectionConfig> m_aiProfiles;
     AiBehaviorConfig m_aiBehavior;
+    WebSearchConfig m_webSearchConfig;
     QVector<PromptHistoryItem> m_promptHistory;
 
     QString m_activeTheme = "dracula";

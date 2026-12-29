@@ -22,6 +22,9 @@
 #include "../ai/ContextBroker.h"
 #include "../agent/AgentSession.h"
 #include "../agent/WorkspaceTools.h"
+#include "../web/WebSearchManager.h"
+#include "../web/WebPageFetcher.h"
+#include "../web/WebPromptCoordinator.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -1324,6 +1327,15 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
     ctxRow->addWidget(ctxCombo, 1);
     lay->addLayout(ctxRow);
 
+    auto* webEnrichCheck = new QCheckBox(QStringLiteral("Search the web and add compact sources to this request"), &dlg);
+    webEnrichCheck->setObjectName(QStringLiteral("projectPromptWebEnrichCheckBox"));
+    webEnrichCheck->setEnabled(m_webSearchManager->isConfigured());
+    webEnrichCheck->setChecked(webEnrichCheck->isEnabled() && m_webSearchManager->config().enrichProjectPrompts);
+    webEnrichCheck->setToolTip(webEnrichCheck->isEnabled()
+                                   ? QStringLiteral("Only the instruction text is sent to the selected search provider; project source files are not included in the search query.")
+                                   : QStringLiteral("Enable and configure Web Search in AI Preferences first."));
+    lay->addWidget(webEnrichCheck);
+
     auto* skillsRow = new QHBoxLayout();
     skillsRow->addWidget(new QLabel("Skills (optional):", &dlg));
     auto* skillCombo = new SkillSelectionComboBox(&dlg);
@@ -1486,6 +1498,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
     QStringList finalSelectedSkills;
     int finalMaxOutputTokens = ConfigManager::instance().aiConfig().maxOutputCodeTokens;
     int finalContextWindow = ConfigManager::instance().aiConfig().contextWindow;
+    bool finalUseWeb = false;
 
     connect(btns, &QDialogButtonBox::accepted, &dlg, [&]() {
         QString customInst = promptEdit->toPlainText().trimmed();
@@ -1561,6 +1574,14 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
             ConfigManager::instance().setAiBehavior(beh);
         }
 
+        finalUseWeb = webEnrichCheck->isEnabled() && webEnrichCheck->isChecked();
+        if (webEnrichCheck->isEnabled()) {
+            WebSearchConfig webConfig = m_webSearchManager->config();
+            webConfig.enrichProjectPrompts = webEnrichCheck->isChecked();
+            m_webSearchManager->setConfig(webConfig);
+            ConfigManager::instance().setWebSearchConfig(webConfig);
+        }
+
         finalCustomInst = customInst;
         finalFullUserPrompt = fullUserPrompt;
         finalSelectedSkills = skillCombo->selectedSkillNames();
@@ -1591,10 +1612,56 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
     task.userPrompt = finalFullUserPrompt;
     task.stream = true;
 
+    if (finalUseWeb) {
+        const QString requestId = m_webPromptCoordinator->enrich(task, finalCustomInst);
+        m_pendingWebPrompts.insert(requestId, qMakePair(finalCustomInst, documentMode));
+        statusBar()->showMessage(QStringLiteral("Searching the web before sending the custom prompt..."), 10000);
+        return;
+    }
+
     QString taskId = m_taskQueue->enqueueTask(task);
 
     auto* resWin = presentProjectPromptResult(finalCustomInst, taskId, sysPrompt, finalFullUserPrompt, true);
     if (documentMode) resWin->setWindowTitle("AI Document Collection Custom Prompt Result");
+}
+
+void MainWindow::onWebPromptEnriched(const QString& requestId, const AiTask& task, const QString& webContext) {
+    if (!m_pendingWebPrompts.contains(requestId)) return;
+    const auto metadata = m_pendingWebPrompts.take(requestId);
+
+    AiTask enrichedTask = task;
+    int maxTokens = enrichedTask.maxOutputTokens;
+    int contextWindow = enrichedTask.contextWindow;
+    const int promptTokens = ContextBroker::estimateMessagesTokens(
+        enrichedTask.systemPrompt, enrichedTask.conversationHistory, enrichedTask.userPrompt);
+    const int minRecommendedOutput = qMax(2048, qMin(16384, promptTokens / 3));
+    if (!verifyAndAdjustContextLimits(QStringLiteral("Custom Prompt for Project with Web Context"),
+                                      enrichedTask.systemPrompt,
+                                      enrichedTask.userPrompt,
+                                      minRecommendedOutput,
+                                      false,
+                                      maxTokens,
+                                      contextWindow)) {
+        statusBar()->showMessage(QStringLiteral("Web-enriched prompt was not sent."), 7000);
+        return;
+    }
+    enrichedTask.maxOutputTokens = maxTokens;
+    enrichedTask.contextWindow = contextWindow;
+
+    const QString taskId = m_taskQueue->enqueueTask(enrichedTask);
+    auto* resultWindow = presentProjectPromptResult(metadata.first, taskId, enrichedTask.systemPrompt,
+                                                    enrichedTask.userPrompt, true);
+    resultWindow->setWebSourcesMarkdown(QStringLiteral("## Web search context\n\n") + webContext);
+    if (metadata.second) resultWindow->setWindowTitle(QStringLiteral("AI Document Collection Custom Prompt Result"));
+    statusBar()->showMessage(QStringLiteral("Web sources added to the custom prompt."), 7000);
+}
+
+void MainWindow::onWebPromptEnrichmentFailed(const QString& requestId, const QString& error) {
+    if (!m_pendingWebPrompts.contains(requestId)) return;
+    m_pendingWebPrompts.remove(requestId);
+    statusBar()->showMessage(QStringLiteral("Web search failed; custom prompt was not sent."), 7000);
+    QMessageBox::warning(this, QStringLiteral("Web Search"),
+                         QStringLiteral("The custom prompt was not sent because web search failed:\n%1").arg(error));
 }
 
 ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString& promptTitle,
@@ -2004,13 +2071,20 @@ void MainWindow::onTaskCancelled(const AiTask& task) {
 
 void MainWindow::onAiPreferences() {
     const AiConnectionConfig prevCfg = ConfigManager::instance().aiConfig();
-    AiPreferencesDialog dlg(m_aiProvider, this);
+    AiPreferencesDialog dlg(m_aiProvider, this, m_webSearchManager);
     if (dlg.exec() == QDialog::Accepted) {
         auto& cfgMgr = ConfigManager::instance();
         cfgMgr.setAiProfiles(dlg.resultProfiles(), dlg.resultActiveProfileName());
         cfgMgr.setAiConfig(dlg.resultConfig());
         cfgMgr.setAiBehavior(dlg.resultBehavior());
         cfgMgr.setPromptTemplates(dlg.resultPrompts());
+        QString webSecretError;
+        if (!m_webSearchManager->persistConfig(dlg.resultWebSearchConfig(), &webSecretError)) {
+            QMessageBox::warning(this, QStringLiteral("Web Search API Key"), webSecretError);
+        }
+        cfgMgr.setWebSearchConfig(m_webSearchManager->config());
+        m_webPageFetcher->setConfig(m_webSearchManager->config().timeoutSec,
+                                    m_webSearchManager->config().maxPageChars);
 
         refreshProfileSelectors();
         refreshGitAvailability();

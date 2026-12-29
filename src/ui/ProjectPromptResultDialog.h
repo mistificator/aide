@@ -7,7 +7,7 @@
 #include <QTimer>
 #include "../core/ConfigManager.h"
 
-class QTextEdit;
+class QTextBrowser;
 class QPlainTextEdit;
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -62,6 +62,7 @@ public:
     QString markdownText() const { return m_markdownText; }
 
     void setDocumentContent(const QString& markdownText, const QString& projectRootPath);
+    void setWebSourcesMarkdown(const QString& markdownText);
     void setDisplaySubMode(MarkdownDisplaySubMode subMode);
     MarkdownDisplaySubMode displaySubMode() const { return m_subMode; }
 
@@ -132,6 +133,7 @@ private:
     QVector<AiChatMessage> m_conversationHistory;
 
     QString m_markdownText;
+    QString m_webSourcesMarkdown;
     bool m_allowFollowUp = true;
     bool m_agentFollowUpEnabled = false;
     bool m_isStreaming = true;
@@ -154,7 +156,7 @@ private:
     QPushButton* m_openMdInTabBtn = nullptr;
 
     QStackedWidget* m_leftStack = nullptr;
-    QTextEdit* m_renderedView = nullptr;
+    QTextBrowser* m_renderedView = nullptr;
     QPlainTextEdit* m_rawView = nullptr;
     QWidget* m_rightPane = nullptr;
 

@@ -20,6 +20,8 @@ class QGroupBox;
 class QProgressBar;
 class QPlainTextEdit;
 class AiProvider;
+class WebSearchManager;
+class WebSearchSettingsWidget;
 
 class LocalLlmProcessManager : public QObject {
     Q_OBJECT
@@ -97,13 +99,16 @@ private:
 class AiPreferencesDialog : public QDialog {
     Q_OBJECT
 public:
-    explicit AiPreferencesDialog(AiProvider* provider, QWidget* parent = nullptr);
+    explicit AiPreferencesDialog(AiProvider* provider,
+                                 QWidget* parent = nullptr,
+                                 WebSearchManager* webSearchManager = nullptr);
 
     AiConnectionConfig resultConfig() const;
     QVector<AiConnectionConfig> resultProfiles() const { return m_profiles; }
     QString resultActiveProfileName() const;
     AiBehaviorConfig resultBehavior() const;
     QJsonObject resultPrompts() const { return m_promptTemplates; }
+    WebSearchConfig resultWebSearchConfig() const;
 
 private slots:
     void onProfileSelectionChanged(int index);
@@ -225,4 +230,6 @@ private:
     QPushButton* m_resetCurrentPromptBtn = nullptr;
     QPushButton* m_resetAllPromptsBtn = nullptr;
     QSpinBox* m_promptHistoryLimitSpin = nullptr;
+
+    WebSearchSettingsWidget* m_webSearchSettings = nullptr;
 };

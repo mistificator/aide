@@ -53,9 +53,20 @@ add_library(aide_test_support STATIC
     ${CMAKE_SOURCE_DIR}/src/agent/AgentSession.cpp
     ${CMAKE_SOURCE_DIR}/src/agent/AgentSessionStorage.cpp
     ${CMAKE_SOURCE_DIR}/src/agent/WorkspaceSearch.cpp
+    ${CMAKE_SOURCE_DIR}/src/agent/WebSearchTool.cpp
+    ${CMAKE_SOURCE_DIR}/src/web/WebSearchManager.cpp
+    ${CMAKE_SOURCE_DIR}/src/web/WebPageFetcher.cpp
+    ${CMAKE_SOURCE_DIR}/src/web/WebContextBuilder.cpp
+    ${CMAKE_SOURCE_DIR}/src/web/WebPromptCoordinator.cpp
+    ${CMAKE_SOURCE_DIR}/src/web/providers/SearXngProvider.cpp
+    ${CMAKE_SOURCE_DIR}/src/web/providers/BraveSearchProvider.cpp
+    ${CMAKE_SOURCE_DIR}/src/web/providers/TavilyProvider.cpp
 )
 target_include_directories(aide_test_support PUBLIC "${CMAKE_SOURCE_DIR}/src")
 target_link_libraries(aide_test_support PUBLIC Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Svg Qt6::SvgWidgets)
+if(WIN32)
+    target_link_libraries(aide_test_support PUBLIC Advapi32)
+endif()
 
 aide_add_qt_test(tst_contextbroker
     tst_contextbroker.cpp
@@ -152,6 +163,12 @@ aide_add_qt_test(tst_agentsession
 )
 target_link_libraries(tst_agentsession PRIVATE aide_test_support)
 
+aide_add_qt_test(tst_websearch
+    tst_websearch.cpp
+    ${AIDE_FAKE_SERVER_SOURCES}
+)
+target_link_libraries(tst_websearch PRIVATE aide_test_support)
+
 aide_add_qt_test(tst_codeeditor
     tst_codeeditor.cpp
 )
@@ -180,6 +197,7 @@ aide_add_qt_test(tst_uihelpers
     "${CMAKE_SOURCE_DIR}/src/ui/AppIcon.cpp"
     "${CMAKE_SOURCE_DIR}/src/ui/AgentDock.cpp"
     "${CMAKE_SOURCE_DIR}/src/ui/AiPreferencesDialog.cpp"
+    "${CMAKE_SOURCE_DIR}/src/ui/WebSearchSettingsWidget.cpp"
     "${CMAKE_SOURCE_DIR}/src/ui/AgentSessionBrowserDialog.cpp"
     "${CMAKE_SOURCE_DIR}/src/ui/PromptHistoryDock.cpp"
 )

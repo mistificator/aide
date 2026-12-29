@@ -10,6 +10,7 @@ class TestConfigManager : public QObject {
 private slots:
     void initTestCase();
     void storageAndProfilesRoundTrip();
+    void webSearchSettingsRoundTrip();
     void promptModesAndLanguage();
     void promptHistoryDeduplicationPinningAndLimit();
     void summaryFiltersAndFileTypes();
@@ -74,6 +75,45 @@ void TestConfigManager::storageAndProfilesRoundTrip() {
     QCOMPARE(config.aiConfig().reasoningEffort, QStringLiteral("xhigh"));
     QCOMPARE(config.aiConfig().thinkingCapabilities, first.thinkingCapabilities);
     QCOMPARE(config.aiConfig().llmIdentifier(), QStringLiteral("openai:qwen-test"));
+}
+
+void TestConfigManager::webSearchSettingsRoundTrip() {
+    ConfigManager& config = ConfigManager::instance();
+    WebSearchConfig web;
+    web.enabled = true;
+    web.provider = QStringLiteral("brave");
+    web.searxngEndpoint = QStringLiteral("http://localhost:9090");
+    web.braveApiKey = QStringLiteral("must-not-be-written");
+    web.tavilyApiKey = QStringLiteral("also-secret");
+    web.maxResults = 8;
+    web.timeoutSec = 35;
+    web.maxPageChars = 9000;
+    web.maxRequestsPerSession = 4;
+    web.safeSearch = false;
+    web.allowPageFetch = false;
+    web.enrichProjectPrompts = true;
+    config.setWebSearchConfig(web);
+    QVERIFY(config.webSearchConfig().braveApiKey.isEmpty());
+    QVERIFY(config.webSearchConfig().tavilyApiKey.isEmpty());
+
+    const QByteArray savedJson = TestUtils::readFile(config.configDirPath() + QStringLiteral("/config.json"));
+    QVERIFY(!savedJson.contains("must-not-be-written"));
+    QVERIFY(!savedJson.contains("also-secret"));
+    config.loadConfig();
+    const WebSearchConfig loaded = config.webSearchConfig();
+    QVERIFY(loaded.enabled);
+    QCOMPARE(loaded.provider, QStringLiteral("brave"));
+    QCOMPARE(loaded.searxngEndpoint, QStringLiteral("http://localhost:9090"));
+    QCOMPARE(loaded.maxResults, 8);
+    QCOMPARE(loaded.timeoutSec, 35);
+    QCOMPARE(loaded.maxPageChars, 9000);
+    QCOMPARE(loaded.maxRequestsPerSession, 4);
+    QVERIFY(!loaded.safeSearch);
+    QVERIFY(!loaded.allowPageFetch);
+    QVERIFY(loaded.enrichProjectPrompts);
+    QVERIFY(loaded.braveApiKey.isEmpty());
+    QVERIFY(loaded.tavilyApiKey.isEmpty());
+    config.setWebSearchConfig(WebSearchConfig{});
 }
 
 void TestConfigManager::promptModesAndLanguage() {

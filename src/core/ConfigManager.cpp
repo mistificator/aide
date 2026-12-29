@@ -606,6 +606,24 @@ void ConfigManager::loadConfig() {
             }
         }
 
+        m_webSearchConfig = WebSearchConfig{};
+        const QJsonObject web = obj.value(QStringLiteral("webSearch")).toObject();
+        m_webSearchConfig.enabled = web.value(QStringLiteral("enabled")).toBool(false);
+        m_webSearchConfig.provider = web.value(QStringLiteral("provider")).toString(QStringLiteral("searxng")).trimmed().toLower();
+        if (!QStringList{QStringLiteral("searxng"), QStringLiteral("brave"), QStringLiteral("tavily")}
+                 .contains(m_webSearchConfig.provider)) {
+            m_webSearchConfig.provider = QStringLiteral("searxng");
+        }
+        m_webSearchConfig.searxngEndpoint = web.value(QStringLiteral("searxngEndpoint"))
+                                                .toString(QStringLiteral("http://127.0.0.1:8080")).trimmed();
+        m_webSearchConfig.maxResults = qBound(1, web.value(QStringLiteral("maxResults")).toInt(5), 20);
+        m_webSearchConfig.timeoutSec = qBound(5, web.value(QStringLiteral("timeoutSec")).toInt(20), 120);
+        m_webSearchConfig.maxPageChars = qBound(1000, web.value(QStringLiteral("maxPageChars")).toInt(12000), 50000);
+        m_webSearchConfig.maxRequestsPerSession = qBound(1, web.value(QStringLiteral("maxRequestsPerSession")).toInt(6), 30);
+        m_webSearchConfig.safeSearch = web.value(QStringLiteral("safeSearch")).toBool(true);
+        m_webSearchConfig.allowPageFetch = web.value(QStringLiteral("allowPageFetch")).toBool(true);
+        m_webSearchConfig.enrichProjectPrompts = web.value(QStringLiteral("enrichProjectPrompts")).toBool(false);
+
         m_promptHistory.clear();
         if (obj.contains("promptHistory") && obj["promptHistory"].isArray()) {
             QSet<QString> seen;
@@ -957,6 +975,19 @@ void ConfigManager::saveConfig() {
         });
     }
 
+    const QJsonObject webSearchObj{
+        {QStringLiteral("enabled"), m_webSearchConfig.enabled},
+        {QStringLiteral("provider"), m_webSearchConfig.provider},
+        {QStringLiteral("searxngEndpoint"), m_webSearchConfig.searxngEndpoint},
+        {QStringLiteral("maxResults"), m_webSearchConfig.maxResults},
+        {QStringLiteral("timeoutSec"), m_webSearchConfig.timeoutSec},
+        {QStringLiteral("maxPageChars"), m_webSearchConfig.maxPageChars},
+        {QStringLiteral("maxRequestsPerSession"), m_webSearchConfig.maxRequestsPerSession},
+        {QStringLiteral("safeSearch"), m_webSearchConfig.safeSearch},
+        {QStringLiteral("allowPageFetch"), m_webSearchConfig.allowPageFetch},
+        {QStringLiteral("enrichProjectPrompts"), m_webSearchConfig.enrichProjectPrompts}
+    };
+
     QJsonObject root{
         {"activeTheme", m_activeTheme},
         {"colorCodedButtons", m_colorCodedButtons},
@@ -975,7 +1006,8 @@ void ConfigManager::saveConfig() {
         {"activeAiProfile", m_aiConfig.profileName},
         {"aiProfiles", profilesArr},
         {"ai", serializeAiConfig(m_aiConfig)},
-        {"aiBehavior", behaviorObj}
+        {"aiBehavior", behaviorObj},
+        {"webSearch", webSearchObj}
     };
 
     QSaveFile f(configDirPath() + "/config.json");
@@ -1040,6 +1072,23 @@ void ConfigManager::setAiBehavior(const AiBehaviorConfig& behavior) {
     saveConfig();
     emit promptHistoryChanged();
     emit aiBehaviorChanged(m_aiBehavior);
+}
+
+void ConfigManager::setWebSearchConfig(const WebSearchConfig& config) {
+    m_webSearchConfig = config;
+    m_webSearchConfig.braveApiKey.clear();
+    m_webSearchConfig.tavilyApiKey.clear();
+    m_webSearchConfig.provider = m_webSearchConfig.provider.trimmed().toLower();
+    if (!QStringList{QStringLiteral("searxng"), QStringLiteral("brave"), QStringLiteral("tavily")}
+             .contains(m_webSearchConfig.provider)) {
+        m_webSearchConfig.provider = QStringLiteral("searxng");
+    }
+    m_webSearchConfig.maxResults = qBound(1, m_webSearchConfig.maxResults, 20);
+    m_webSearchConfig.timeoutSec = qBound(5, m_webSearchConfig.timeoutSec, 120);
+    m_webSearchConfig.maxPageChars = qBound(1000, m_webSearchConfig.maxPageChars, 50000);
+    m_webSearchConfig.maxRequestsPerSession = qBound(1, m_webSearchConfig.maxRequestsPerSession, 30);
+    saveConfig();
+    emit webSearchConfigChanged(m_webSearchConfig);
 }
 
 void ConfigManager::setProjectExplorerFilterSupported(bool filterSupportedOnly) {

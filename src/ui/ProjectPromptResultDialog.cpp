@@ -9,6 +9,7 @@
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QSplitter>
+#include <QTextBrowser>
 #include <QTextEdit>
 #include "../editor/SafeTextEdit.h"
 #include <QTreeWidget>
@@ -188,7 +189,7 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
 
     // Левая панель: Markdown-документ (Rendered / Raw)
     m_leftStack = new QStackedWidget(mainSplitter);
-    m_renderedView = new SafeTextEdit(m_leftStack);
+    m_renderedView = new QTextBrowser(m_leftStack);
     m_renderedView->setReadOnly(true);
     MarkdownRenderer::configureViewer(m_renderedView);
 
@@ -459,6 +460,12 @@ void ProjectPromptResultDialog::setDocumentContent(const QString& markdownText, 
     updateAgentFollowUpButtonState();
 }
 
+void ProjectPromptResultDialog::setWebSourcesMarkdown(const QString& markdownText) {
+    if (m_webSourcesMarkdown == markdownText) return;
+    m_webSourcesMarkdown = markdownText;
+    renderMarkdownView(false);
+}
+
 void ProjectPromptResultDialog::refreshProjectFilesIndex() {
     m_projectFiles.clear();
     if (m_projectRootPath.isEmpty() || !QDir(m_projectRootPath).exists()) return;
@@ -624,20 +631,25 @@ void ProjectPromptResultDialog::markFailedOrCancelled(const QString& message) {
 }
 
 void ProjectPromptResultDialog::renderMarkdownView(bool scrollToBottom) {
+    QString displayMarkdown = m_webSourcesMarkdown;
+    if (!m_markdownText.isEmpty()) {
+        if (!displayMarkdown.isEmpty()) displayMarkdown += QStringLiteral("\n\n---\n\n");
+        displayMarkdown += m_markdownText;
+    }
     m_updatingRenderedView = true;
     if (m_leftStack->currentWidget() == m_rawView) {
         QScrollBar* rawBar = m_rawView->verticalScrollBar();
         int oldRawPos = rawBar->value();
         bool rawAtBottom = (rawBar->maximum() == 0) || (oldRawPos >= rawBar->maximum() - 20);
         m_rawView->setUpdatesEnabled(false);
-        m_rawView->setPlainText(m_markdownText);
+        m_rawView->setPlainText(displayMarkdown);
         rawBar->setValue((scrollToBottom && rawAtBottom) ? rawBar->maximum() : oldRawPos);
         m_rawView->setUpdatesEnabled(true);
     } else {
         QScrollBar* vbar = m_renderedView->verticalScrollBar();
         int oldScroll = vbar->value();
         m_renderedView->setUpdatesEnabled(false);
-        m_renderedView->setHtml(MarkdownRenderer::toHtml(m_markdownText));
+        m_renderedView->setHtml(MarkdownRenderer::toHtml(displayMarkdown));
         if (scrollToBottom && m_followStreamScroll) {
             vbar->setValue(vbar->maximum());
         } else {

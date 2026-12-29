@@ -34,6 +34,10 @@ class ProjectPromptResultDialog;
 class AgentDock;
 class AgentSession;
 class WorkspaceTools;
+class WebSearchManager;
+class WebPageFetcher;
+class WebSearchTool;
+class WebPromptCoordinator;
 struct AiTask;
 class QMenuCompat;
 
@@ -98,6 +102,8 @@ private slots:
     void onModelsFetchedForStatus(quint64 requestId, const QStringList& models);
     void onModelContextDetected(quint64 requestId, const QString& modelName, int contextWindow);
     void onLocalLlmProcessStateChanged();
+    void onWebPromptEnriched(const QString& requestId, const AiTask& task, const QString& webContext);
+    void onWebPromptEnrichmentFailed(const QString& requestId, const QString& error);
 
     void populateRecentProjectsMenu();
     void populateWindowMenu();
@@ -165,6 +171,11 @@ private:
     SummaryWorker* m_summaryWorker = nullptr;
     AgentSession* m_agentSession = nullptr;
     WorkspaceTools* m_workspaceTools = nullptr;
+    WebSearchManager* m_webSearchManager = nullptr;
+    WebPageFetcher* m_webPageFetcher = nullptr;
+    WebSearchTool* m_webSearchTool = nullptr;
+    WebPromptCoordinator* m_webPromptCoordinator = nullptr;
+    QMap<QString, QPair<QString, bool>> m_pendingWebPrompts;
     ThemeAndSyntaxDownloader* m_downloader = nullptr;
 
     QStackedWidget* m_centralStack = nullptr;

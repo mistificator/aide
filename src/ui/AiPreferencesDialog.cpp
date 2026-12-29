@@ -1,5 +1,7 @@
 // src/ui/AiPreferencesDialog.cpp
 #include "AiPreferencesDialog.h"
+#include "WebSearchSettingsWidget.h"
+#include "../web/WebSearchManager.h"
 #include "../ai/AiProvider.h"
 #include "../core/ModelPresets.h"
 #include "../syntax/ColorScheme.h"
@@ -862,7 +864,7 @@ void LocalLlmProcessManager::syncWithProfile(const AiConnectionConfig& cfg, bool
 // AiPreferencesDialog
 // ============================================================================
 
-AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
+AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent, WebSearchManager* webSearchManager)
     : QDialog(parent), m_provider(provider) {
     setWindowTitle("AI Preferences");
     resize(680, 790);
@@ -1317,6 +1319,10 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
 
     promptsLay->addWidget(promptsGroup, 1);
     tabs->addTab(promptsPage, "Prompts");
+
+    m_webSearchSettings = new WebSearchSettingsWidget(webSearchManager, tabs);
+    m_webSearchSettings->setConfig(webSearchManager ? webSearchManager->config() : cfgMgr.webSearchConfig());
+    tabs->addTab(m_webSearchSettings, "Web Search");
 
     mainLay->addWidget(tabs, 1);
 
@@ -2100,6 +2106,10 @@ AiConnectionConfig AiPreferencesDialog::resultConfig() const {
         m_thinkingCapabilities,
         m_reasoningEffortCombo->currentData().toString()
     };
+}
+
+WebSearchConfig AiPreferencesDialog::resultWebSearchConfig() const {
+    return m_webSearchSettings ? m_webSearchSettings->config() : WebSearchConfig{};
 }
 
 AiBehaviorConfig AiPreferencesDialog::resultBehavior() const {

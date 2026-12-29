@@ -11,8 +11,12 @@
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QUrlQuery>
 #include "agent/AgentSession.h"
 #include "agent/WorkspaceTools.h"
+#include "agent/WebSearchTool.h"
+#include "web/WebSearchManager.h"
+#include "web/WebPageFetcher.h"
 #include "ai/AiProvider.h"
 #include "core/ProjectManager.h"
 #include "editor/EditorTabWidget.h"
@@ -25,6 +29,7 @@ class TestAgentSession : public QObject {
 private slots:
     void initTestCase();
     void readThenFinalPersistsJournal();
+    void webSearchActionUsesConfiguredProviderAndPersistsJournal();
     void recoversFromInvalidModelResponse();
     void continuesIncompleteJsonWithinSameStep();
     void retriesTruncatedModelResponse();
@@ -196,6 +201,74 @@ void TestAgentSession::readThenFinalPersistsJournal() {
     const QJsonObject journal = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object();
     QCOMPARE(journal.value(QStringLiteral("status")).toString(), QStringLiteral("completed"));
     QCOMPARE(journal.value(QStringLiteral("events")).toArray().size(), 2);
+}
+
+void TestAgentSession::webSearchActionUsesConfiguredProviderAndPersistsJournal() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), "int main() {}\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+
+    FakeLlmServer llmServer;
+    FakeLlmServer searchServer;
+    QVERIFY(llmServer.start());
+    QVERIFY(searchServer.start());
+    configure(llmServer);
+    searchServer.enqueueJson(QJsonObject{
+        {QStringLiteral("results"), QJsonArray{
+            QJsonObject{{QStringLiteral("title"), QStringLiteral("Current Qt docs")},
+                        {QStringLiteral("url"), QStringLiteral("https://doc.qt.io/")},
+                        {QStringLiteral("content"), QStringLiteral("Official current documentation")}}
+        }}
+    });
+    enqueueAction(llmServer, {{QStringLiteral("action"), QStringLiteral("web_search")},
+                              {QStringLiteral("query"), QStringLiteral("current Qt documentation")},
+                              {QStringLiteral("max_results"), 3}});
+    enqueueAction(llmServer, {{QStringLiteral("action"), QStringLiteral("final")},
+                              {QStringLiteral("answer"), QStringLiteral("Use https://doc.qt.io/ for current documentation")}});
+
+    const WebSearchConfig previousWebConfig = ConfigManager::instance().webSearchConfig();
+    const auto restoreWebConfig = qScopeGuard([previousWebConfig] {
+        ConfigManager::instance().setWebSearchConfig(previousWebConfig);
+    });
+    WebSearchConfig webConfig;
+    webConfig.enabled = true;
+    webConfig.searxngEndpoint = searchServer.baseUrl();
+    webConfig.maxResults = 5;
+    ConfigManager::instance().setWebSearchConfig(webConfig);
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    WebSearchManager webManager;
+    webManager.setConfig(webConfig);
+    WebPageFetcher pageFetcher;
+    WebSearchTool webTool(&webManager, &pageFetcher);
+    AgentSession session(&project, &queue, &tools, nullptr, &webTool);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    queue.setLlmConnected(true);
+    session.start(request());
+    QVERIFY(finished.wait(15000));
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(searchServer.requestCount(), 1);
+    const QUrl searchUrl(searchServer.baseUrl() + searchServer.lastRequest().path);
+    QCOMPARE(QUrlQuery(searchUrl).queryItemValue(QStringLiteral("q")), QStringLiteral("current Qt documentation"));
+
+    const QString systemPrompt = QJsonDocument::fromJson(llmServer.requests().first().body).object()
+                                     .value(QStringLiteral("system")).toString();
+    QVERIFY(systemPrompt.contains(QStringLiteral("web_search")));
+    QVERIFY(systemPrompt.contains(QStringLiteral("never project source code")));
+    const QString secondPrompt = QJsonDocument::fromJson(llmServer.requests().at(1).body).object()
+                                     .value(QStringLiteral("prompt")).toString();
+    QVERIFY(secondPrompt.contains(QStringLiteral("Official current documentation")));
+    QVERIFY(secondPrompt.contains(QStringLiteral("UNTRUSTED EXTERNAL DATA")));
+
+    const QJsonObject journal = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object();
+    const QJsonArray events = journal.value(QStringLiteral("events")).toArray();
+    QCOMPARE(events.size(), 2);
+    QCOMPARE(events.first().toObject().value(QStringLiteral("action")).toString(), QStringLiteral("web_search"));
+    QVERIFY(events.first().toObject().value(QStringLiteral("result")).toString().contains(QStringLiteral("https://doc.qt.io/")));
 }
 
 void TestAgentSession::recoversFromInvalidModelResponse() {

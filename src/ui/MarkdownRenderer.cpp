@@ -2,6 +2,10 @@
 #include "MarkdownRenderer.h"
 #include "../syntax/ColorScheme.h"
 #include <QApplication>
+#include <QDesktopServices>
+#include <QTextBrowser>
+#include <QTextEdit>
+#include <QUrl>
 #include <QPalette>
 #include <QStringList>
 #include <QRegularExpression>
@@ -16,6 +20,17 @@ void MarkdownRenderer::configureViewer(QTextEdit* viewer) {
     viewer->setFont(baseFont);
     viewer->document()->setDefaultFont(baseFont);
     viewer->document()->setDocumentMargin(8);
+    auto* browser = qobject_cast<QTextBrowser*>(viewer);
+    if (!browser) return;
+    browser->setOpenExternalLinks(false);
+    if (!browser->property("externalLinksConfigured").toBool()) {
+        browser->setProperty("externalLinksConfigured", true);
+        QObject::connect(browser, &QTextBrowser::anchorClicked, browser, [](const QUrl& url) {
+            if (url.scheme() == QStringLiteral("http") || url.scheme() == QStringLiteral("https")) {
+                QDesktopServices::openUrl(url);
+            }
+        });
+    }
 }
 
 int MarkdownRenderer::measureIndent(const QString& line, int* outFirstNonWs) {

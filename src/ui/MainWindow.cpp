@@ -20,6 +20,10 @@
 #include "../ai/SummaryWorker.h"
 #include "../agent/AgentSession.h"
 #include "../agent/WorkspaceTools.h"
+#include "../agent/WebSearchTool.h"
+#include "../web/WebSearchManager.h"
+#include "../web/WebPageFetcher.h"
+#include "../web/WebPromptCoordinator.h"
 #include "../syntax/ThemeAndSyntaxDownloader.h"
 #include "../syntax/ColorScheme.h"
 
@@ -448,7 +452,14 @@ MainWindow::MainWindow(QWidget* parent)
     m_aiProvider(new AiProvider(this)),
     m_taskQueue(new AiTaskQueue(m_aiProvider, this)),
     m_summaryWorker(new SummaryWorker(m_projectMgr, m_taskQueue, this)),
+    m_webSearchManager(new WebSearchManager(this)),
+    m_webPageFetcher(new WebPageFetcher(this)),
+    m_webSearchTool(new WebSearchTool(m_webSearchManager, m_webPageFetcher, this)),
+    m_webPromptCoordinator(new WebPromptCoordinator(m_webSearchManager, this)),
     m_downloader(new ThemeAndSyntaxDownloader(this)) {
+    m_webSearchManager->setConfig(ConfigManager::instance().webSearchConfig());
+    m_webPageFetcher->setConfig(m_webSearchManager->config().timeoutSec,
+                                m_webSearchManager->config().maxPageChars);
     setWindowTitle("AIDE - AI Development Environment");
     setWindowIcon(AppIcon::appIcon());
     resize(1400, 860);
@@ -456,7 +467,7 @@ MainWindow::MainWindow(QWidget* parent)
 
     setupUiAndDocks();
     m_workspaceTools = new WorkspaceTools(m_projectMgr, m_tabWidget, this);
-    m_agentSession = new AgentSession(m_projectMgr, m_taskQueue, m_workspaceTools, this);
+    m_agentSession = new AgentSession(m_projectMgr, m_taskQueue, m_workspaceTools, this, m_webSearchTool);
     setupMenus();
     setupConnections();
     refreshAgentSessionUi();
@@ -1085,6 +1096,12 @@ void MainWindow::setupConnections() {
     connect(m_tabWidget, &EditorTabWidget::diffRequested, this, &MainWindow::onCompareUnsavedDiff);
 
     connect(m_aiProvider, &AiProvider::debugLog, m_debugConsoleDock, &AiDebugConsoleDock::appendLog);
+    connect(m_webSearchManager, &WebSearchManager::debugLog, m_debugConsoleDock, &AiDebugConsoleDock::appendLog);
+    connect(m_webPageFetcher, &WebPageFetcher::debugLog, m_debugConsoleDock, &AiDebugConsoleDock::appendLog);
+    connect(m_webPromptCoordinator, &WebPromptCoordinator::enrichmentFinished,
+            this, &MainWindow::onWebPromptEnriched);
+    connect(m_webPromptCoordinator, &WebPromptCoordinator::enrichmentFailed,
+            this, &MainWindow::onWebPromptEnrichmentFailed);
     SystemProxyManager::setLogger([this](const QString& category, const QString& summary, const QString& payload) {
         if (m_debugConsoleDock) {
             m_debugConsoleDock->appendLog(category, summary, payload);
@@ -1977,6 +1994,8 @@ void MainWindow::closeEvent(QCloseEvent* event) {
         return;
     }
     if (m_agentSession) m_agentSession->cancel();
+    if (m_webPromptCoordinator) m_webPromptCoordinator->cancelAll();
+    m_pendingWebPrompts.clear();
     ConfigManager::instance().setWindowGeometryAndState(saveGeometry(), saveState());
     while (m_projectMgr->hasOpenProject() && !m_projectMgr->saveProjectFile()) {
         const auto answer = QMessageBox::warning(

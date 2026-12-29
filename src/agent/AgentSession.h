@@ -14,6 +14,7 @@
 
 class ProjectManager;
 class WorkspaceTools;
+class WebSearchTool;
 struct WorkspaceToolResult;
 
 struct AgentSessionSummary {
@@ -51,7 +52,8 @@ public:
     AgentSession(ProjectManager* projectManager,
                  AiTaskQueue* taskQueue,
                  WorkspaceTools* tools,
-                 QObject* parent = nullptr);
+                 QObject* parent = nullptr,
+                 WebSearchTool* webTools = nullptr);
 
     void start(const AgentTaskRequest& request, const QString& skillsContext = {});
     bool resumeLatest();
@@ -157,6 +159,8 @@ private:
     ProjectManager* m_projectManager = nullptr;
     AiTaskQueue* m_taskQueue = nullptr;
     WorkspaceTools* m_tools = nullptr;
+    WebSearchTool* m_webTools = nullptr;
+    int m_webActionsUsed = 0;
     bool m_running = false;
     int m_invalidResponses = 0;
     int m_loopWarnings = 0;

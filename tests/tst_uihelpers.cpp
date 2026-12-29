@@ -28,6 +28,7 @@
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTextBlock>
+#include <QTextBrowser>
 #include <QTextEdit>
 #include <QTimer>
 #include <QToolButton>
@@ -80,6 +81,8 @@ private slots:
     void aiPreferencesReasoningEffort();
     void aiPreferencesBooleanThinking();
     void aiPreferencesAutoReview();
+    void aiPreferencesWebSearch();
+    void webSourcesRenderAsClickableLinks();
     void pasteGuardsHandleInvalidAndRegularMimeData();
     void agentWizardHasDistinctIcon();
     void taskWizardAcceptsEmptyGoal();
@@ -626,6 +629,58 @@ void TestUiHelpers::aiPreferencesAutoReview() {
     QVERIFY(status->accessibleName().contains(QStringLiteral("Auto-reviewing")));
     result.finalizeResponse(QStringLiteral("Reviewed response"), true);
     QVERIFY(status->accessibleName().contains(QStringLiteral("Completed after auto-review")));
+}
+
+void TestUiHelpers::aiPreferencesWebSearch() {
+    auto& configManager = ConfigManager::instance();
+    const WebSearchConfig original = configManager.webSearchConfig();
+    const auto restore = qScopeGuard([&configManager, original] { configManager.setWebSearchConfig(original); });
+
+    WebSearchConfig config;
+    config.enabled = true;
+    config.provider = QStringLiteral("brave");
+    config.searxngEndpoint = QStringLiteral("http://localhost:8081");
+    config.maxResults = 7;
+    config.enrichProjectPrompts = true;
+    configManager.setWebSearchConfig(config);
+
+    AiProvider provider;
+    AiPreferencesDialog dialog(&provider);
+    auto* enabled = dialog.findChild<QCheckBox*>(QStringLiteral("webSearchEnabledCheckBox"));
+    auto* providerCombo = dialog.findChild<QComboBox*>(QStringLiteral("webSearchProviderCombo"));
+    auto* endpoint = dialog.findChild<QLineEdit*>(QStringLiteral("searxngEndpointEdit"));
+    auto* maxResults = dialog.findChild<QSpinBox*>(QStringLiteral("webSearchMaxResultsSpin"));
+    auto* enrich = dialog.findChild<QCheckBox*>(QStringLiteral("webEnrichPromptsCheckBox"));
+    QVERIFY(enabled && providerCombo && endpoint && maxResults && enrich);
+    QVERIFY(enabled->isChecked());
+    QCOMPARE(providerCombo->currentData().toString(), QStringLiteral("brave"));
+    QCOMPARE(endpoint->text(), QStringLiteral("http://localhost:8081"));
+    QCOMPARE(maxResults->value(), 7);
+    QVERIFY(enrich->isChecked());
+
+    providerCombo->setCurrentIndex(providerCombo->findData(QStringLiteral("tavily")));
+    auto* tavilyKey = dialog.findChild<QLineEdit*>(QStringLiteral("tavilyApiKeyEdit"));
+    QVERIFY(tavilyKey);
+    tavilyKey->setText(QStringLiteral("session-secret"));
+    maxResults->setValue(4);
+    enrich->setChecked(false);
+    const WebSearchConfig result = dialog.resultWebSearchConfig();
+    QCOMPARE(result.provider, QStringLiteral("tavily"));
+    QCOMPARE(result.tavilyApiKey, QStringLiteral("session-secret"));
+    QCOMPARE(result.maxResults, 4);
+    QVERIFY(!result.enrichProjectPrompts);
+}
+
+void TestUiHelpers::webSourcesRenderAsClickableLinks() {
+    ProjectPromptResultDialog result(QStringLiteral("Web result"), {}, QStringLiteral("web-task"), {}, {},
+                                     nullptr, false);
+    result.setWebSourcesMarkdown(QStringLiteral("## Sources\n\n[Qt documentation](https://doc.qt.io/)"));
+    result.setDisplaySubMode(MarkdownDisplaySubMode::RenderedMarkdown);
+    auto* browser = result.findChild<QTextBrowser*>();
+    QVERIFY(browser);
+    QVERIFY(browser->toHtml().contains(QStringLiteral("href=\"https://doc.qt.io/\"")));
+    QVERIFY(browser->toPlainText().contains(QStringLiteral("Qt documentation")));
+    QVERIFY(!browser->openExternalLinks());
 }
 
 void TestUiHelpers::pasteGuardsHandleInvalidAndRegularMimeData() {

@@ -242,6 +242,7 @@ void AgentSession::resetIdleState() {
     m_pendingArguments = QJsonObject();
     m_pendingThought.clear();
     m_recentActions.clear();
+    m_webActionsUsed = 0;
     m_readCoverage.clear();
     m_knownFileSha256.clear();
     m_patchRecoveryRereadAllowed.clear();

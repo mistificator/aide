@@ -147,6 +147,23 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/agent/AgentSessionStorage.cpp
     src/agent/WorkspaceSearch.h
     src/agent/WorkspaceSearch.cpp
+    src/agent/WebSearchTool.h
+    src/agent/WebSearchTool.cpp
+    src/web/WebSearchProvider.h
+    src/web/WebSearchManager.h
+    src/web/WebSearchManager.cpp
+    src/web/WebPageFetcher.h
+    src/web/WebPageFetcher.cpp
+    src/web/WebContextBuilder.h
+    src/web/WebContextBuilder.cpp
+    src/web/WebPromptCoordinator.h
+    src/web/WebPromptCoordinator.cpp
+    src/web/providers/SearXngProvider.h
+    src/web/providers/SearXngProvider.cpp
+    src/web/providers/BraveSearchProvider.h
+    src/web/providers/BraveSearchProvider.cpp
+    src/web/providers/TavilyProvider.h
+    src/web/providers/TavilyProvider.cpp
     src/ui/AgentDock.h
     src/ui/AgentDock.cpp
     src/ui/AgentSessionBrowserDialog.h
@@ -159,6 +176,8 @@ add_executable(aide WIN32 MACOSX_BUNDLE
     src/ui/ContextInspectorDock.cpp
     src/ui/AiPreferencesDialog.h
     src/ui/AiPreferencesDialog.cpp
+    src/ui/WebSearchSettingsWidget.h
+    src/ui/WebSearchSettingsWidget.cpp
     src/ui/EditorPreferencesDialog.h
     src/ui/EditorPreferencesDialog.cpp
     src/ui/FindReplaceDialog.h
@@ -199,6 +218,9 @@ target_compile_definitions(aide PRIVATE
 
 target_include_directories(aide PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(aide PRIVATE Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Svg Qt6::SvgWidgets)
+if(WIN32)
+    target_link_libraries(aide PRIVATE Advapi32)
+endif()
 
 if(BUILD_TESTING)
     add_subdirectory(tests)
