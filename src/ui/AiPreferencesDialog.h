@@ -132,6 +132,9 @@ private slots:
 
 private:
     void loadProfileIntoUi(const AiConnectionConfig& cfg);
+    void updateReasoningEffortOptions(const QString& modelName,
+                                      const QJsonObject& thinkingCapabilities,
+                                      const QString& selectedEffort);
     void saveUiIntoCurrentProfile();
     void loadPromptIntoUi(int index);
     void saveUiIntoCurrentPrompt();
@@ -158,6 +161,8 @@ private:
     QLineEdit* m_apiKeyEdit = nullptr;
     QComboBox* m_modelCombo = nullptr;
     QComboBox* m_modelPresetCombo = nullptr;
+    QComboBox* m_reasoningEffortCombo = nullptr;
+    QJsonObject m_thinkingCapabilities;
     QPushButton* m_applyModelPresetBtn = nullptr;
     QPushButton* m_fetchBtn = nullptr;
     QLabel* m_statusLabel = nullptr;
@@ -202,6 +207,7 @@ private:
     QCheckBox* m_useDocSummaryCheck = nullptr;
     QCheckBox* m_useProjSummaryCheck = nullptr;
     QCheckBox* m_forceNoThinkCheck = nullptr;
+    QCheckBox* m_autoReviewCheck = nullptr;
     QComboBox* m_projCustomPromptCtxCombo = nullptr;
     QCheckBox* m_useSyntaxExtensionsCheck = nullptr;
     QLineEdit* m_allowedFilenamesEdit = nullptr;

@@ -54,6 +54,7 @@ struct AiTask {
 
     // Метрики выполнения в реальном времени
     bool isThinking = false;
+    bool isReviewing = false;
     int generatedTokens = 0;
     int thinkingTokens = 0;
     int expectedTokens = 512;
@@ -97,6 +98,7 @@ signals:
     void taskStreamChunk(const AiTask& task, const QString& chunk);
     void taskProgressChanged(const AiTask& task);
     void taskCompleted(const AiTask& task, const QString& resultText);
+    void autoReviewFailed(const AiTask& task, const QString& errorText);
     void taskFailed(const AiTask& task, const QString& errorText);
     void taskCancelled(const AiTask& task);
     void queueStatusChanged(int highCount, int lowCount, bool busy);
@@ -119,6 +121,16 @@ private:
     void startBatchTimerIfNeeded();
     void finalizeBatchTimerIfIdle();
     void emitStatus();
+    bool shouldAutoReview(const AiTask& task) const;
+    void startAutoReview();
+    void finishWithOriginalAfterReviewError(const QString& error);
+    void finishCurrentTask(const QString& fullText, bool responseTruncated, const QString& finishReason);
+
+    enum class ReviewStage {
+        Disabled,
+        InitialResponse,
+        ReviewResponse
+    };
 
     AiProvider* m_provider = nullptr;
     QQueue<AiTask> m_highQueue;
@@ -127,6 +139,11 @@ private:
     bool m_isLlmConnected = false;
     bool m_backgroundTasksPaused = false;
     AiTask m_currentTask;
+    AiConnectionConfig m_activeAiConfig;
+    ReviewStage m_reviewStage = ReviewStage::Disabled;
+    QString m_reviewRawResponse;
+    bool m_reviewRawTruncated = false;
+    QString m_reviewRawFinishReason;
 
     QElapsedTimer m_batchTimer;
     qint64 m_lastBatchElapsedMs = 0;

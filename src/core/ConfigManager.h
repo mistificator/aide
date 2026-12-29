@@ -57,6 +57,8 @@ struct AiConnectionConfig {
     bool useLocalExecutable = false;
     QString localExecutablePath;
     QString localCommandLineArgs;
+    QJsonObject thinkingCapabilities;
+    QString reasoningEffort = QStringLiteral("high");
 
     QString llmIdentifier() const {
         QString providerPrefix = (backend == AiBackendType::Ollama) ? "ollama"
@@ -74,6 +76,7 @@ struct AiBehaviorConfig {
     bool includeDocumentSummaryInPrompt = true;
     bool includeProjectSummaryInPrompt = true;
     bool forceNoThinkInSystemPrompt = true;
+    bool autoReviewResponses = false;
     bool summaryUseSyntaxExtensions = true;
     int promptHistoryLimit = 50;
     ProjectCustomPromptContextMode projectCustomPromptContextMode =

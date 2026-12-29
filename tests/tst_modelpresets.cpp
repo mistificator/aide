@@ -1,4 +1,5 @@
 #include <QtTest>
+#include <QJsonArray>
 #include "core/ModelPresets.h"
 
 class TestModelPresets : public QObject {
@@ -8,6 +9,7 @@ private slots:
     void detectsModelFamilies();
     void appliesCompletePreset();
     void reportsContextSource();
+    void thinkingCapabilitiesFollowModel();
     void unknownIdUsesGeneric();
 };
 
@@ -68,6 +70,37 @@ void TestModelPresets::reportsContextSource() {
     QVERIFY(ModelPresets::contextSourceLabel(config).contains(QStringLiteral("preset")));
     config.contextWindowSource = QStringLiteral("name");
     QVERIFY(ModelPresets::contextSourceLabel(config).contains(QStringLiteral("model name")));
+}
+
+void TestModelPresets::thinkingCapabilitiesFollowModel() {
+    const ModelPreset qwen = ModelPresets::forModel(QStringLiteral("qwen3:8b"));
+    QVERIFY(ModelPresets::thinkingLevels(qwen.thinking).isEmpty());
+    QCOMPARE(ModelPresets::normalizeReasoningEffort(qwen.thinking, QStringLiteral("high")),
+             QStringLiteral("true"));
+
+    QCOMPARE(ModelPresets::forModel(QStringLiteral("qwen38b")).contextWindow, 131072);
+    QVERIFY(ModelPresets::thinkingLevels(ModelPresets::forModel(QStringLiteral("qwen38b")).thinking).isEmpty());
+
+    const ModelPreset qwen38 = ModelPresets::forModel(QStringLiteral("qwen3.8:27b"));
+    QCOMPARE(ModelPresets::thinkingLevels(qwen38.thinking),
+             (QStringList{QStringLiteral("low"), QStringLiteral("medium"), QStringLiteral("xhigh")}));
+    QCOMPARE(ModelPresets::normalizeReasoningEffort(qwen38.thinking, QStringLiteral("medium")),
+             QStringLiteral("medium"));
+    QCOMPARE(ModelPresets::normalizeReasoningEffort(qwen38.thinking, QStringLiteral("high")),
+             QStringLiteral("xhigh"));
+
+    const ModelPreset gptOss = ModelPresets::forModel(QStringLiteral("gpt-oss:20b"));
+    QCOMPARE(ModelPresets::thinkingLevels(gptOss.thinking),
+             (QStringList{QStringLiteral("low"), QStringLiteral("medium"), QStringLiteral("high")}));
+    QCOMPARE(ModelPresets::normalizeReasoningEffort(gptOss.thinking, QStringLiteral("xhigh")),
+             QStringLiteral("medium"));
+
+    const QJsonObject detected{
+        {QStringLiteral("values"), QJsonArray{false, QStringLiteral("low"), QStringLiteral("xhigh")}},
+        {QStringLiteral("default"), QStringLiteral("low")}
+    };
+    QCOMPARE(ModelPresets::thinkingCapabilities(QStringLiteral("qwen3"), detected), detected);
+    QVERIFY(ModelPresets::thinkingLevels(ModelPresets::forModel(QStringLiteral("unknown")).thinking).isEmpty());
 }
 
 void TestModelPresets::unknownIdUsesGeneric() {

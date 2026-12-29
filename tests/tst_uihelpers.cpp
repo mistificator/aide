@@ -6,6 +6,7 @@
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -76,6 +77,8 @@ private slots:
     void wizardBuildsCompleteRequest();
     void wizardSupportsCollectAndPatchTargetFileMode();
     void aiPreferencesSelectAgentExecutionMode();
+    void aiPreferencesReasoningEffort();
+    void aiPreferencesAutoReview();
     void pasteGuardsHandleInvalidAndRegularMimeData();
     void agentWizardHasDistinctIcon();
     void taskWizardAcceptsEmptyGoal();
@@ -499,6 +502,78 @@ void TestUiHelpers::aiPreferencesSelectAgentExecutionMode() {
     auto* reopenedCombo = reopened.findChild<QComboBox*>(QStringLiteral("agentExecutionModeCombo"));
     QVERIFY(reopenedCombo);
     QCOMPARE(reopenedCombo->currentData().toInt(), static_cast<int>(AgentExecutionMode::RunToCompletion));
+}
+
+void TestUiHelpers::aiPreferencesReasoningEffort() {
+    auto& config = ConfigManager::instance();
+    const QVector<AiConnectionConfig> originalProfiles = config.aiProfiles();
+    const QString originalActive = config.activeAiProfileName();
+    const AiBehaviorConfig originalBehavior = config.aiBehavior();
+    const auto restore = qScopeGuard([&config, originalProfiles, originalActive, originalBehavior] {
+        config.setAiProfiles(originalProfiles, originalActive);
+        config.setAiBehavior(originalBehavior);
+    });
+
+    AiConnectionConfig profile = config.aiConfig();
+    profile.modelName = QStringLiteral("qwen3.8:27b");
+    profile.thinkingCapabilities = {};
+    profile.reasoningEffort = QStringLiteral("medium");
+    config.setAiConfig(profile);
+    AiBehaviorConfig behavior = originalBehavior;
+    behavior.forceNoThinkInSystemPrompt = false;
+    config.setAiBehavior(behavior);
+
+    AiProvider provider;
+    AiPreferencesDialog dialog(&provider);
+    auto* effortCombo = dialog.findChild<QComboBox*>(QStringLiteral("reasoningEffortCombo"));
+    QVERIFY(effortCombo);
+    QCOMPARE(effortCombo->count(), 3);
+    QVERIFY(effortCombo->findData(QStringLiteral("xhigh")) >= 0);
+    QCOMPARE(effortCombo->currentData().toString(), QStringLiteral("medium"));
+    QVERIFY(effortCombo->isEnabled());
+
+    effortCombo->setCurrentIndex(effortCombo->findData(QStringLiteral("xhigh")));
+    auto* buttons = dialog.findChild<QDialogButtonBox*>();
+    QVERIFY(buttons);
+    buttons->button(QDialogButtonBox::Ok)->click();
+    config.setAiProfiles(dialog.resultProfiles(), dialog.resultActiveProfileName());
+
+    AiPreferencesDialog reopened(&provider);
+    auto* reopenedEffort = reopened.findChild<QComboBox*>(QStringLiteral("reasoningEffortCombo"));
+    auto* noThink = reopened.findChild<QCheckBox*>(QStringLiteral("forceNoThinkCheckBox"));
+    QVERIFY(reopenedEffort && noThink);
+    QCOMPARE(reopenedEffort->currentData().toString(), QStringLiteral("xhigh"));
+    noThink->setChecked(true);
+    QVERIFY(!reopenedEffort->isEnabled());
+    QCOMPARE(reopened.resultConfig().reasoningEffort, QStringLiteral("xhigh"));
+    QVERIFY(reopened.resultBehavior().forceNoThinkInSystemPrompt);
+}
+
+void TestUiHelpers::aiPreferencesAutoReview() {
+    auto& config = ConfigManager::instance();
+    const AiBehaviorConfig originalBehavior = config.aiBehavior();
+    const auto restoreBehavior = qScopeGuard([&config, originalBehavior] { config.setAiBehavior(originalBehavior); });
+    AiBehaviorConfig behavior = originalBehavior;
+    behavior.autoReviewResponses = false;
+    config.setAiBehavior(behavior);
+
+    AiProvider provider;
+    AiPreferencesDialog dialog(&provider);
+    auto* autoReview = dialog.findChild<QCheckBox*>(QStringLiteral("autoReviewCheckBox"));
+    QVERIFY(autoReview);
+    QVERIFY(!autoReview->isChecked());
+    QVERIFY(!dialog.resultBehavior().autoReviewResponses);
+    autoReview->setChecked(true);
+    QVERIFY(dialog.resultBehavior().autoReviewResponses);
+
+    behavior = config.aiBehavior();
+    behavior.autoReviewResponses = dialog.resultBehavior().autoReviewResponses;
+    config.setAiBehavior(behavior);
+    AiPreferencesDialog reopened(&provider);
+    auto* reopenedAutoReview = reopened.findChild<QCheckBox*>(QStringLiteral("autoReviewCheckBox"));
+    QVERIFY(reopenedAutoReview);
+    QVERIFY(reopenedAutoReview->isChecked());
+    QVERIFY(reopened.resultBehavior().autoReviewResponses);
 }
 
 void TestUiHelpers::pasteGuardsHandleInvalidAndRegularMimeData() {

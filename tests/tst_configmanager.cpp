@@ -1,5 +1,6 @@
 #include <QtTest>
 #include <QJsonObject>
+#include <QJsonArray>
 #include <QTemporaryDir>
 #include "core/ConfigManager.h"
 #include "testutils.h"
@@ -41,6 +42,11 @@ void TestConfigManager::storageAndProfilesRoundTrip() {
     first.maxOutputAgentTokens = 4096;
     first.contextWindow = 16384;
     first.contextWindowSource = QStringLiteral("api");
+    first.reasoningEffort = QStringLiteral("xhigh");
+    first.thinkingCapabilities = {
+        {QStringLiteral("values"), QJsonArray{false, QStringLiteral("low"), QStringLiteral("medium"), QStringLiteral("xhigh")}},
+        {QStringLiteral("default"), QStringLiteral("medium")}
+    };
     AiConnectionConfig second = first;
     second.profileName = QStringLiteral("Local Gemma");
     second.modelName = QStringLiteral("gemma-test");
@@ -65,6 +71,8 @@ void TestConfigManager::storageAndProfilesRoundTrip() {
     QCOMPARE(config.aiConfig().contextWindowSource, QStringLiteral("api"));
     QCOMPARE(config.aiConfig().maxOutputAgentTokens, 4096);
     QCOMPARE(config.aiConfig().apiKey, QStringLiteral("test-key"));
+    QCOMPARE(config.aiConfig().reasoningEffort, QStringLiteral("xhigh"));
+    QCOMPARE(config.aiConfig().thinkingCapabilities, first.thinkingCapabilities);
     QCOMPARE(config.aiConfig().llmIdentifier(), QStringLiteral("openai:qwen-test"));
 }
 
@@ -204,6 +212,7 @@ void TestConfigManager::persistedUiSettings() {
     config.setSyntaxBaseUrl(QStringLiteral("http://localhost/base"));
     AiBehaviorConfig behavior = config.aiBehavior();
     behavior.agentExecutionMode = AgentExecutionMode::RunToCompletion;
+    behavior.autoReviewResponses = true;
     config.setAiBehavior(behavior);
     QCOMPARE(themeChanged.size(), 1);
     config.loadConfig();
@@ -215,6 +224,7 @@ void TestConfigManager::persistedUiSettings() {
     QVERIFY(!config.fileTypeTreeViewEnabled());
     QCOMPARE(config.syntaxBaseUrl(), QStringLiteral("http://localhost/base/"));
     QCOMPARE(config.aiBehavior().agentExecutionMode, AgentExecutionMode::RunToCompletion);
+    QVERIFY(config.aiBehavior().autoReviewResponses);
 }
 
 QTEST_GUILESS_MAIN(TestConfigManager)

@@ -42,6 +42,7 @@ public:
 signals:
     void modelsFetched(quint64 requestId, const QStringList& models);
     void modelContextDetected(quint64 requestId, const QString& modelName, int contextWindow);
+    void modelThinkingDetected(quint64 requestId, const QString& modelName, const QJsonObject& thinking);
     void thinkingStateChanged(const QString& taskId, bool isThinking);
     void streamChunkReceived(const QString& taskId, const QString& tokenChunk);
     void progressUpdated(const QString& taskId,

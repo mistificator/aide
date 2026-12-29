@@ -149,8 +149,8 @@ QString AiTaskQueueDock::targetTypeToString(const AiTask& task) {
 void AiTaskQueueDock::updateActiveRowWidgets(const AiTask& cur) {
     if (m_table->rowCount() == 0) return;
     if (auto* statusItem = m_table->item(0, 0)) {
-        statusItem->setText(cur.isThinking ? "Thinking" : "Running...");
-        statusItem->setForeground(cur.isThinking ? ColorScheme::semanticColor(SemanticColor::Info) : ColorScheme::semanticColor(SemanticColor::Success));
+        statusItem->setText(cur.isReviewing ? "Reviewing..." : (cur.isThinking ? "Thinking" : "Running..."));
+        statusItem->setForeground(cur.isThinking || cur.isReviewing ? ColorScheme::semanticColor(SemanticColor::Info) : ColorScheme::semanticColor(SemanticColor::Success));
     }
     if (auto* elapsedItem = m_table->item(0, 2)) {
         elapsedItem->setText(formatDurationMs(cur.elapsedMs));
@@ -304,7 +304,7 @@ void AiTaskQueueDock::refreshQueueView() {
 
     if (running) {
         const AiTask cur = m_taskQueue->currentTask();
-        appendTaskRow(cur, cur.isThinking ? "Thinking" : "Running...", true);
+        appendTaskRow(cur, cur.isReviewing ? "Reviewing..." : (cur.isThinking ? "Thinking" : "Running..."), true);
         if (!m_liveTickTimer.isActive()) m_liveTickTimer.start();
     } else {
         m_liveTickTimer.stop();

@@ -3,6 +3,7 @@
 #include "../ai/AiProvider.h"
 #include "../core/ModelPresets.h"
 #include "../syntax/ColorScheme.h"
+#include <QJsonArray>
 #include <QTabWidget>
 #include <QFormLayout>
 #include <QVBoxLayout>
@@ -997,6 +998,12 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     presetRow->addWidget(m_modelPresetCombo, 1);
     presetRow->addWidget(m_applyModelPresetBtn);
 
+    m_reasoningEffortCombo = new QComboBox(connPage);
+    m_reasoningEffortCombo->setObjectName(QStringLiteral("reasoningEffortCombo"));
+    m_reasoningEffortCombo->setToolTip(
+        "Reasoning effort for the selected model. Ollama values are detected through /api/show; otherwise model preset defaults are used. "
+        "The global No Think option overrides this selection.");
+
     m_statusLabel = new QLabel(connPage);
     m_statusLabel->setWordWrap(true);
     m_contextSourceLabel = new QLabel(connPage);
@@ -1045,6 +1052,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     form->addRow("API Key:", m_apiKeyEdit);
     form->addRow("Model Name:", modelRow);
     form->addRow("Model Preset:", presetRow);
+    form->addRow("Reasoning Effort:", m_reasoningEffortCombo);
     form->addRow("", m_statusLabel);
     form->addRow("Temperature:", m_tempSpin);
     form->addRow("Top-P:", m_topPSpin);
@@ -1174,16 +1182,24 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     m_useProjSummaryCheck = new QCheckBox("Include Project Architecture Summary in system prompt", promptGroup);
     m_useProjSummaryCheck->setChecked(behCfg.includeProjectSummaryInPrompt);
     m_forceNoThinkCheck = new QCheckBox(
-        "Force '/no_think' directive in system prompt (disable model reasoning)",
+        "Disable model reasoning (No Think)",
         promptGroup);
     m_forceNoThinkCheck->setObjectName(QStringLiteral("forceNoThinkCheckBox"));
     m_forceNoThinkCheck->setToolTip(
-        "Appends '/no_think' to the system prompt of all AI requests to suppress lengthy reasoning blocks "
-        "on thinking-capable models (e.g. Qwen3). Enabled by default.");
+        "Overrides Reasoning Effort for all AI requests: sends false for boolean thinking controls or 'none' for named effort levels. "
+        "Also appends '/no_think' to the system prompt for models that use this directive. Enabled by default.");
     m_forceNoThinkCheck->setChecked(behCfg.forceNoThinkInSystemPrompt);
+    m_autoReviewCheck = new QCheckBox("Auto-review responses before showing or applying them", promptGroup);
+    m_autoReviewCheck->setObjectName(QStringLiteral("autoReviewCheckBox"));
+    m_autoReviewCheck->setToolTip(
+        "Buffers each direct user response, then sends it back to the same model with the original request for one review pass. "
+        "Streaming is deferred until review completes. Agent protocol steps, continuations, and background summaries are excluded. "
+        "If review fails or returns an empty response, the original response is used.");
+    m_autoReviewCheck->setChecked(behCfg.autoReviewResponses);
     promptLay->addWidget(m_useDocSummaryCheck);
     promptLay->addWidget(m_useProjSummaryCheck);
     promptLay->addWidget(m_forceNoThinkCheck);
+    promptLay->addWidget(m_autoReviewCheck);
     behLay->addWidget(promptGroup);
 
     auto* projPromptCtxGroup = new QGroupBox("Custom Prompt for Project — Context Source", behPage);
@@ -1339,6 +1355,10 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     connect(m_fetchBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onFetchModelsClicked);
     connect(m_applyModelPresetBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onApplyModelPresetClicked);
     connect(m_modelCombo, &QComboBox::currentTextChanged, this, &AiPreferencesDialog::onModelNameChanged);
+    connect(m_forceNoThinkCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        m_reasoningEffortCombo->setEnabled(
+            !checked && m_reasoningEffortCombo->currentData().toString() != QStringLiteral("default"));
+    });
     connect(m_ctxWindowSpin, &QSpinBox::valueChanged, this, [this](int) {
         if (m_updatingProfileUi) return;
         m_contextWindowSource = QStringLiteral("manual");
@@ -1436,6 +1456,10 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
             const ModelPreset preset = ModelPresets::forModel(selectedModel);
             const int presetIndex = m_modelPresetCombo->findData(preset.id);
             if (presetIndex >= 0) m_modelPresetCombo->setCurrentIndex(presetIndex);
+            updateReasoningEffortOptions(
+                selectedModel,
+                prevModel == selectedModel ? m_thinkingCapabilities : QJsonObject{},
+                m_reasoningEffortCombo->currentData().toString());
             if (m_contextWindowSource != QStringLiteral("manual")) {
                 m_ctxWindowSpin->setValue(preset.contextWindow);
                 m_contextWindowSource = QStringLiteral("name");
@@ -1469,6 +1493,14 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
                 m_statusLabel->setText(QStringLiteral("Connected! Model: %1 | Context window detected via API: %2 tokens.")
                                            .arg(modelName)
                                            .arg(m_ctxWindowSpin->value()));
+            });
+
+    connect(m_provider, &AiProvider::modelThinkingDetected, this,
+            [this](quint64 requestId, const QString& modelName, const QJsonObject& thinking) {
+                if (requestId != m_modelsRequestId || modelName != m_modelCombo->currentText().trimmed()) return;
+                updateReasoningEffortOptions(
+                    modelName, thinking, m_reasoningEffortCombo->currentData().toString());
+                saveUiIntoCurrentProfile();
             });
 
     updateLocalExecProcessUi();
@@ -1519,6 +1551,7 @@ void AiPreferencesDialog::loadProfileIntoUi(const AiConnectionConfig& cfg) {
     const ModelPreset detectedPreset = ModelPresets::forModel(cfg.modelName);
     const int presetIndex = m_modelPresetCombo->findData(detectedPreset.id);
     if (presetIndex >= 0) m_modelPresetCombo->setCurrentIndex(presetIndex);
+    updateReasoningEffortOptions(cfg.modelName, cfg.thinkingCapabilities, cfg.reasoningEffort);
     m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
     m_tempSpin->setValue(cfg.temperature);
     m_topPSpin->setValue(cfg.topP);
@@ -1537,6 +1570,41 @@ void AiPreferencesDialog::loadProfileIntoUi(const AiConnectionConfig& cfg) {
     m_statusLabel->clear();
     m_updatingProfileUi = false;
     updateLocalExecProcessUi();
+}
+
+void AiPreferencesDialog::updateReasoningEffortOptions(const QString& modelName,
+                                                       const QJsonObject& thinkingCapabilities,
+                                                       const QString& selectedEffort) {
+    m_thinkingCapabilities = ModelPresets::thinkingCapabilities(modelName, thinkingCapabilities);
+    const QString normalized = ModelPresets::normalizeReasoningEffort(
+        m_thinkingCapabilities, selectedEffort);
+    const QStringList levels = ModelPresets::thinkingLevels(m_thinkingCapabilities);
+
+    m_reasoningEffortCombo->clear();
+    for (const QString& level : levels) {
+        QString label = level;
+        label[0] = label[0].toUpper();
+        if (level == QStringLiteral("xhigh")) label = QStringLiteral("Extra High (xhigh)");
+        if (level == QStringLiteral("none")) label = QStringLiteral("None (no thinking)");
+        m_reasoningEffortCombo->addItem(label, level);
+    }
+
+    if (levels.isEmpty()) {
+        bool supportsThinking = false;
+        for (const auto& value : m_thinkingCapabilities.value(QStringLiteral("values")).toArray()) {
+            if (value.isBool() && value.toBool()) supportsThinking = true;
+        }
+        if (supportsThinking) m_reasoningEffortCombo->addItem(QStringLiteral("Enabled"), QStringLiteral("true"));
+    }
+
+    if (m_reasoningEffortCombo->count() == 0) {
+        m_reasoningEffortCombo->addItem(QStringLiteral("Model Default"), QStringLiteral("default"));
+    }
+    const int selectedIndex = m_reasoningEffortCombo->findData(normalized);
+    m_reasoningEffortCombo->setCurrentIndex(qMax(0, selectedIndex));
+    m_reasoningEffortCombo->setEnabled(
+        normalized != QStringLiteral("default") &&
+        (!m_forceNoThinkCheck || !m_forceNoThinkCheck->isChecked()));
 }
 
 void AiPreferencesDialog::saveUiIntoCurrentProfile() {
@@ -1559,6 +1627,8 @@ void AiPreferencesDialog::saveUiIntoCurrentProfile() {
     dst.useLocalExecutable = m_useLocalExecCheck->isChecked();
     dst.localExecutablePath = m_localExecPathEdit->text().trimmed();
     dst.localCommandLineArgs = m_localExecArgsEdit->text().trimmed();
+    dst.thinkingCapabilities = m_thinkingCapabilities;
+    dst.reasoningEffort = m_reasoningEffortCombo->currentData().toString();
 }
 
 void AiPreferencesDialog::onUseLocalExecToggled(bool checked) {
@@ -1925,7 +1995,9 @@ void AiPreferencesDialog::onFetchModelsClicked() {
 }
 
 void AiPreferencesDialog::onApplyModelPresetClicked() {
-    const ModelPreset preset = ModelPresets::byId(m_modelPresetCombo->currentData().toString());
+    ModelPreset preset = ModelPresets::byId(m_modelPresetCombo->currentData().toString());
+    const ModelPreset modelSpecificPreset = ModelPresets::forModel(m_modelCombo->currentText());
+    if (modelSpecificPreset.id == preset.id) preset = modelSpecificPreset;
     AiConnectionConfig cfg = resultConfig();
     ModelPresets::apply(cfg, preset);
     m_updatingProfileUi = true;
@@ -1935,6 +2007,7 @@ void AiPreferencesDialog::onApplyModelPresetClicked() {
     m_maxAgentTokensSpin->setValue(cfg.maxOutputAgentTokens);
     m_maxSummaryTokensSpin->setValue(cfg.maxOutputSummaryTokens);
     m_ctxWindowSpin->setValue(cfg.contextWindow);
+    updateReasoningEffortOptions(m_modelCombo->currentText(), m_thinkingCapabilities, cfg.reasoningEffort);
     m_updatingProfileUi = false;
     m_contextWindowSource = cfg.contextWindowSource;
     m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
@@ -1945,6 +2018,7 @@ void AiPreferencesDialog::onApplyModelPresetClicked() {
 
 void AiPreferencesDialog::onModelNameChanged(const QString& modelName) {
     if (m_updatingProfileUi || modelName.trimmed().isEmpty()) return;
+    m_thinkingCapabilities = {};
     const ModelPreset preset = ModelPresets::forModel(modelName);
     const int index = m_modelPresetCombo->findData(preset.id);
     if (index >= 0) m_modelPresetCombo->setCurrentIndex(index);
@@ -2002,7 +2076,9 @@ AiConnectionConfig AiPreferencesDialog::resultConfig() const {
         m_summaryIntervalSpin->value(),
         m_useLocalExecCheck->isChecked(),
         m_localExecPathEdit->text().trimmed(),
-        m_localExecArgsEdit->text().trimmed()
+        m_localExecArgsEdit->text().trimmed(),
+        m_thinkingCapabilities,
+        m_reasoningEffortCombo->currentData().toString()
     };
 }
 
@@ -2018,6 +2094,7 @@ AiBehaviorConfig AiPreferencesDialog::resultBehavior() const {
     b.includeDocumentSummaryInPrompt = m_useDocSummaryCheck->isChecked();
     b.includeProjectSummaryInPrompt = m_useProjSummaryCheck->isChecked();
     b.forceNoThinkInSystemPrompt = !m_forceNoThinkCheck || m_forceNoThinkCheck->isChecked();
+    b.autoReviewResponses = m_autoReviewCheck && m_autoReviewCheck->isChecked();
     b.summaryUseSyntaxExtensions = m_useSyntaxExtensionsCheck->isChecked();
     b.summaryAllowedFilenames = splitCommaSeparated(m_allowedFilenamesEdit->text());
     for (QString ext : splitCommaSeparated(m_allowedExtensionsEdit->toPlainText())) {

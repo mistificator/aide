@@ -459,7 +459,9 @@ QJsonObject ConfigManager::serializeAiConfig(const AiConnectionConfig& cfg) {
         {"projectSummaryIntervalMin", cfg.projectSummaryIntervalMin},
         {"useLocalExecutable", cfg.useLocalExecutable},
         {"localExecutablePath", cfg.localExecutablePath},
-        {"localCommandLineArgs", cfg.localCommandLineArgs}
+        {"localCommandLineArgs", cfg.localCommandLineArgs},
+        {"thinkingCapabilities", cfg.thinkingCapabilities},
+        {"reasoningEffort", cfg.reasoningEffort}
     };
 }
 
@@ -486,6 +488,9 @@ AiConnectionConfig ConfigManager::deserializeAiConfig(const QJsonObject& ai, con
     cfg.useLocalExecutable = ai["useLocalExecutable"].toBool(false);
     cfg.localExecutablePath = ai["localExecutablePath"].toString();
     cfg.localCommandLineArgs = ai["localCommandLineArgs"].toString();
+    cfg.thinkingCapabilities = ai["thinkingCapabilities"].toObject();
+    cfg.reasoningEffort = ai["reasoningEffort"].toString(QStringLiteral("high")).trimmed();
+    if (cfg.reasoningEffort.isEmpty()) cfg.reasoningEffort = QStringLiteral("high");
 
     if (cfg.profileName == "KoboldCpp (Offline)" &&
         cfg.backend == AiBackendType::KoboldCpp &&
@@ -563,6 +568,7 @@ void ConfigManager::loadConfig() {
             m_aiBehavior.includeDocumentSummaryInPrompt = beh["includeDocumentSummaryInPrompt"].toBool(true);
             m_aiBehavior.includeProjectSummaryInPrompt = beh["includeProjectSummaryInPrompt"].toBool(true);
             m_aiBehavior.forceNoThinkInSystemPrompt = beh["forceNoThinkInSystemPrompt"].toBool(true);
+            m_aiBehavior.autoReviewResponses = beh["autoReviewResponses"].toBool(false);
             int projCtxVal = beh["projectCustomPromptContextMode"].toInt(
                 static_cast<int>(ProjectCustomPromptContextMode::ProjectSummaryOnly));
             m_aiBehavior.projectCustomPromptContextMode =
@@ -895,6 +901,7 @@ void ConfigManager::saveConfig() {
         {"includeDocumentSummaryInPrompt", m_aiBehavior.includeDocumentSummaryInPrompt},
         {"includeProjectSummaryInPrompt", m_aiBehavior.includeProjectSummaryInPrompt},
         {"forceNoThinkInSystemPrompt", m_aiBehavior.forceNoThinkInSystemPrompt},
+        {"autoReviewResponses", m_aiBehavior.autoReviewResponses},
         {"summaryUseSyntaxExtensions", m_aiBehavior.summaryUseSyntaxExtensions},
         {"promptHistoryLimit", m_aiBehavior.promptHistoryLimit},
         {"projectCustomPromptContextMode", static_cast<int>(m_aiBehavior.projectCustomPromptContextMode)},
