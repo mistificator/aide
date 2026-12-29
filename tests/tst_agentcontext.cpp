@@ -390,7 +390,7 @@ void TestAgentContext::failedPatchUpdatesKnownFilesShaAndInjectsRecoveryHint() {
     QVERIFY(prompt1.contains(QStringLiteral("PATCH RECOVERY: The actual lines from src/app.cpp are already shown above in ACTUAL FILE TEXT")));
     QVERIFY(prompt1.contains(QStringLiteral("Do NOT call read_file for these lines")));
 
-    // 2. Second consecutive failure on the same file switches to 2-5 line shrink guidance
+    // 2. Second consecutive failure on the same file switches to minimal substring/snippet guidance
     AgentEvent patchFail2 = patchFail1;
     patchFail2.step = 3;
     patchFail2.result = QStringLiteral(
@@ -402,7 +402,7 @@ void TestAgentContext::failedPatchUpdatesKnownFilesShaAndInjectsRecoveryHint() {
     state.events.append(patchFail2);
 
     const QString prompt2 = AgentContextBuilder::buildStatePrompt(state, 10, 4000, 1500);
-    QVERIFY(prompt2.contains(QStringLiteral("PATCH RECOVERY (attempt 2 on src/app.cpp): Shrink old_text to the smallest unique 2-5 line snippet")));
+    QVERIFY(prompt2.contains(QStringLiteral("PATCH RECOVERY (attempt 2 on src/app.cpp): Shrink old_text to the smallest unique snippet")));
 
     // 3. Adding one more event makes patchFail1 older (remaining >= 2), so it is clipped to <= 420 chars
     AgentEvent patchFail3;

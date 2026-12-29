@@ -492,8 +492,8 @@ bool tryNormalizeFlatArguments(const QString& action, const QJsonObject& root, Q
         {QStringLiteral("search_files"), {QStringLiteral("query"), QStringLiteral("path"), QStringLiteral("dirs_only"), QStringLiteral("max_depth"), QStringLiteral("limit")}},
         {QStringLiteral("search_text"), {QStringLiteral("query"), QStringLiteral("path"), QStringLiteral("file_glob"), QStringLiteral("files_only"), QStringLiteral("max_matches_per_file"), QStringLiteral("case_sensitive"), QStringLiteral("regex"), QStringLiteral("limit")}},
         {QStringLiteral("outline_file"), {QStringLiteral("path")}},
-        {QStringLiteral("read_file"), {QStringLiteral("path"), QStringLiteral("start_line"), QStringLiteral("end_line")}},
-        {QStringLiteral("apply_patch"), {QStringLiteral("path"), QStringLiteral("expected_sha256"), QStringLiteral("old_text"), QStringLiteral("new_text"), QStringLiteral("start_line"), QStringLiteral("position")}},
+        {QStringLiteral("read_file"), {QStringLiteral("path"), QStringLiteral("start_line"), QStringLiteral("end_line"), QStringLiteral("start_column"), QStringLiteral("end_column")}},
+        {QStringLiteral("apply_patch"), {QStringLiteral("path"), QStringLiteral("expected_sha256"), QStringLiteral("old_text"), QStringLiteral("new_text"), QStringLiteral("start_line"), QStringLiteral("start_column"), QStringLiteral("position")}},
         {QStringLiteral("create_file"), {QStringLiteral("path"), QStringLiteral("content")}},
         {QStringLiteral("web_search"), {QStringLiteral("query"), QStringLiteral("max_results")}},
         {QStringLiteral("web_fetch"), {QStringLiteral("url")}}
@@ -1218,7 +1218,8 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         "{\"thought\":\"one short sentence\",\"action\":\"search_files\",\"arguments\":{\"query\":\"optional path substring or * wildcard\",\"path\":\"optional directory\",\"dirs_only\":false,\"max_depth\":2,\"limit\":50}}\n"
         "{\"thought\":\"one short sentence\",\"action\":\"search_text\",\"arguments\":{\"query\":\"text, * wildcard, or regex (2+ chars)\",\"path\":\"optional file/directory\",\"file_glob\":\"optional e.g. *.cpp,*.h\",\"files_only\":false,\"max_matches_per_file\":5,\"case_sensitive\":false,\"limit\":80}}\n"
         "{\"thought\":\"one short sentence\",\"action\":\"outline_file\",\"arguments\":{\"path\":\"src/main.cpp\"}}\n"
-        "{\"thought\":\"one short sentence\",\"action\":\"read_file\",\"arguments\":{\"path\":\"src/main.cpp\",\"start_line\":1,\"end_line\":120}}\n");
+        "{\"thought\":\"one short sentence\",\"action\":\"read_file\",\"arguments\":{\"path\":\"src/main.cpp\",\"start_line\":1,\"end_line\":120}}\n"
+        "{\"thought\":\"one short sentence\",\"action\":\"read_file\",\"arguments\":{\"path\":\"data.min.json\",\"start_line\":1,\"end_line\":1,\"start_column\":12000,\"end_column\":12400}}\n");
     const WebSearchConfig webConfig = ConfigManager::instance().webSearchConfig();
     if (m_webTools && m_webTools->isAvailable() && m_webActionsUsed < webConfig.maxRequestsPerSession) {
         actionSchemas += QStringLiteral(
@@ -1230,7 +1231,7 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
     }
     if (AgentTaskTemplates::isEditMode(m_accessMode)) {
         actionSchemas += QStringLiteral(
-            "{\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short 3-8 line exact fragment\",\"new_text\":\"replacement fragment\",\"start_line\":10}}\n"
+            "{\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short unique exact fragment (3-8 lines or a substring for minified files)\",\"new_text\":\"replacement fragment\",\"start_line\":10,\"start_column\":1}}\n"
             "{\"thought\":\"one short sentence\",\"action\":\"create_file\",\"arguments\":{\"path\":\"docs/NEW.md\",\"content\":\"complete new file content\"}}\n");
     }
     actionSchemas += QStringLiteral(
@@ -1246,9 +1247,9 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         QStringLiteral(
             "Planning strategy (follow in order):\n"
             "1. LOCATE FIRST: use exact paths from WORKSPACE FILES / DIRECTORY MAP (never invent prefixes like src/). Use search_text (automatically supports literal substrings, * / ? wildcards, and regex like a.*b|c — omit \"regex\" unless you specifically need \"regex\":false for literal regex metacharacters) or outline_file on UI strings, signal/slot names, and state fields to pinpoint exact files and line numbers before calling read_file. On large or deeply nested repositories, pass \"files_only\":true (and optional \"file_glob\" like \"*.cpp,*.h\" or narrowed \"path\") to get all matching files first, and use search_files with \"dirs_only\":true to inspect deeper directory trees.\n"
-            "2. TARGETED READS: call read_file with focused windows (60-180 lines centered around matched lines; max 400) instead of reading large files sequentially from line 1. If a read result was clipped in the prompt, read only the uncovered lines starting after the last visible line.\n"
+            "2. TARGETED READS: call read_file with focused windows (60-180 lines centered around matched lines; max 400) instead of reading large files sequentially from line 1. If a read result was clipped in the prompt, read only the uncovered lines starting after the last visible line. For minified or very long lines, set start_line=end_line and use 1-based inclusive start_column/end_column to read an exact substring.\n"
             "3. FULL-PATH VERIFICATION: for two-step or state bugs (action A followed by action B), inspect the exact implementation of BOTH actions A and B, and use search_text to find ALL reads, writes, AND resets of shared state variables (search by the raw member variable name, not only getter methods). If source code disproves a hypothesis, discard it immediately instead of repeating it.\n"
-            "4. ACT OR REPORT: never re-read lines already visible in recent steps. In edit mode, as soon as the change is verified, call apply_patch for an existing file or create_file for a necessary new file instead of running more speculative searches. Finish with final as soon as the goal is satisfied or explain the concrete blocker.\n"
+            "4. ACT OR REPORT: never re-read lines already visible in recent steps. In edit mode, as soon as the change is verified, call apply_patch for an existing file or create_file for a necessary new file instead of running more speculative searches. Use one logical change per apply_patch: a short unique old_text (3-8 lines or a substring for minified/one-line files), never a concatenation of non-contiguous fragments. Finish with final as soon as the goal is satisfied or explain the concrete blocker.\n"
             "Rules: the path src/main.cpp above is only a schema example. The outline is heuristic, so inspect exact source lines before relying on details. "
             "read_file adds display prefixes such as '     10: ' to source lines; omit those prefixes when quoting or patching source and preserve actual source whitespace and newlines. "
             "Never return partial JSON; complete the entire action within the response. "
@@ -1279,12 +1280,12 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
                                 .arg(m_targetFile, changeHandlingRule));
         } else {
             sections.append(QStringLiteral(
-                                "EDIT ACTION (TARGET FILE ONLY): {\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"%1\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short 3-8 line exact fragment\",\"new_text\":\"replacement fragment\"}}\n"
+                                "EDIT ACTION (TARGET FILE ONLY): {\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"%1\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short unique exact fragment (3-8 lines or a substring for minified files)\",\"new_text\":\"replacement fragment\"}}\n"
                                 "Collect & Patch workflow:\n"
                                 "1. Inspect the existing target file (%1) first with read_file to see its current content, formatting, and whole-file SHA256.\n"
                                 "2. Search and read relevant files inside the authorized read scope to gather verified facts and exact project-relative source references.\n"
                                 "3. Synthesize the gathered data and apply focused patches ONLY to %1 using apply_patch.\n"
-                                "Edit rules: apply_patch requires the current whole-file SHA256 returned by read_file (or KNOWN FILES) and a short unique old_text fragment (3-8 lines; optional \"start_line\" helps disambiguate duplicates). "
+                                "Edit rules: apply_patch requires the current whole-file SHA256 returned by read_file (or KNOWN FILES) and a short unique old_text fragment (3-8 lines, or a substring for minified/one-line files; optional \"start_line\" helps disambiguate duplicates). Make one logical change per patch and never concatenate non-contiguous fragments. For duplicate substrings in one long line, use start_line with start_column as the location hint. "
                                 "To prepend at the very beginning or append at the very end of a file (or write into an empty file), you may pass \"old_text\":\"\" together with \"position\":\"start\" or \"position\":\"end\". "
                                 "Omit read_file display prefixes from both old_text and new_text and preserve the actual source whitespace and newlines. "
                                 "If apply_patch fails and returns ACTUAL FILE TEXT, copy directly from ACTUAL FILE TEXT into old_text and retry apply_patch without calling read_file. "
@@ -1296,9 +1297,9 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         sections.append(QStringLiteral("AUTHORIZED PROJECT SCOPE: %1. Every read, search and edit must stay inside this scope; attempts outside it are rejected by the workspace layer.")
                             .arg(m_scope.isEmpty() ? QStringLiteral("project root") : m_scope));
         sections.append(QStringLiteral(
-                            "EDIT ACTION: {\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short 3-8 line exact fragment\",\"new_text\":\"replacement fragment\"}}\n"
+                            "EDIT ACTION: {\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short unique exact fragment (3-8 lines or a substring for minified files)\",\"new_text\":\"replacement fragment\"}}\n"
                             "Edit rules: read exact source lines before editing. Once you verify the root cause or implementation target in exact source lines, apply the minimal change with apply_patch instead of re-reading or searching the same code. "
-                            "apply_patch requires the current whole-file SHA256 returned by read_file (or KNOWN FILES) and a short unique old_text fragment (3-8 lines; optional \"start_line\" helps disambiguate repeated snippets). "
+                            "apply_patch requires the current whole-file SHA256 returned by read_file (or KNOWN FILES) and a short unique old_text fragment (3-8 lines, or a substring for minified/one-line files; optional \"start_line\" helps disambiguate repeated snippets). Make one logical change per patch and never concatenate non-contiguous fragments. For duplicate substrings in one long line, use start_line with start_column as the location hint. "
                             "To prepend at the very beginning or append at the very end of a file (or write into an empty file), you may pass \"old_text\":\"\" together with \"position\":\"start\" or \"position\":\"end\". "
                             "Omit read_file display prefixes from both old_text and new_text and preserve the actual source whitespace and newlines. "
                             "Use the smallest unique contiguous old_text fragment; never resend the whole file or a large function. Split broad refactoring into several small patch actions. "

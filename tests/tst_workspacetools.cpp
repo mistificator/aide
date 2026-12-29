@@ -30,6 +30,9 @@ private slots:
     void patchHandlesTabsAndInternalWhitespaceDifferences();
     void patchInsertsAtFileBoundariesEmptyFileAndPreservesBom();
     void patchDisambiguatesDuplicatesWithStartLineAndReportsDiagnostics();
+    void readFileAndSearchSupportLongLineColumnRanges();
+    void patchAnchoredMergeHandlesSvgJsonAndHtml();
+    void patchAnchoredMergeUsesColumnHintsAndRejectsUnsafeCases();
     void targetFilePolicyAllowsReadingTargetOutsideScopeAndBlocksOtherWrites();
     void searchSupportsDirsOnlyFilesOnlyPerFileCapGlobAndIgnores();
 
@@ -749,6 +752,224 @@ void TestWorkspaceTools::patchDisambiguatesDuplicatesWithStartLineAndReportsDiag
     QVERIFY(editor);
     QCOMPARE(editor->toPlainText().count(QStringLiteral("logMissing();")), 1);
     QVERIFY(editor->toPlainText().contains(QStringLiteral("void secondHandler() {\n    if (!view()) {\n        logMissing();\n        return;\n    }")));
+}
+
+void TestWorkspaceTools::readFileAndSearchSupportLongLineColumnRanges() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/data.min.json");
+    const QString source = QString(6000, QLatin1Char('x')) + QStringLiteral("\"enabled\":false") +
+                           QString(6000, QLatin1Char('y'));
+    const QString document = source + QStringLiteral("\n{}");
+    QVERIFY(TestUtils::writeFile(path, document.toUtf8()));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    WorkspaceTools tools(&project, nullptr);
+    tools.setAccessPolicy({QStringLiteral("src"), {}, true, 0});
+
+    const WorkspaceToolResult partial = execute(
+        tools, QStringLiteral("read_file"),
+        {{QStringLiteral("path"), QStringLiteral("src/data.min.json")},
+         {QStringLiteral("start_line"), 1},
+         {QStringLiteral("end_line"), 1},
+         {QStringLiteral("start_column"), 5990},
+         {QStringLiteral("end_column"), 6030}});
+    QVERIFY2(partial.success, qPrintable(partial.content));
+    QVERIFY(partial.data.value(QStringLiteral("partial_line")).toBool());
+    QCOMPARE(partial.data.value(QStringLiteral("start_column")).toInt(), 5990);
+    QCOMPARE(partial.data.value(QStringLiteral("end_column")).toInt(), 6030);
+    QCOMPARE(partial.data.value(QStringLiteral("line_length")).toInt(), source.size());
+    QCOMPARE(partial.data.value(QStringLiteral("sha256")).toString(),
+             ProjectManager::computeSha256(document.toUtf8()));
+    QVERIFY(partial.content.contains(QStringLiteral("PARTIAL LINE CONTENT")));
+    QVERIFY(partial.content.endsWith(source.mid(5989, 41)));
+    QVERIFY(!partial.content.contains(QStringLiteral("LINES:")));
+
+    const WorkspaceToolResult invalid = execute(
+        tools, QStringLiteral("read_file"),
+        {{QStringLiteral("path"), QStringLiteral("src/data.min.json")},
+         {QStringLiteral("start_line"), 1},
+         {QStringLiteral("end_line"), 2},
+         {QStringLiteral("start_column"), 1}});
+    QVERIFY(!invalid.success);
+    QVERIFY(invalid.content.contains(QStringLiteral("same line")));
+
+    const WorkspaceToolResult search = execute(
+        tools, QStringLiteral("search_text"),
+        {{QStringLiteral("query"), QStringLiteral("\"enabled\":false")},
+         {QStringLiteral("path"), QStringLiteral("src/data.min.json")},
+         {QStringLiteral("limit"), 5}});
+    QVERIFY2(search.success, qPrintable(search.content));
+    QVERIFY(search.content.contains(QStringLiteral("[col 6001]")));
+    QVERIFY(search.content.contains(QStringLiteral("\"enabled\":false")));
+}
+
+void TestWorkspaceTools::patchAnchoredMergeHandlesSvgJsonAndHtml() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString svgPath = temp.filePath("src/livia.svg");
+    const QString jsonPath = temp.filePath("src/data.min.json");
+    const QString htmlPath = temp.filePath("src/index.min.html");
+
+    const QString actualSvg = QStringLiteral(
+        "<svg><circle cx=\"175\" cy=\"245\" r=\"7\" fill=\"#1a1a1a\" stroke=\"#5d4037\" stroke-width=\"1.5\" /> <!-- Deep, piercing iris --></svg>");
+    const QString oldSvg = QStringLiteral(
+        "<svg><circle cx=\"175\" cy=\"245\" r=\"7\" fill=\"#2a1a10\" stroke=\"#5d4037\" stroke-width=\"1.5\" /> <!-- Deep, piercing iris --></svg>");
+    const QString newSvg = QStringLiteral(
+        "<svg><circle cx=\"175\" cy=\"245\" r=\"7\" fill=\"#2a1a10\" stroke=\"#5d4037\" stroke-width=\"2.5\" /> <!-- Deep, piercing iris --></svg>");
+    const QString actualJson = QStringLiteral(
+        "{\"name\":\"demo\",\"description\":\"a much longer prefix field\",\"enabled\":false,\"value\":42}");
+    const QString oldJson = QStringLiteral(
+        "{\"name\":\"old\",\"description\":\"a much longer prefix field\",\"enabled\":false,\"value\":42}");
+    const QString newJson = QStringLiteral(
+        "{\"name\":\"old\",\"description\":\"a much longer prefix field\",\"enabled\":true,\"value\":42}");
+    const QString actualHtml = QStringLiteral(
+        "<div class=\"actual\" data-description=\"a long common attribute\" enabled=\"false\" title=\"Current\">Text</div>");
+    const QString oldHtml = QStringLiteral(
+        "<div class=\"old\" data-description=\"a long common attribute\" enabled=\"false\" title=\"Current\">Text</div>");
+    const QString newHtml = QStringLiteral(
+        "<div class=\"old\" data-description=\"a long common attribute\" enabled=\"true\" title=\"Current\">Text</div>");
+
+    QVERIFY(TestUtils::writeFile(svgPath, actualSvg.toUtf8()));
+    QVERIFY(TestUtils::writeFile(jsonPath, actualJson.toUtf8()));
+    QVERIFY(TestUtils::writeFile(htmlPath, actualHtml.toUtf8()));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setAccessPolicy({QStringLiteral("src"), {}, false, 3});
+
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult svgResult = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/livia.svg")},
+         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(actualSvg.toUtf8())},
+         {QStringLiteral("old_text"), oldSvg},
+         {QStringLiteral("new_text"), newSvg}});
+    QVERIFY2(svgResult.success, qPrintable(svgResult.content));
+    QCOMPARE(svgResult.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("anchored_merge"));
+    const QString mergedSvg = tabs.findEditorByPath(svgPath)->toPlainText();
+    QVERIFY(mergedSvg.contains(QStringLiteral("fill=\"#1a1a1a\"")));
+    QVERIFY(mergedSvg.contains(QStringLiteral("stroke-width=\"2.5\"")));
+    QVERIFY(!mergedSvg.contains(QStringLiteral("#2a1a10")));
+
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult jsonResult = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/data.min.json")},
+         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(actualJson.toUtf8())},
+         {QStringLiteral("old_text"), oldJson},
+         {QStringLiteral("new_text"), newJson}});
+    QVERIFY2(jsonResult.success, qPrintable(jsonResult.content));
+    QCOMPARE(jsonResult.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("anchored_merge"));
+    const QString mergedJson = tabs.findEditorByPath(jsonPath)->toPlainText();
+    QVERIFY(mergedJson.contains(QStringLiteral("\"name\":\"demo\"")));
+    QVERIFY(mergedJson.contains(QStringLiteral("\"enabled\":true")));
+
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult htmlResult = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/index.min.html")},
+         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(actualHtml.toUtf8())},
+         {QStringLiteral("old_text"), oldHtml},
+         {QStringLiteral("new_text"), newHtml}});
+    QVERIFY2(htmlResult.success, qPrintable(htmlResult.content));
+    QCOMPARE(htmlResult.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("anchored_merge"));
+    const QString mergedHtml = tabs.findEditorByPath(htmlPath)->toPlainText();
+    QVERIFY(mergedHtml.contains(QStringLiteral("class=\"actual\"")));
+    QVERIFY(mergedHtml.contains(QStringLiteral("enabled=\"true\"")));
+}
+
+void TestWorkspaceTools::patchAnchoredMergeUsesColumnHintsAndRejectsUnsafeCases() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString jsonPath = temp.filePath("src/duplicates.min.json");
+    const QString svgPath = temp.filePath("src/reject.svg");
+
+    const QString actualJson = QStringLiteral(
+        "[{\"item\":\"first\",\"padding\":\"long common value\",\"enabled\":false,\"next\":0},{\"item\":\"second\",\"padding\":\"long common value\",\"enabled\":false,\"next\":0}]");
+    const QString oldJson = QStringLiteral(
+        "\"item\":\"old\",\"padding\":\"long common value\",\"enabled\":false,\"next\":0");
+    const QString newJson = QStringLiteral(
+        "\"item\":\"old\",\"padding\":\"long common value\",\"enabled\":true,\"next\":0");
+    const QString actualSvg = QStringLiteral(
+        "<svg>\n"
+        "  <circle cx=\"175\" cy=\"245\" r=\"7\" fill=\"#3e2723\" /> <!-- Dark, piercing iris -->\n"
+        "  <circle cx=\"175\" cy=\"245\" r=\"2\" fill=\"#ffffff\" /> <!-- Catchlight -->\n"
+        "  <path d=\"M155 240 Q175 230 195 240\" fill=\"none\" opacity=\"0.7\" />\n"
+        "  <circle cx=\"225\" cy=\"245\" r=\"7\" fill=\"#3e2723\" />\n"
+        "  <path d=\"M185 310 Q200 300 215 310\" fill=\"none\" /> <!-- Cupid's bow -->\n"
+        "</svg>");
+    const QString nonContiguousOld = QStringLiteral(
+        "  <circle cx=\"175\" cy=\"245\" r=\"7\" fill=\"#3e2723\" /> <!-- Dark, piercing iris -->\n"
+        "  <circle cx=\"225\" cy=\"245\" r=\"7\" fill=\"#3e2723\" />\n"
+        "  <path d=\"M185 310 Q200 300 215 310\" fill=\"none\" /> <!-- Cupid's bow");
+    const QString nonContiguousNew = QStringLiteral(
+        "  <circle cx=\"175\" cy=\"245\" r=\"7\" fill=\"#1a1a1a\" /> <!-- Dark, piercing iris -->\n"
+        "  <circle cx=\"225\" cy=\"245\" r=\"7\" fill=\"#1a1a1a\" />\n"
+        "  <path d=\"M185 310 Q200 300 215 310\" fill=\"none\" /> <!-- Cupid's bow");
+
+    QVERIFY(TestUtils::writeFile(jsonPath, actualJson.toUtf8()));
+    QVERIFY(TestUtils::writeFile(svgPath, actualSvg.toUtf8()));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setAccessPolicy({QStringLiteral("src"), {}, false, 2});
+
+    const QString shaJson = ProjectManager::computeSha256(actualJson.toUtf8());
+    const WorkspaceToolResult duplicates = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/duplicates.min.json")},
+         {QStringLiteral("expected_sha256"), shaJson},
+         {QStringLiteral("old_text"), oldJson},
+         {QStringLiteral("new_text"), newJson}});
+    QVERIFY(!duplicates.success);
+    QCOMPARE(duplicates.data.value(QStringLiteral("error_code")).toString(), QStringLiteral("multiple_matches"));
+
+    const int firstEnabled = actualJson.indexOf(QStringLiteral("\"enabled\":false"));
+    const int secondEnabled = actualJson.indexOf(QStringLiteral("\"enabled\":false"), firstEnabled + 1);
+    QVERIFY(firstEnabled > 0 && secondEnabled > firstEnabled);
+    const int secondValueColumn = secondEnabled + static_cast<int>(QStringLiteral("\"enabled\":").size()) + 1;
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult hinted = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/duplicates.min.json")},
+         {QStringLiteral("expected_sha256"), shaJson},
+         {QStringLiteral("start_line"), 1},
+         {QStringLiteral("start_column"), secondValueColumn},
+         {QStringLiteral("old_text"), oldJson},
+         {QStringLiteral("new_text"), newJson}});
+    QVERIFY2(hinted.success, qPrintable(hinted.content));
+    QCOMPARE(hinted.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("anchored_merge"));
+    const QString mergedJson = tabs.findEditorByPath(jsonPath)->toPlainText();
+    const int mergedFirst = mergedJson.indexOf(QStringLiteral("\"enabled\":"));
+    const int mergedSecond = mergedJson.indexOf(QStringLiteral("\"enabled\":"), mergedFirst + 1);
+    QCOMPARE(mergedJson.mid(mergedFirst, 15), QStringLiteral("\"enabled\":false"));
+    QCOMPARE(mergedJson.mid(mergedSecond, 14), QStringLiteral("\"enabled\":true"));
+    QVERIFY(mergedJson.contains(QStringLiteral("\"item\":\"second\"")));
+
+    const WorkspaceToolResult nonContiguous = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/reject.svg")},
+         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(actualSvg.toUtf8())},
+         {QStringLiteral("old_text"), nonContiguousOld},
+         {QStringLiteral("new_text"), nonContiguousNew}});
+    QVERIFY(!nonContiguous.success);
+    QCOMPARE(nonContiguous.data.value(QStringLiteral("error_code")).toString(), QStringLiteral("old_text_not_found"));
+    QCOMPARE(TestUtils::readFile(svgPath), actualSvg.toUtf8());
+
+    const QString conflictOld = QStringLiteral("  <path d=\"M1 2 L3 4\" fill=\"none\" opacity=\"0.7\" />");
+    const QString conflictNew = QStringLiteral("  <path d=\"M100 10 L200 400\" fill=\"red\" opacity=\"0.7\" />");
+    const WorkspaceToolResult conflict = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/reject.svg")},
+         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(actualSvg.toUtf8())},
+         {QStringLiteral("old_text"), conflictOld},
+         {QStringLiteral("new_text"), conflictNew}});
+    QVERIFY(!conflict.success);
+    QCOMPARE(conflict.data.value(QStringLiteral("error_code")).toString(), QStringLiteral("old_text_not_found"));
+    QCOMPARE(TestUtils::readFile(svgPath), actualSvg.toUtf8());
 }
 
 void TestWorkspaceTools::targetFilePolicyAllowsReadingTargetOutsideScopeAndBlocksOtherWrites() {

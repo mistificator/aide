@@ -174,14 +174,14 @@ QString buildPatchRecoveryHint(const AgentContextState& state) {
     if (consecutiveFailuresOnFile >= 2) {
         if (last.result.contains(QStringLiteral("ACTUAL FILE TEXT"))) {
             return QStringLiteral(
-                       "PATCH RECOVERY (attempt %1 on %2): Shrink old_text to the smallest unique 2-5 line snippet copied verbatim from ACTUAL FILE TEXT above (no 'N: ' prefixes) and keep the edit minimal. "
+                       "PATCH RECOVERY (attempt %1 on %2): Shrink old_text to the smallest unique snippet copied from ACTUAL FILE TEXT above (2-5 lines, or a substring for minified/one-line files; no 'N: ' prefixes) and make one logical change. "
                        "If ACTUAL FILE TEXT is not the location you meant to edit, use search_text or read_file once to verify the right lines before retrying.")
                 .arg(consecutiveFailuresOnFile)
                 .arg(pathLabel);
         }
         return QStringLiteral(
                    "PATCH RECOVERY (attempt %1 on %2): Previous patches did not match. "
-                   "Use search_text or read_file once to confirm the exact lines, then retry apply_patch with a short 2-5 line verbatim old_text (no 'N: ' prefixes).")
+                   "Use search_text or read_file once to confirm the exact location (start_column/end_column for a long single line), then retry apply_patch with a short unique substring or 2-5 line old_text and one logical change.")
             .arg(consecutiveFailuresOnFile)
             .arg(pathLabel);
     }
@@ -189,13 +189,13 @@ QString buildPatchRecoveryHint(const AgentContextState& state) {
     if (last.result.contains(QStringLiteral("ACTUAL FILE TEXT"))) {
         return QStringLiteral(
                    "PATCH RECOVERY: The actual lines from %1 are already shown above in ACTUAL FILE TEXT (without 'N: ' prefixes). "
-                   "Do NOT call read_file for these lines; copy only the 3-6 lines you need verbatim into old_text and retry apply_patch now.")
+                   "Do NOT call read_file for these lines; copy a short unique substring or 3-6 lines into old_text, make one logical change, and retry apply_patch now.")
             .arg(pathLabel);
     }
 
     return QStringLiteral(
                "PATCH RECOVERY: Your previous apply_patch on %1 was not applied. "
-               "Check the reason above, verify the target lines if needed, and retry apply_patch with a short 3-6 line verbatim old_text that differs from new_text.")
+               "Check the reason above, verify the target location if needed, and retry apply_patch with a short unique old_text substring or 3-6 line fragment that differs from new_text and contains one logical change.")
         .arg(pathLabel);
 }
 

@@ -162,6 +162,35 @@ QString clippedLine(QString line, int maxChars = 260) {
     return line;
 }
 
+QString clippedLineAroundMatch(const QString& line, int matchStart, int maxChars = 260) {
+    if (line.size() <= maxChars || matchStart < 0) return clippedLine(line, maxChars);
+    const int anchor = qBound(0, matchStart, line.size() - 1);
+    int windowStart = qMax(0, anchor - maxChars / 3);
+    const int windowEnd = qMin(static_cast<int>(line.size()), windowStart + maxChars);
+    windowStart = qMax(0, windowEnd - maxChars);
+    QString snippet = line.mid(windowStart, windowEnd - windowStart);
+    if (windowStart > 0) snippet.prepend(QStringLiteral("..."));
+    if (windowEnd < line.size()) snippet.append(QStringLiteral("..."));
+    return QStringLiteral("[col %1] %2").arg(anchor + 1).arg(snippet);
+}
+
+QString clippedLineForSearch(const QString& line,
+                             const QString& pattern,
+                             SearchMode mode,
+                             Qt::CaseSensitivity caseSensitivity) {
+    int matchStart = -1;
+    if (mode == SearchMode::Literal) {
+        matchStart = line.indexOf(pattern, 0, caseSensitivity);
+    } else {
+        const QRegularExpression::PatternOptions options = caseSensitivity == Qt::CaseSensitive
+                                                               ? QRegularExpression::NoPatternOption
+                                                               : QRegularExpression::CaseInsensitiveOption;
+        const QRegularExpressionMatch match = QRegularExpression(pattern, options).match(line);
+        if (match.hasMatch()) matchStart = static_cast<int>(match.capturedStart());
+    }
+    return clippedLineAroundMatch(line, matchStart);
+}
+
 struct FileGlobMatcher {
     struct Entry {
         bool matchFullPath = false;
@@ -324,21 +353,22 @@ void scanTextIntoBucket(const QString& relPath,
         const int lineEnd = (nl < 0) ? n : nl;
         const QStringView lineView = QStringView(text).mid(pos, lineEnd - pos);
 
-        bool matched = false;
+        int matchStart = -1;
         if (mode == SearchMode::Literal) {
-            matched = lineView.contains(query, cs);
+            matchStart = static_cast<int>(lineView.indexOf(query, 0, cs));
         } else {
             const QString lineStr = (lineView.size() > kMaxRegexLineChars)
             ? lineView.left(kMaxRegexLineChars).toString()
             : lineView.toString();
-            matched = rx.match(lineStr).hasMatch();
+            const QRegularExpressionMatch match = rx.match(lineStr);
+            if (match.hasMatch()) matchStart = static_cast<int>(match.capturedStart());
         }
 
-        if (matched) {
+        if (matchStart >= 0) {
             ++outBucket->totalCount;
             if (!filesOnly) {
                 if (maxMatchesPerFile <= 0 || outBucket->lines.size() < maxMatchesPerFile) {
-                    outBucket->lines.append({lineNo, clippedLine(lineView.toString())});
+                    outBucket->lines.append({lineNo, clippedLineAroundMatch(lineView.toString(), matchStart)});
                 } else {
                     break;
                 }
@@ -630,7 +660,8 @@ bool tryRunRipgrep(const WorkspaceSearchRequest& req,
             bucket.relPath = rel;
             ++bucket.totalCount;
             if (effectivePerFileCap <= 0 || bucket.lines.size() < effectivePerFileCap) {
-                bucket.lines.append({lineNo, clippedLine(line.mid(c2 + 1))});
+                bucket.lines.append({lineNo, clippedLineForSearch(line.mid(c2 + 1), effectivePattern, mode,
+                                                                  req.caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive)});
             }
         }
     }
@@ -748,7 +779,10 @@ bool tryRunGitGrep(const WorkspaceSearchRequest& req,
             bucket.relPath = rel;
             ++bucket.totalCount;
             if (effectivePerFileCap <= 0 || bucket.lines.size() < effectivePerFileCap) {
-                bucket.lines.append({lineNo, clippedLine(line.mid(c2 + 1))});
+                const QString sourceLine = line.mid(c2 + 1);
+                const int matchStart = sourceLine.indexOf(req.query, 0,
+                                                          req.caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive);
+                bucket.lines.append({lineNo, clippedLineAroundMatch(sourceLine, matchStart)});
             }
         }
     }

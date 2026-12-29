@@ -494,6 +494,104 @@ QVector<PatchMatchCandidate> findInlineWhitespaceCandidates(const QVector<TextLi
     return matches;
 }
 
+QString withoutWhitespace(const QString& text) {
+    QString result;
+    result.reserve(text.size());
+    for (const QChar ch : text) {
+        if (!ch.isSpace()) result.append(ch);
+    }
+    return result;
+}
+
+double editSimilarity(const QString& left, const QString& right) {
+    const QString a = withoutWhitespace(left);
+    const QString b = withoutWhitespace(right);
+    if (a == b) return 1.0;
+    if (a.isEmpty() || b.isEmpty()) return 0.0;
+
+    QVector<int> previous(b.size() + 1);
+    QVector<int> current(b.size() + 1);
+    for (int j = 0; j <= b.size(); ++j) previous[j] = j;
+    for (int i = 1; i <= a.size(); ++i) {
+        current[0] = i;
+        for (int j = 1; j <= b.size(); ++j) {
+            const int substitution = previous[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1);
+            current[j] = qMin(substitution, qMin(previous[j] + 1, current[j - 1] + 1));
+        }
+        std::swap(previous, current);
+    }
+    const int distance = previous[b.size()];
+    return 1.0 - static_cast<double>(distance) / static_cast<double>(qMax(a.size(), b.size()));
+}
+
+QVector<PatchMatchCandidate> findAnchoredMergeCandidates(const QString& before,
+                                                         const QVector<TextLineSpan>& spans,
+                                                         const QString& oldText,
+                                                         const QString& newText,
+                                                         QString* outReplacement) {
+    QVector<PatchMatchCandidate> matches;
+    const int sharedLimit = qMin(oldText.size(), newText.size());
+    int prefixSize = 0;
+    while (prefixSize < sharedLimit && oldText[prefixSize] == newText[prefixSize]) ++prefixSize;
+    int suffixSize = 0;
+    while (suffixSize < sharedLimit - prefixSize &&
+           oldText[oldText.size() - suffixSize - 1] == newText[newText.size() - suffixSize - 1]) {
+        ++suffixSize;
+    }
+
+    const int oldMiddleSize = oldText.size() - prefixSize - suffixSize;
+    const int newMiddleSize = newText.size() - prefixSize - suffixSize;
+    if (oldMiddleSize <= 0 || oldMiddleSize > 512 || newMiddleSize > 4096) return matches;
+
+    const QString oldMiddle = oldText.mid(prefixSize, oldMiddleSize);
+    const QString newMiddle = newText.mid(prefixSize, newMiddleSize);
+    const QString leftAnchor = oldText.left(prefixSize).right(24);
+    const QString rightAnchor = oldText.right(suffixSize).left(16);
+    const int leftWeight = leftAnchor.trimmed().size();
+    const int rightWeight = rightAnchor.trimmed().size();
+    if (leftWeight < 4 || rightWeight < 4 ||
+        (leftWeight < 8 && rightWeight < 8) || leftWeight + rightWeight < 12) {
+        return matches;
+    }
+
+    const int maxActualSize = qMin(1024, qMax(128, oldMiddleSize * 2 + 64));
+    const int minActualSize = qMax(1, oldMiddleSize / 2 - 64);
+    QSet<QString> seenSpans;
+    int leftOffset = 0;
+    while (leftOffset < before.size()) {
+        const int leftPos = before.indexOf(leftAnchor, leftOffset);
+        if (leftPos < 0) break;
+        const int middleStart = leftPos + leftAnchor.size();
+        int rightOffset = middleStart + minActualSize;
+        while (rightOffset <= middleStart + maxActualSize) {
+            const int rightPos = before.indexOf(rightAnchor, rightOffset);
+            if (rightPos < 0 || rightPos > middleStart + maxActualSize) break;
+            const int actualSize = rightPos - middleStart;
+            const QString actualMiddle = before.mid(middleStart, actualSize);
+            const double score = editSimilarity(oldMiddle, actualMiddle);
+            if (actualSize >= minActualSize && actualSize <= maxActualSize && score >= 0.72) {
+                const QString spanKey = QStringLiteral("%1:%2").arg(middleStart).arg(actualSize);
+                if (!seenSpans.contains(spanKey)) {
+                    seenSpans.insert(spanKey);
+                    matches.append({
+                        middleStart,
+                        actualSize,
+                        lineNumberForOffset(spans, middleStart),
+                        lineNumberForOffset(spans, qMax(middleStart, rightPos - 1))
+                    });
+                }
+            }
+            rightOffset = rightPos + 1;
+            if (matches.size() >= 64) break;
+        }
+        leftOffset = leftPos + 1;
+        if (matches.size() >= 64) break;
+    }
+
+    if (!matches.isEmpty() && outReplacement) *outReplacement = newMiddle;
+    return matches;
+}
+
 int pickCandidateByStartLineHint(const QVector<PatchMatchCandidate>& matches, int hintStartLine) {
     if (matches.size() == 1) return 0;
     if (matches.size() < 2 || hintStartLine <= 0) return -1;
@@ -514,6 +612,36 @@ int pickCandidateByStartLineHint(const QVector<PatchMatchCandidate>& matches, in
 
     if (bestIdx >= 0 && bestDist <= 25 &&
         (secondDist - bestDist >= 15 || (bestDist <= 5 && secondDist >= 15) || secondDist > bestDist * 3)) {
+        return bestIdx;
+    }
+    return -1;
+}
+
+int pickCandidateByLocationHint(const QVector<PatchMatchCandidate>& matches,
+                                int hintStartLine,
+                                int hintStartColumn,
+                                const QVector<TextLineSpan>& spans) {
+    if (matches.size() == 1) return 0;
+    if (hintStartColumn <= 0) return pickCandidateByStartLineHint(matches, hintStartLine);
+    if (hintStartLine <= 0 || hintStartLine > spans.size()) return -1;
+
+    int bestIdx = -1;
+    int bestDist = INT_MAX;
+    int secondDist = INT_MAX;
+    for (int i = 0; i < matches.size(); ++i) {
+        if (matches[i].startLine != hintStartLine) continue;
+        const int candidateColumn = matches[i].charStart - spans[hintStartLine - 1].startOffset + 1;
+        const int dist = qAbs(candidateColumn - hintStartColumn);
+        if (dist < bestDist) {
+            secondDist = bestDist;
+            bestDist = dist;
+            bestIdx = i;
+        } else if (dist < secondDist) {
+            secondDist = dist;
+        }
+    }
+    if (bestIdx >= 0 && bestDist <= 80 &&
+        (secondDist - bestDist >= 80 || (bestDist <= 10 && secondDist >= 40) || secondDist > bestDist * 3)) {
         return bestIdx;
     }
     return -1;
@@ -1340,6 +1468,59 @@ WorkspaceToolResult WorkspaceTools::readFile(const QJsonObject& arguments) {
                                  : (start + 239);
     const int cappedEnd = qMin(static_cast<int>(lines.size()), start + kMaxReadLines - 1);
     const int end = qBound(start, requestedEnd, cappedEnd);
+    const QString rel = m_projectManager->toRelativePath(absolute);
+    const QString sha = ProjectManager::computeSha256(text.toUtf8());
+
+    const bool hasColumnRange = arguments.contains(QStringLiteral("start_column")) ||
+                                arguments.contains(QStringLiteral("end_column"));
+    if (hasColumnRange) {
+        if (start != end) {
+            return failure(QStringLiteral("Column ranges require start_line and end_line to identify the same line."));
+        }
+        const QString& sourceLine = lines[start - 1];
+        const int startColumn = qMax(1, arguments.value(QStringLiteral("start_column")).toInt(1));
+        const int requestedEndColumn = arguments.value(QStringLiteral("end_column")).toInt(startColumn + 399);
+        if (sourceLine.isEmpty()) {
+            return failure(QStringLiteral("Cannot read a column range from an empty line."));
+        }
+        if (startColumn > sourceLine.size() || requestedEndColumn < startColumn) {
+            return failure(QStringLiteral("Invalid column range for line %1 with %2 characters.")
+                               .arg(start)
+                               .arg(sourceLine.size()));
+        }
+        const int endColumn = qMin(sourceLine.size(), qMin(requestedEndColumn, startColumn + 3999));
+        const QString fragment = sourceLine.mid(startColumn - 1, endColumn - startColumn + 1);
+        const bool rangeLimited = startColumn > 1 || endColumn < sourceLine.size();
+
+        WorkspaceToolResult result;
+        result.success = true;
+        result.content = QStringLiteral(
+                             "FILE: %1\n"
+                             "SHA256 (entire current file/buffer): %2\n"
+                             "LINE: %3 OF %4\n"
+                             "COLUMNS: %5-%6 OF %7%8\n"
+                             "PARTIAL LINE CONTENT (exact source fragment, no display prefixes):\n"
+                             "%9")
+                             .arg(rel, sha)
+                             .arg(start)
+                             .arg(lines.size())
+                             .arg(startColumn)
+                             .arg(endColumn)
+                             .arg(sourceLine.size())
+                             .arg(rangeLimited ? QStringLiteral(" (partial; request another column range if needed)") : QString())
+                             .arg(fragment);
+        result.data["path"] = rel;
+        result.data["sha256"] = sha;
+        result.data["start_line"] = start;
+        result.data["end_line"] = start;
+        result.data["total_lines"] = lines.size();
+        result.data["start_column"] = startColumn;
+        result.data["end_column"] = endColumn;
+        result.data["line_length"] = sourceLine.size();
+        result.data["partial_line"] = true;
+        result.data["range_limited"] = rangeLimited;
+        return result;
+    }
 
     QStringList numbered;
     int chars = 0;
@@ -1361,9 +1542,6 @@ WorkspaceToolResult WorkspaceTools::readFile(const QJsonObject& arguments) {
     const bool lineCapHit = actualEnd < lines.size() &&
                             ((requestedEnd > cappedEnd) || !hasExplicitEnd);
     const bool rangeLimited = charTruncated || lineCapHit;
-
-    const QString rel = m_projectManager->toRelativePath(absolute);
-    const QString sha = ProjectManager::computeSha256(text.toUtf8());
 
     WorkspaceToolResult result;
     result.success = true;
@@ -1555,6 +1733,7 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
         }
     } else {
         int hintStartLine = qMax(0, arguments.value(QStringLiteral("start_line")).toInt(0));
+        const int hintStartColumn = qMax(0, arguments.value(QStringLiteral("start_column")).toInt(0));
         if (hintStartLine == 0) {
             if (insertPos == PatchInsertPosition::Start) {
                 hintStartLine = 1;
@@ -1629,12 +1808,20 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
             }
         }
 
+        // Level 7: merge one changed fragment between unique anchors, preserving the current surrounding text
+        if (matches.isEmpty()) {
+            matches = findAnchoredMergeCandidates(workingBefore, spans, oldText, newText, &replacementText);
+            if (!matches.isEmpty()) {
+                matchMode = QStringLiteral("anchored_merge");
+            }
+        }
+
         // Resolve unique match (or disambiguate via optional start_line)
         int chosenIdx = -1;
         if (matches.size() == 1) {
             chosenIdx = 0;
         } else if (matches.size() > 1) {
-            chosenIdx = pickCandidateByStartLineHint(matches, hintStartLine);
+            chosenIdx = pickCandidateByLocationHint(matches, hintStartLine, hintStartColumn, spans);
         }
 
         if (matches.size() > 1 && chosenIdx < 0) {
@@ -1661,7 +1848,7 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
                 QStringLiteral("PATCH NOT APPLIED: old_text occurs more than once (%1 places in %2).\n"
                                "Matches:\n%3\n"
                                "Current SHA256: %4\n"
-                               "Next step: Do NOT call read_file unless needed. Add 2-3 surrounding lines from the intended match (or pass \"start_line\") and retry apply_patch.")
+                               "Next step: Do NOT call read_file unless needed. Add unique surrounding context, pass \"start_line\", or pass \"start_line\" with \"start_column\" for a long single line, then retry apply_patch.")
                     .arg(matches.size())
                     .arg(rel, matchList.join(QLatin1Char('\n')), actualSha));
             res.data["error_code"] = QStringLiteral("multiple_matches");
@@ -1713,12 +1900,12 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
                                                : QString();
 
                 WorkspaceToolResult res = failure(
-                    QStringLiteral("PATCH NOT APPLIED: old_text was not found verbatim in %1.\n"
+                    QStringLiteral("PATCH NOT APPLIED: old_text was not found verbatim and no safe anchored merge was possible in %1.\n"
                                    "%2\n"
                                    "Closest match in file: lines %3-%4. Current SHA256: %5\n"
                                    "ACTUAL FILE TEXT (lines %3-%4, copy verbatim into old_text):\n"
                                    "%6\n"
-                                   "Next step: Do NOT call read_file for these lines. %7Copy the exact 3-6 lines you need from ACTUAL FILE TEXT above into old_text, keep your edit minimal, and call apply_patch again.")
+                                   "Next step: Do NOT call read_file for these lines. %7Copy a short unique snippet (3-6 lines, or a substring for minified/one-line files) from ACTUAL FILE TEXT above into old_text, keep one logical change per patch, and call apply_patch again.")
                         .arg(rel, closest.mismatchReason)
                         .arg(ctxStart + 1)
                         .arg(actualSnippetEnd + 1)
@@ -1735,7 +1922,7 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
             WorkspaceToolResult res = failure(
                 QStringLiteral("PATCH NOT APPLIED: old_text was not found in %1 (no close match found).\n"
                                "Current SHA256: %2\n"
-                               "Next step: Verify the file and line location with search_text or read_file, then retry apply_patch with a short 3-6 line verbatim old_text without 'N: ' display prefixes.")
+                               "Next step: Verify the location with search_text or read_file (use start_column/end_column for a long single line), then retry apply_patch with a short unique old_text substring or 3-6 line fragment and one logical change.")
                     .arg(rel, actualSha));
             res.data["error_code"] = QStringLiteral("old_text_not_found");
             res.data["path"] = rel;
@@ -1754,7 +1941,9 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
         const bool needsIndentAdjust = (matchMode == QStringLiteral("indent_adjusted") ||
                                         matchMode == QStringLiteral("whitespace_normalized"));
 
-        if (isLineBasedMode) {
+        if (matchMode == QStringLiteral("anchored_merge")) {
+            // replacementText already contains only the changed middle fragment
+        } else if (isLineBasedMode) {
             if (newText.isEmpty()) {
                 replacementText.clear();
             } else {
