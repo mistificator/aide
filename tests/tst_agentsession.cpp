@@ -29,6 +29,7 @@ class TestAgentSession : public QObject {
 private slots:
     void initTestCase();
     void readThenFinalPersistsJournal();
+    void summaryWikiActionReadsVirtualPage();
     void webSearchActionUsesConfiguredProviderAndPersistsJournal();
     void recoversFromInvalidModelResponse();
     void continuesIncompleteJsonWithinSameStep();
@@ -201,6 +202,45 @@ void TestAgentSession::readThenFinalPersistsJournal() {
     const QJsonObject journal = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object();
     QCOMPARE(journal.value(QStringLiteral("status")).toString(), QStringLiteral("completed"));
     QCOMPARE(journal.value(QStringLiteral("events")).toArray().size(), 2);
+}
+
+void TestAgentSession::summaryWikiActionReadsVirtualPage() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QByteArray content("int main() { return 0; }\n");
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), content));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    project.setProjectSummary(QStringLiteral("Architecture from summary wiki"), QStringLiteral("model"));
+    project.updateFileSummary(QStringLiteral("src/main.cpp"), ProjectManager::computeSha256(content),
+                              QStringLiteral("model"), QStringLiteral("Main summary from virtual wiki"));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_summary")},
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp.md")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Summary wiki inspected")}});
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    queue.setLlmConnected(true);
+    session.start(request());
+    QVERIFY(finished.wait(15000));
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(session.finalAnswer(), QStringLiteral("Summary wiki inspected"));
+    QCOMPARE(server.requestCount(), 2);
+    const QString systemPrompt = QJsonDocument::fromJson(server.requests().at(0).body).object()
+                                     .value(QStringLiteral("system")).toString();
+    QVERIFY(systemPrompt.contains(QStringLiteral("\"action\":\"read_summary\"")));
+    QVERIFY(systemPrompt.contains(QStringLiteral("SHA-256 matches the current source")));
+    const QString secondPrompt = QJsonDocument::fromJson(server.requests().at(1).body).object()
+                                     .value(QStringLiteral("prompt")).toString();
+    QVERIFY(secondPrompt.contains(QStringLiteral("Main summary from virtual wiki")));
+    QVERIFY(secondPrompt.contains(QStringLiteral("VIRTUAL PROJECT WIKI PAGE")));
+    QVERIFY(!QFileInfo::exists(temp.filePath("src/main.cpp.md")));
 }
 
 void TestAgentSession::webSearchActionUsesConfiguredProviderAndPersistsJournal() {

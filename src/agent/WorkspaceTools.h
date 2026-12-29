@@ -53,8 +53,10 @@ private:
     bool isPathAllowedForRead(const QString& relativePath) const;
     bool isPathAllowedForWrite(const QString& relativePath) const;
     QString currentText(const QString& absolutePath, QString* error = nullptr) const;
+    QString currentSummarySha256(const QString& absolutePath, QString* error = nullptr) const;
     WorkspaceToolResult searchFiles(const QJsonObject& arguments) const;
     WorkspaceToolResult readFile(const QJsonObject& arguments);
+    WorkspaceToolResult readSummary(const QJsonObject& arguments) const;
     WorkspaceToolResult outlineFile(const QJsonObject& arguments);
     WorkspaceToolResult applyPatch(const QJsonObject& arguments);
     WorkspaceToolResult createFile(const QJsonObject& arguments);

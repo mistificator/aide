@@ -23,6 +23,7 @@ namespace {
 constexpr qint64 kMaxReadFileBytes = 8 * 1024 * 1024;
 constexpr int kMaxReadLines = 500;
 constexpr int kMaxReadChars = 50000;
+constexpr int kMaxReadSummaryChars = 50000;
 
 enum class LineMatchMode {
     TrailingWhitespace,
@@ -1187,8 +1188,8 @@ QString WorkspaceTools::searchScope(const QJsonObject& arguments, QString* error
 QStringList WorkspaceTools::names() {
     return {QStringLiteral("search_files"), QStringLiteral("search_text"),
             QStringLiteral("outline_file"), QStringLiteral("read_file"),
-            QStringLiteral("apply_patch"), QStringLiteral("create_file"),
-            QStringLiteral("final")};
+            QStringLiteral("read_summary"), QStringLiteral("apply_patch"),
+            QStringLiteral("create_file"), QStringLiteral("final")};
 }
 
 QString WorkspaceTools::resolveExistingFile(const QString& path, QString* error) const {
@@ -1320,6 +1321,27 @@ QString WorkspaceTools::currentText(const QString& absolutePath, QString* error)
         return {};
     }
     return text;
+}
+
+QString WorkspaceTools::currentSummarySha256(const QString& absolutePath, QString* error) const {
+    if (m_tabs) {
+        if (auto* editor = m_tabs->findEditorByPath(absolutePath)) {
+            if (editor->document()->isModified()) {
+                return ProjectManager::computeSha256(editor->toPlainText().toUtf8());
+            }
+        }
+    }
+    QFile file(absolutePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error) *error = QStringLiteral("Cannot open source file to verify summary freshness: %1").arg(file.errorString());
+        return {};
+    }
+    const QByteArray content = file.readAll();
+    if (file.error() != QFileDevice::NoError) {
+        if (error) *error = QStringLiteral("Cannot read source file to verify summary freshness: %1").arg(file.errorString());
+        return {};
+    }
+    return ProjectManager::computeSha256(content);
 }
 
 WorkspaceToolResult WorkspaceTools::searchFiles(const QJsonObject& arguments) const {
@@ -1560,6 +1582,211 @@ WorkspaceToolResult WorkspaceTools::readFile(const QJsonObject& arguments) {
     result.data["end_line"] = actualEnd;
     result.data["total_lines"] = lines.size();
     result.data["range_limited"] = rangeLimited;
+    return result;
+}
+
+WorkspaceToolResult WorkspaceTools::readSummary(const QJsonObject& arguments) const {
+    QString requestedPath = arguments.value(QStringLiteral("path")).toString().trimmed();
+    if (requestedPath.isEmpty()) requestedPath = QStringLiteral("README.md");
+    QString pagePath = QDir::cleanPath(requestedPath).replace('\\', '/');
+    while (pagePath.startsWith(QStringLiteral("./"))) pagePath.remove(0, 2);
+    if (pagePath == QStringLiteral(".")) pagePath = QStringLiteral("README.md");
+    if (QDir::isAbsolutePath(requestedPath) || pagePath == QStringLiteral("..") ||
+        pagePath.startsWith(QStringLiteral("../")) || pagePath.startsWith(QLatin1Char('/'))) {
+        return failure(QStringLiteral("Summary wiki path must be project-relative and stay inside the project."));
+    }
+
+    auto finishPage = [&](QString markdown, const QString& kind) {
+        WorkspaceToolResult result;
+        result.success = true;
+        const bool truncated = markdown.size() > kMaxReadSummaryChars;
+        if (truncated) {
+            markdown = markdown.left(kMaxReadSummaryChars) +
+                       QStringLiteral("\n\n[Virtual wiki page truncated at 50000 characters.]");
+        }
+        result.content = QStringLiteral(
+                             "VIRTUAL PROJECT WIKI PAGE: %1\n"
+                             "Generated in memory from current project summaries; no Markdown file was exported.\n"
+                             "Summaries are navigation hints: verify implementation details in current source files.\n\n%2")
+                             .arg(pagePath, markdown);
+        result.data["path"] = pagePath;
+        result.data["kind"] = kind;
+        result.data["truncated"] = truncated;
+        return result;
+    };
+
+    auto wikiPathForSource = [](const QString& sourceRel) {
+        const QFileInfo info(sourceRel);
+        const QString fileName = info.fileName().compare(QStringLiteral("README.md"), Qt::CaseInsensitive) == 0
+                                     ? info.fileName() + QStringLiteral(".summary.md")
+                                     : info.fileName() + QStringLiteral(".md");
+        const QString dir = (info.path() == QStringLiteral(".") || info.path().isEmpty()) ? QString() : info.path();
+        return dir.isEmpty() ? fileName : dir + QLatin1Char('/') + fileName;
+    };
+    auto relativePageLink = [&](const QString& fromDir, const QString& targetPage) {
+        const QString root = m_projectManager->projectRootPath();
+        const QString fromAbs = fromDir.isEmpty() ? root : QDir(root).filePath(fromDir);
+        return QDir(fromAbs).relativeFilePath(QDir(root).filePath(targetPage)).replace('\\', '/');
+    };
+    auto hasSummary = [&](const QString& sourceRel) {
+        const FileContextData context = m_projectManager->fileContext(sourceRel);
+        return context.summaryCreated || !context.aiSummary.trimmed().isEmpty();
+    };
+
+    const QFileInfo pageInfo(pagePath);
+    if (pageInfo.fileName().compare(QStringLiteral("README.md"), Qt::CaseInsensitive) == 0) {
+        const QString scope = (pageInfo.path() == QStringLiteral(".") || pageInfo.path().isEmpty())
+                                  ? QString()
+                                  : pageInfo.path();
+        if (!scope.isEmpty() && !m_projectManager->isSubprojectDir(scope)) {
+            return failure(QStringLiteral("No project or indexed subproject summary exists at wiki page: %1").arg(pagePath));
+        }
+
+        QString markdown;
+        if (scope.isEmpty()) {
+            QString title = QDir(m_projectManager->projectRootPath()).dirName();
+            if (title.isEmpty()) title = m_projectManager->projectRootPath();
+            markdown = QStringLiteral("# Project Wiki: %1\n\n").arg(title);
+        } else {
+            markdown = QStringLiteral("# Subproject: `%1`\n\n").arg(scope);
+            markdown += QStringLiteral("[← Project Wiki Home](%1)").arg(relativePageLink(scope, QStringLiteral("README.md")));
+            const QStringList parts = scope.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+            if (parts.size() > 1) {
+                const QString parent = parts.mid(0, parts.size() - 1).join(QLatin1Char('/'));
+                markdown += QStringLiteral(" | [↑ Parent Subproject `%1`](%2)")
+                                .arg(parent, relativePageLink(scope, parent + QStringLiteral("/README.md")));
+            }
+            markdown += QStringLiteral("\n\n");
+        }
+
+        const bool dirty = m_projectManager->isProjectSummaryDirty(scope);
+        markdown += QStringLiteral("- **Scope:** `%1`\n").arg(scope.isEmpty() ? QStringLiteral("Root") : scope);
+        markdown += QStringLiteral("- **Summary status:** %1\n\n")
+                        .arg(dirty ? QStringLiteral("Possibly outdated (marked dirty); broad architecture hints only")
+                                   : QStringLiteral("Current broad architecture summary"));
+        const QString instructions = m_projectManager->projectSystemPrompt(scope).trimmed();
+        if (!instructions.isEmpty()) {
+            markdown += QStringLiteral("## System Prompt / Instructions\n\n%1\n\n").arg(instructions);
+        }
+        markdown += QStringLiteral("## Architecture Summary\n\n");
+        const QString summary = m_projectManager->projectSummary(scope).trimmed();
+        markdown += summary.isEmpty()
+                        ? QStringLiteral("*(No synthesized architecture summary for this scope yet.)*\n\n")
+                        : summary + QStringLiteral("\n\n");
+
+        const QStringList children = m_projectManager->directChildSubprojects(scope);
+        QStringList childLinks;
+        for (const QString& child : children) {
+            if (!m_projectManager->isSubprojectDir(child)) continue;
+            childLinks.append(QStringLiteral("- [`%1`](%2)")
+                                  .arg(child, relativePageLink(scope, child + QStringLiteral("/README.md"))));
+        }
+        if (!childLinks.isEmpty()) {
+            markdown += QStringLiteral("## Subprojects\n\n%1\n\n").arg(childLinks.join(QLatin1Char('\n')));
+        }
+
+        QStringList directFiles;
+        QStringList completeIndex;
+        QJsonArray directFilePages;
+        const QStringList allFiles = m_projectManager->allProjectFileRelPaths();
+        for (const QString& sourceRel : allFiles) {
+            if (!hasSummary(sourceRel) || !isPathAllowedForRead(sourceRel)) continue;
+            const QString summaryPage = wikiPathForSource(sourceRel);
+            const QString link = QStringLiteral("- [`%1`](%2)")
+                                     .arg(sourceRel, relativePageLink(scope, summaryPage));
+            if (m_projectManager->owningProjectRelPathForFile(sourceRel).compare(scope, PathUtils::caseSensitivity()) == 0) {
+                directFiles.append(link);
+                directFilePages.append(summaryPage);
+            }
+            if (scope.isEmpty()) completeIndex.append(link);
+        }
+        if (!directFiles.isEmpty()) {
+            markdown += QStringLiteral("## Indexed File Summaries in this Scope\n\n"
+                                       "Freshness is verified against the current source whenever a page is opened.\n\n%1\n\n")
+                            .arg(directFiles.join(QLatin1Char('\n')));
+        }
+        if (scope.isEmpty() && !completeIndex.isEmpty()) {
+            markdown += QStringLiteral("## Complete Index of Summarized Project Files\n\n%1\n\n")
+                            .arg(completeIndex.join(QLatin1Char('\n')));
+        }
+
+        WorkspaceToolResult result = finishPage(markdown, scope.isEmpty() ? QStringLiteral("project") : QStringLiteral("subproject"));
+        result.data["scope"] = scope;
+        result.data["dirty"] = dirty;
+        result.data["file_pages"] = directFilePages;
+        return result;
+    }
+
+    QString sourceRel;
+    if (pageInfo.fileName().compare(QStringLiteral("README.md.summary.md"), Qt::CaseInsensitive) == 0) {
+        sourceRel = pagePath.left(pagePath.size() - QStringLiteral(".summary.md").size());
+    } else if (pagePath.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+        sourceRel = pagePath.left(pagePath.size() - 3);
+    }
+    if (sourceRel.isEmpty()) {
+        return failure(QStringLiteral("Invalid summary wiki page. Use README.md, <subproject>/README.md, or <source-path>.md."));
+    }
+
+    QString error;
+    const QString sourceAbs = resolveExistingFile(sourceRel, &error);
+    if (sourceAbs.isEmpty()) return failure(error);
+    sourceRel = m_projectManager->toRelativePath(sourceAbs);
+    const FileContextData context = m_projectManager->fileContext(sourceRel);
+    if (!context.summaryCreated && context.aiSummary.trimmed().isEmpty()) {
+        return failure(QStringLiteral("No summary has been created for source file: %1").arg(sourceRel));
+    }
+
+    const QString currentSha = currentSummarySha256(sourceAbs, &error);
+    if (!error.isEmpty()) return failure(error);
+    if (context.sha256.isEmpty() || currentSha.compare(context.sha256, Qt::CaseInsensitive) != 0) {
+        WorkspaceToolResult result = failure(
+            QStringLiteral("OUTDATED SUMMARY HIDDEN: the saved summary for %1 does not match the current source file or open buffer.\n"
+                           "Summary SHA-256: %2\nCurrent source SHA-256: %3\n"
+                           "Read the current source with read_file or rebuild the file summary before using this wiki page.")
+                .arg(sourceRel, context.sha256.isEmpty() ? QStringLiteral("(missing)") : context.sha256, currentSha));
+        result.data["error_code"] = QStringLiteral("summary_outdated");
+        result.data["path"] = pagePath;
+        result.data["source_path"] = sourceRel;
+        result.data["summary_sha256"] = context.sha256;
+        result.data["actual_sha256"] = currentSha;
+        return result;
+    }
+
+    const QFileInfo sourceInfo(sourceRel);
+    const QString sourceDir = (sourceInfo.path() == QStringLiteral(".") || sourceInfo.path().isEmpty())
+                                  ? QString()
+                                  : sourceInfo.path();
+    QString markdown = QStringLiteral("# `%1`\n\n").arg(sourceInfo.fileName());
+    const QString scopeReadme = context.subprojectRelPath.isEmpty()
+                                    ? QStringLiteral("README.md")
+                                    : context.subprojectRelPath + QStringLiteral("/README.md");
+    markdown += QStringLiteral("[← Project Wiki Home](%1) | [↑ Scope `%2`](%3)\n\n")
+                    .arg(relativePageLink(sourceDir, QStringLiteral("README.md")),
+                         context.subprojectRelPath.isEmpty() ? QStringLiteral("Root") : context.subprojectRelPath,
+                         relativePageLink(sourceDir, scopeReadme));
+    markdown += QStringLiteral("---\n\n- **Source Path:** `%1`\n").arg(sourceRel);
+    markdown += QStringLiteral("- **Subproject Scope:** `%1`\n")
+                    .arg(context.subprojectRelPath.isEmpty() ? QStringLiteral("Root") : context.subprojectRelPath);
+    markdown += QStringLiteral("- **Freshness:** SHA-256 verified against the current source file or open buffer\n");
+    markdown += QStringLiteral("- **SHA-256:** `%1`\n").arg(currentSha);
+    if (!context.llmModel.isEmpty()) markdown += QStringLiteral("- **LLM Model:** `%1`\n").arg(context.llmModel);
+    if (context.updatedAt.isValid()) {
+        markdown += QStringLiteral("- **Updated:** %1 UTC\n")
+                        .arg(context.updatedAt.toUTC().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
+    }
+    if (!context.userPrompt.trimmed().isEmpty()) {
+        markdown += QStringLiteral("\n## Document Instructions\n\n%1\n").arg(context.userPrompt.trimmed());
+    }
+    markdown += QStringLiteral("\n## AI Summary\n\n");
+    markdown += context.aiSummary.trimmed().isEmpty()
+                    ? QStringLiteral("*(Summary marked as intentionally empty / cleared.)*\n")
+                    : context.aiSummary.trimmed() + QLatin1Char('\n');
+
+    WorkspaceToolResult result = finishPage(markdown, QStringLiteral("file"));
+    result.data["source_path"] = sourceRel;
+    result.data["scope"] = context.subprojectRelPath;
+    result.data["sha256"] = currentSha;
+    result.data["fresh"] = true;
     return result;
 }
 
@@ -2336,6 +2563,7 @@ void WorkspaceTools::execute(const QString& requestId, const QString& name, cons
     WorkspaceToolResult result;
     if (name == QStringLiteral("search_files")) result = searchFiles(arguments);
     else if (name == QStringLiteral("read_file")) result = readFile(arguments);
+    else if (name == QStringLiteral("read_summary")) result = readSummary(arguments);
     else if (name == QStringLiteral("outline_file")) result = outlineFile(arguments);
     else if (name == QStringLiteral("apply_patch")) result = applyPatch(arguments);
     else if (name == QStringLiteral("create_file")) result = createFile(arguments);

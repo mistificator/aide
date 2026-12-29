@@ -493,6 +493,7 @@ bool tryNormalizeFlatArguments(const QString& action, const QJsonObject& root, Q
         {QStringLiteral("search_text"), {QStringLiteral("query"), QStringLiteral("path"), QStringLiteral("file_glob"), QStringLiteral("files_only"), QStringLiteral("max_matches_per_file"), QStringLiteral("case_sensitive"), QStringLiteral("regex"), QStringLiteral("limit")}},
         {QStringLiteral("outline_file"), {QStringLiteral("path")}},
         {QStringLiteral("read_file"), {QStringLiteral("path"), QStringLiteral("start_line"), QStringLiteral("end_line"), QStringLiteral("start_column"), QStringLiteral("end_column")}},
+        {QStringLiteral("read_summary"), {QStringLiteral("path")}},
         {QStringLiteral("apply_patch"), {QStringLiteral("path"), QStringLiteral("expected_sha256"), QStringLiteral("old_text"), QStringLiteral("new_text"), QStringLiteral("start_line"), QStringLiteral("start_column"), QStringLiteral("position")}},
         {QStringLiteral("create_file"), {QStringLiteral("path"), QStringLiteral("content")}},
         {QStringLiteral("web_search"), {QStringLiteral("query"), QStringLiteral("max_results")}},
@@ -528,6 +529,9 @@ QString exampleSchemaForAction(const QString& action) {
     }
     if (action == QStringLiteral("read_file")) {
         return QStringLiteral("{\"thought\":\"...\",\"action\":\"read_file\",\"arguments\":{\"path\":\"src/main.cpp\",\"start_line\":1,\"end_line\":120}}");
+    }
+    if (action == QStringLiteral("read_summary")) {
+        return QStringLiteral("{\"thought\":\"...\",\"action\":\"read_summary\",\"arguments\":{\"path\":\"README.md\"}}");
     }
     if (action == QStringLiteral("apply_patch")) {
         return QStringLiteral("{\"thought\":\"...\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"...\",\"old_text\":\"...\",\"new_text\":\"...\"}}");
@@ -758,7 +762,8 @@ QStringList AgentSession::allowedActionNames() const {
         QStringLiteral("search_files"),
         QStringLiteral("search_text"),
         QStringLiteral("outline_file"),
-        QStringLiteral("read_file")
+        QStringLiteral("read_file"),
+        QStringLiteral("read_summary")
     };
     if (AgentTaskTemplates::isEditMode(m_accessMode)) {
         names.append(QStringLiteral("apply_patch"));
@@ -1219,7 +1224,8 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         "{\"thought\":\"one short sentence\",\"action\":\"search_text\",\"arguments\":{\"query\":\"text, * wildcard, or regex (2+ chars)\",\"path\":\"optional file/directory\",\"file_glob\":\"optional e.g. *.cpp,*.h\",\"files_only\":false,\"max_matches_per_file\":5,\"case_sensitive\":false,\"limit\":80}}\n"
         "{\"thought\":\"one short sentence\",\"action\":\"outline_file\",\"arguments\":{\"path\":\"src/main.cpp\"}}\n"
         "{\"thought\":\"one short sentence\",\"action\":\"read_file\",\"arguments\":{\"path\":\"src/main.cpp\",\"start_line\":1,\"end_line\":120}}\n"
-        "{\"thought\":\"one short sentence\",\"action\":\"read_file\",\"arguments\":{\"path\":\"data.min.json\",\"start_line\":1,\"end_line\":1,\"start_column\":12000,\"end_column\":12400}}\n");
+        "{\"thought\":\"one short sentence\",\"action\":\"read_file\",\"arguments\":{\"path\":\"data.min.json\",\"start_line\":1,\"end_line\":1,\"start_column\":12000,\"end_column\":12400}}\n"
+        "{\"thought\":\"one short sentence\",\"action\":\"read_summary\",\"arguments\":{\"path\":\"README.md or src/README.md or src/main.cpp.md\"}}\n");
     const WebSearchConfig webConfig = ConfigManager::instance().webSearchConfig();
     if (m_webTools && m_webTools->isAvailable() && m_webActionsUsed < webConfig.maxRequestsPerSession) {
         actionSchemas += QStringLiteral(
@@ -1246,7 +1252,7 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
         actionSchemas +
         QStringLiteral(
             "Planning strategy (follow in order):\n"
-            "1. LOCATE FIRST: use exact paths from WORKSPACE FILES / DIRECTORY MAP (never invent prefixes like src/). Use search_text (automatically supports literal substrings, * / ? wildcards, and regex like a.*b|c — omit \"regex\" unless you specifically need \"regex\":false for literal regex metacharacters) or outline_file on UI strings, signal/slot names, and state fields to pinpoint exact files and line numbers before calling read_file. On large or deeply nested repositories, pass \"files_only\":true (and optional \"file_glob\" like \"*.cpp,*.h\" or narrowed \"path\") to get all matching files first, and use search_files with \"dirs_only\":true to inspect deeper directory trees.\n"
+            "1. LOCATE FIRST: use read_summary with README.md for the root project, <subproject>/README.md for architecture overviews, or <source-path>.md for a file summary. File summary pages are returned only after their SHA-256 matches the current source or open buffer; never rely on a rejected outdated summary. Then use exact paths from WORKSPACE FILES / DIRECTORY MAP (never invent prefixes like src/). Use search_text (automatically supports literal substrings, * / ? wildcards, and regex like a.*b|c — omit \"regex\" unless you specifically need \"regex\":false for literal regex metacharacters) or outline_file on UI strings, signal/slot names, and state fields to pinpoint exact files and line numbers before calling read_file. On large or deeply nested repositories, pass \"files_only\":true (and optional \"file_glob\" like \"*.cpp,*.h\" or narrowed \"path\") to get all matching files first, and use search_files with \"dirs_only\":true to inspect deeper directory trees.\n"
             "2. TARGETED READS: call read_file with focused windows (60-180 lines centered around matched lines; max 400) instead of reading large files sequentially from line 1. If a read result was clipped in the prompt, read only the uncovered lines starting after the last visible line. For minified or very long lines, set start_line=end_line and use 1-based inclusive start_column/end_column to read an exact substring.\n"
             "3. FULL-PATH VERIFICATION: for two-step or state bugs (action A followed by action B), inspect the exact implementation of BOTH actions A and B, and use search_text to find ALL reads, writes, AND resets of shared state variables (search by the raw member variable name, not only getter methods). If source code disproves a hypothesis, discard it immediately instead of repeating it.\n"
             "4. ACT OR REPORT: never re-read lines already visible in recent steps. In edit mode, as soon as the change is verified, call apply_patch for an existing file or create_file for a necessary new file instead of running more speculative searches. Use one logical change per apply_patch: a short unique old_text (3-8 lines or a substring for minified/one-line files), never a concatenation of non-contiguous fragments. Finish with final as soon as the goal is satisfied or explain the concrete blocker.\n"
@@ -1294,7 +1300,7 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
                                 .arg(m_targetFile, changeHandlingRule));
         }
     } else if (m_accessMode == AgentTaskAccessMode::EditWithDiffApproval) {
-        sections.append(QStringLiteral("AUTHORIZED PROJECT SCOPE: %1. Every read, search and edit must stay inside this scope; attempts outside it are rejected by the workspace layer.")
+        sections.append(QStringLiteral("AUTHORIZED PROJECT SCOPE: %1. Source file reads, searches and edits must stay inside this scope; attempts outside it are rejected by the workspace layer. Root and indexed subproject architecture summaries are also available through read_summary.")
                             .arg(m_scope.isEmpty() ? QStringLiteral("project root") : m_scope));
         sections.append(QStringLiteral(
                             "EDIT ACTION: {\"thought\":\"one short sentence\",\"action\":\"apply_patch\",\"arguments\":{\"path\":\"src/main.cpp\",\"expected_sha256\":\"hash from read_file\",\"old_text\":\"short unique exact fragment (3-8 lines or a substring for minified files)\",\"new_text\":\"replacement fragment\"}}\n"
@@ -1310,7 +1316,7 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
                             .arg(m_maxChangedFiles)
                             .arg(changeHandlingRule));
     } else {
-        sections.append(QStringLiteral("AUTHORIZED PROJECT SCOPE: %1. Every read, search and edit must stay inside this scope; attempts outside it are rejected by the workspace layer.")
+        sections.append(QStringLiteral("AUTHORIZED PROJECT SCOPE: %1. Source file reads, searches and edits must stay inside this scope; attempts outside it are rejected by the workspace layer. Root and indexed subproject architecture summaries are also available through read_summary.")
                             .arg(m_scope.isEmpty() ? QStringLiteral("project root") : m_scope));
         sections.append(QStringLiteral(
             "READ-ONLY / PLAN-ONLY TASK: apply_patch and create_file are unavailable and are rejected by the workspace layer. Do not attempt edits; return findings, a plan or a draft in the final response."));

@@ -20,6 +20,7 @@ private slots:
     void noProjectAndToolRegistry();
     void searchFilesScopeAndLimits();
     void readFileRangesHashesAndBinaryRejection();
+    void summaryWikiVerifiesFreshnessAndSupportsSubprojects();
     void outlinesAndAsynchronousTextSearch();
     void readOnlyAndPatchValidation();
     void approvedPatchChangesOnlyUnsavedBuffer();
@@ -71,8 +72,8 @@ void TestWorkspaceTools::noProjectAndToolRegistry() {
     WorkspaceTools tools(&project, nullptr);
     QCOMPARE(WorkspaceTools::names(), (QStringList{QStringLiteral("search_files"), QStringLiteral("search_text"),
                                                    QStringLiteral("outline_file"), QStringLiteral("read_file"),
-                                                   QStringLiteral("apply_patch"), QStringLiteral("create_file"),
-                                                   QStringLiteral("final")}));
+                                                   QStringLiteral("read_summary"), QStringLiteral("apply_patch"),
+                                                   QStringLiteral("create_file"), QStringLiteral("final")}));
     const WorkspaceToolResult noProject = execute(tools, QStringLiteral("read_file"), {{QStringLiteral("path"), QStringLiteral("a.cpp")}});
     QVERIFY(!noProject.success);
     QVERIFY(noProject.content.contains(QStringLiteral("No project")));
@@ -144,6 +145,107 @@ void TestWorkspaceTools::readFileRangesHashesAndBinaryRejection() {
         result = execute(tools, QStringLiteral("read_file"), {{QStringLiteral("path"), path}});
         QVERIFY(!result.success);
     }
+}
+
+void TestWorkspaceTools::summaryWikiVerifiesFreshnessAndSupportsSubprojects() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString mainPath = temp.filePath("src/main.cpp");
+    const QByteArray mainContent("int main() { return 1; }\n");
+    const QByteArray libContent("int item() { return 2; }\n");
+    const QByteArray readmeContent("# Fixture\n");
+    QVERIFY(TestUtils::writeFile(mainPath, mainContent));
+    QVERIFY(TestUtils::writeFile(temp.filePath("lib/item.cpp"), libContent));
+    QVERIFY(TestUtils::writeFile(temp.filePath("outside/secret.cpp"), "int secret() {}\n"));
+    QVERIFY(TestUtils::writeFile(temp.filePath("README.md"), readmeContent));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    QVERIFY(project.createSubproject(QStringLiteral("lib")));
+    QVERIFY(project.createSubproject(QStringLiteral("outside")));
+    project.setProjectSummary(QStringLiteral("Root architecture"), QStringLiteral("model"));
+    project.setProjectSummary(QStringLiteral("Library architecture"), QStringLiteral("model"), QStringLiteral("lib"));
+    project.setProjectSummary(QStringLiteral("Outside architecture"), QStringLiteral("model"), QStringLiteral("outside"));
+    project.updateFileSummary(QStringLiteral("src/main.cpp"), ProjectManager::computeSha256(mainContent),
+                              QStringLiteral("model"), QStringLiteral("Fresh main summary"));
+    project.updateFileSummary(QStringLiteral("lib/item.cpp"), ProjectManager::computeSha256(libContent),
+                              QStringLiteral("model"), QStringLiteral("Fresh library summary"));
+    project.updateFileSummary(QStringLiteral("README.md"), ProjectManager::computeSha256(readmeContent),
+                              QStringLiteral("model"), QStringLiteral("Readme summary"));
+    WorkspaceTools tools(&project, nullptr);
+
+    WorkspaceToolResult result = execute(tools, QStringLiteral("read_summary"),
+                                         {{QStringLiteral("path"), QStringLiteral("README.md")}});
+    QVERIFY2(result.success, qPrintable(result.content));
+    QCOMPARE(result.data.value(QStringLiteral("kind")).toString(), QStringLiteral("project"));
+    QVERIFY(result.content.contains(QStringLiteral("Root architecture")));
+    QVERIFY(result.content.contains(QStringLiteral("lib/README.md")));
+    QVERIFY(result.content.contains(QStringLiteral("src/main.cpp.md")));
+    QVERIFY(result.content.contains(QStringLiteral("README.md.summary.md")));
+    QVERIFY(result.content.contains(QStringLiteral("Possibly outdated")));
+
+    result = execute(tools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("lib/README.md")}});
+    QVERIFY2(result.success, qPrintable(result.content));
+    QCOMPARE(result.data.value(QStringLiteral("kind")).toString(), QStringLiteral("subproject"));
+    QCOMPARE(result.data.value(QStringLiteral("scope")).toString(), QStringLiteral("lib"));
+    QVERIFY(result.content.contains(QStringLiteral("Library architecture")));
+    QVERIFY(result.content.contains(QStringLiteral("Freshness is verified")));
+
+    result = execute(tools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("src/main.cpp.md")}});
+    QVERIFY2(result.success, qPrintable(result.content));
+    QVERIFY(result.data.value(QStringLiteral("fresh")).toBool());
+    QCOMPARE(result.data.value(QStringLiteral("sha256")).toString(), ProjectManager::computeSha256(mainContent));
+    QVERIFY(result.content.contains(QStringLiteral("Fresh main summary")));
+    QVERIFY(!QFileInfo::exists(temp.filePath("src/main.cpp.md")));
+
+    result = execute(tools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("README.md.summary.md")}});
+    QVERIFY2(result.success, qPrintable(result.content));
+    QCOMPARE(result.data.value(QStringLiteral("source_path")).toString(), QStringLiteral("README.md"));
+    QVERIFY(result.content.contains(QStringLiteral("Readme summary")));
+    QVERIFY(!QFileInfo::exists(temp.filePath("README.md.summary.md")));
+
+    const QByteArray changedContent("int main() { return 99; }\n");
+    QVERIFY(TestUtils::writeFile(mainPath, changedContent));
+    result = execute(tools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("src/main.cpp.md")}});
+    QVERIFY(!result.success);
+    QCOMPARE(result.data.value(QStringLiteral("error_code")).toString(), QStringLiteral("summary_outdated"));
+    QCOMPARE(result.data.value(QStringLiteral("actual_sha256")).toString(), ProjectManager::computeSha256(changedContent));
+    QVERIFY(result.content.contains(QStringLiteral("OUTDATED SUMMARY HIDDEN")));
+    QVERIFY(!result.content.contains(QStringLiteral("Fresh main summary")));
+
+    EditorTabWidget tabs;
+    CodeEditor* editor = tabs.openFile(mainPath);
+    QVERIFY(editor);
+    editor->replaceContentUnsaved(QStringLiteral("int main() { return UNSAVED; }\n"));
+    WorkspaceTools bufferTools(&project, &tabs);
+    result = execute(bufferTools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("src/main.cpp.md")}});
+    QVERIFY(!result.success);
+    QVERIFY(!result.content.contains(QStringLiteral("Fresh main summary")));
+    const QByteArray bufferContent = editor->toPlainText().toUtf8();
+    project.updateFileSummary(QStringLiteral("src/main.cpp"), ProjectManager::computeSha256(bufferContent),
+                              QStringLiteral("model"), QStringLiteral("Fresh buffer summary"));
+    result = execute(bufferTools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("src/main.cpp.md")}});
+    QVERIFY2(result.success, qPrintable(result.content));
+    QVERIFY(result.content.contains(QStringLiteral("Fresh buffer summary")));
+    QCOMPARE(TestUtils::readFile(mainPath), changedContent);
+
+    bufferTools.setAccessPolicy({QStringLiteral("src"), {}, true, 0});
+    result = execute(bufferTools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("outside/README.md")}});
+    QVERIFY2(result.success, qPrintable(result.content));
+    QVERIFY(result.content.contains(QStringLiteral("Outside architecture")));
+    result = execute(bufferTools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("lib/item.cpp.md")}});
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("outside the task-authorized")));
+    result = execute(bufferTools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("../README.md")}});
+    QVERIFY(!result.success);
 }
 
 void TestWorkspaceTools::outlinesAndAsynchronousTextSearch() {

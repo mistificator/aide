@@ -17,6 +17,11 @@ private slots:
     void chunkedFileAndProjectSummary();
     void continuationUsesHistoryAndAppends();
     void automaticallyContinuesTruncatedSummaryOnce();
+    void koboldContinuationFitsAfterDroppingSourcePrompt();
+    void largeOutputLimitKeepsSourceInOneChunk();
+    void failedChunkKeepsLastCompletedSummary();
+    void nextChunkStartsAfterCheckpointIsSaved();
+    void automaticQueueStopsAfterSuccessfulSummaries();
     void batchSchedulingAndAutoSummaryFilter();
     void manualSummariesAreUserTasks();
     void automaticSummariesWaitForAgentSession();
@@ -207,6 +212,210 @@ void TestSummaryWorker::automaticallyContinuesTruncatedSummaryOnce() {
              QStringLiteral("Purpose: stores one value"));
     QVERIFY(messages.last().toObject().value(QStringLiteral("content")).toString()
                 .contains(QStringLiteral("missing remainder")));
+}
+
+void TestSummaryWorker::koboldContinuationFitsAfterDroppingSourcePrompt() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QByteArray content("int value = 1;\n");
+    QVERIFY(TestUtils::writeFile(temp.filePath("value.cpp"), content));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    AiConnectionConfig config = ConfigManager::instance().aiConfig();
+    config.backend = AiBackendType::KoboldCpp;
+    config.endpointUrl = server.baseUrl();
+    config.contextWindow = 320;
+    config.maxOutputSummaryTokens = 64;
+    ConfigManager::instance().setAiConfig(config);
+
+    FakeHttpResponse truncated;
+    truncated.contentType = "text/event-stream";
+    truncated.body = "data: {\"token\":\"Purpose: stores one value\",\"finish_reason\":null}\n\n"
+                     "data: {\"token\":\"\",\"finish_reason\":\"length\"}\n\n";
+    server.enqueueResponse(truncated);
+    FakeHttpResponse completed;
+    completed.contentType = "text/event-stream";
+    completed.body = "data: {\"token\":\"and exposes the value API.\",\"finish_reason\":null}\n\n"
+                     "data: {\"token\":\"\",\"finish_reason\":\"stop\"}\n\n";
+    server.enqueueResponse(completed);
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    SummaryWorker worker(&project, &queue);
+    queue.setLlmConnected(true);
+    worker.forceRebuildFileSummary(temp.filePath("value.cpp"), content, 64, 320);
+    QVERIFY(TestUtils::waitUntil([&] {
+        return project.fileContext(QStringLiteral("value.cpp")).summaryCreated && queue.isIdle();
+    }, 10000));
+    QCOMPARE(server.requestCount(), 2);
+    QCOMPARE(project.fileContext(QStringLiteral("value.cpp")).aiSummary,
+             QStringLiteral("Purpose: stores one value\nand exposes the value API."));
+    const QJsonObject continuation = QJsonDocument::fromJson(server.lastRequest().body).object();
+    const QString prompt = continuation.value(QStringLiteral("prompt")).toString();
+    QVERIFY(prompt.contains(QStringLiteral("Purpose: stores one value")));
+    QVERIFY(prompt.contains(QStringLiteral("missing remainder")));
+    QVERIFY(!prompt.contains(QStringLiteral("int value = 1;")));
+}
+
+void TestSummaryWorker::largeOutputLimitKeepsSourceInOneChunk() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QByteArray content(6000, 'x');
+    QVERIFY(TestUtils::writeFile(temp.filePath("large.cpp"), content));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    AiConnectionConfig config = ConfigManager::instance().aiConfig();
+    config.backend = AiBackendType::OpenAiCompatible;
+    config.endpointUrl = server.baseUrl() + QStringLiteral("/v1");
+    config.contextWindow = 8192;
+    config.maxOutputSummaryTokens = 4096;
+    ConfigManager::instance().setAiConfig(config);
+
+    FakeHttpResponse completed;
+    completed.contentType = "text/event-stream";
+    completed.body = "data: {\"choices\":[{\"delta\":{\"content\":\"Compact summary\"},\"finish_reason\":\"stop\"}]}\n\n"
+                     "data: [DONE]\n\n";
+    server.setDefaultResponse(completed);
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    SummaryWorker worker(&project, &queue);
+    queue.setLlmConnected(true);
+    worker.forceRebuildFileSummary(temp.filePath("large.cpp"), content, 4096, 8192);
+    QVERIFY(TestUtils::waitUntil([&] {
+        return project.fileContext(QStringLiteral("large.cpp")).summaryCreated && queue.isIdle();
+    }, 20000));
+    QCOMPARE(server.requestCount(), 1);
+    QCOMPARE(server.lastRequest().path, QStringLiteral("/v1/chat/completions"));
+    const QJsonObject request = QJsonDocument::fromJson(server.lastRequest().body).object();
+    QVERIFY(request.value(QStringLiteral("max_tokens")).toInt() < 4096);
+}
+
+void TestSummaryWorker::failedChunkKeepsLastCompletedSummary() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QByteArray content(6000, 'x');
+    QVERIFY(TestUtils::writeFile(temp.filePath("large.cpp"), content));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    AiConnectionConfig config = ConfigManager::instance().aiConfig();
+    config.backend = AiBackendType::OpenAiCompatible;
+    config.endpointUrl = server.baseUrl() + QStringLiteral("/v1");
+    ConfigManager::instance().setAiConfig(config);
+
+    const QString firstSummary = QStringLiteral("### Dependencies\n`<algorithm>`, `<functional>`, `<vector>`.");
+    FakeHttpResponse completed;
+    completed.contentType = "text/event-stream";
+    completed.body = "data: " + QJsonDocument(QJsonObject{
+        {QStringLiteral("choices"), QJsonArray{QJsonObject{
+            {QStringLiteral("delta"), QJsonObject{{QStringLiteral("content"), firstSummary}}},
+            {QStringLiteral("finish_reason"), QStringLiteral("stop")}
+        }}}
+    }).toJson(QJsonDocument::Compact) + "\n\ndata: [DONE]\n\n";
+    server.enqueueResponse(completed);
+    FakeHttpResponse malformed;
+    malformed.contentType = "text/event-stream";
+    malformed.body = "data: {not-json}\n\n";
+    server.enqueueResponse(malformed);
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    SummaryWorker worker(&project, &queue);
+    QSignalSpy failed(&queue, &AiTaskQueue::taskFailed);
+    queue.setLlmConnected(true);
+    worker.forceRebuildFileSummary(temp.filePath("large.cpp"), content, 64, 1024);
+    QVERIFY(failed.wait(10000));
+    QVERIFY(TestUtils::waitUntil([&] { return queue.isIdle(); }));
+    QCOMPARE(server.requestCount(), 2);
+    const FileContextData file = project.fileContext(QStringLiteral("large.cpp"));
+    QVERIFY(file.summaryCreated);
+    QCOMPARE(file.aiSummary, firstSummary);
+    QCOMPARE(file.sha256, ProjectManager::computeSha256(content));
+}
+
+void TestSummaryWorker::nextChunkStartsAfterCheckpointIsSaved() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QByteArray content(6000, 'x');
+    QVERIFY(TestUtils::writeFile(temp.filePath("large.cpp"), content));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+
+    enqueueAnswer(server, QStringLiteral("First completed chunk"));
+    FakeHttpResponse delayed;
+    delayed.contentType = "application/x-ndjson";
+    delayed.delayMs = 500;
+    delayed.body = QJsonDocument(QJsonObject{{QStringLiteral("response"), QStringLiteral("Final summary")},
+                                             {QStringLiteral("done_reason"), QStringLiteral("stop")}})
+                       .toJson(QJsonDocument::Compact) + "\n";
+    server.enqueueResponse(delayed);
+    FakeHttpResponse remaining = delayed;
+    remaining.delayMs = 0;
+    server.setDefaultResponse(remaining);
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    SummaryWorker worker(&project, &queue);
+    queue.setLlmConnected(true);
+    worker.forceRebuildFileSummary(temp.filePath("large.cpp"), content, 64, 1024);
+    QVERIFY(TestUtils::waitUntil([&] { return server.requestCount() == 2; }));
+    const FileContextData checkpoint = project.fileContext(QStringLiteral("large.cpp"));
+    QVERIFY(checkpoint.summaryCreated);
+    QVERIFY(checkpoint.isSummaryPending);
+    QCOMPARE(checkpoint.aiSummary, QStringLiteral("First completed chunk"));
+    QCOMPARE(checkpoint.sha256, ProjectManager::computeSha256(content));
+    QVERIFY(TestUtils::waitUntil([&] {
+        return project.fileContext(QStringLiteral("large.cpp")).summaryCreated && queue.isIdle();
+    }));
+    QCOMPARE(project.fileContext(QStringLiteral("large.cpp")).aiSummary, QStringLiteral("Final summary"));
+}
+
+void TestSummaryWorker::automaticQueueStopsAfterSuccessfulSummaries() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QByteArray content(6000, 'x');
+    QVERIFY(TestUtils::writeFile(temp.filePath("large.cpp"), content));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    AiBehaviorConfig behavior = ConfigManager::instance().aiBehavior();
+    behavior.autoSummaryMode = AutoSummaryMode::FilesAndProject;
+    ConfigManager::instance().setAiBehavior(behavior);
+    FakeHttpResponse completed;
+    completed.contentType = "application/x-ndjson";
+    completed.body = QJsonDocument(QJsonObject{{QStringLiteral("response"), QStringLiteral("Completed summary")},
+                                               {QStringLiteral("done_reason"), QStringLiteral("stop")}})
+                         .toJson(QJsonDocument::Compact) + "\n";
+    server.setDefaultResponse(completed);
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    SummaryWorker worker(&project, &queue);
+    queue.setLlmConnected(true);
+    worker.forceRebuildFileSummary(temp.filePath("large.cpp"), content, 64, 1024);
+    QVERIFY(TestUtils::waitUntil([&] {
+        return project.fileContext(QStringLiteral("large.cpp")).summaryCreated &&
+               !project.projectSummary().isEmpty() && queue.isIdle();
+    }, 20000));
+    QVERIFY(!project.isProjectSummaryDirty());
+    const int completedRequests = server.requestCount();
+    QTest::qWait(200);
+    QVERIFY(queue.isIdle());
+    QCOMPARE(server.requestCount(), completedRequests);
 }
 
 void TestSummaryWorker::batchSchedulingAndAutoSummaryFilter() {
