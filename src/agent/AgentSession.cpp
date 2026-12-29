@@ -650,6 +650,8 @@ AgentSession::AgentSession(ProjectManager* projectManager,
                            QObject* parent)
     : QObject(parent), m_projectManager(projectManager), m_taskQueue(taskQueue), m_tools(tools) {
     connect(m_taskQueue, &AiTaskQueue::taskStarted, this, &AgentSession::onTaskStarted);
+    connect(m_taskQueue, &AiTaskQueue::autoReviewStarted, this, &AgentSession::onAutoReviewStarted);
+    connect(m_taskQueue, &AiTaskQueue::autoReviewFailed, this, &AgentSession::onAutoReviewFailed);
     connect(m_taskQueue, &AiTaskQueue::taskCompleted, this, &AgentSession::onTaskCompleted);
     connect(m_taskQueue, &AiTaskQueue::taskFailed, this, &AgentSession::onTaskFailed);
     connect(m_taskQueue, &AiTaskQueue::taskCancelled, this, &AgentSession::onTaskCancelled);
@@ -1512,8 +1514,23 @@ void AgentSession::onTaskStarted(const AiTask& task) {
     if (!task.contextReport.isEmpty()) emit traceAppended(QStringLiteral("Context budget: ") + task.contextReport);
 }
 
+void AgentSession::onAutoReviewStarted(const AiTask& task) {
+    if (task.taskId != m_currentTaskId || !m_running) return;
+    emit traceAppended(QStringLiteral("Step %1: draft JSON action buffered; auto-review in progress.").arg(m_step));
+}
+
+void AgentSession::onAutoReviewFailed(const AiTask& task, const QString& errorText) {
+    if (task.taskId != m_currentTaskId || !m_running) return;
+    emit traceAppended(QStringLiteral("Step %1: auto-review failed; original response kept: %2")
+                           .arg(m_step)
+                           .arg(errorText));
+}
+
 void AgentSession::onTaskCompleted(const AiTask& task, const QString& resultText) {
     if (task.taskId != m_currentTaskId || !m_running) return;
+    if (task.wasAutoReviewed) {
+        emit traceAppended(QStringLiteral("Step %1: auto-review completed; reviewed JSON action accepted.").arg(m_step));
+    }
     m_currentTaskId.clear();
     const QString fullResponse = task.appendToPreviousOutput && !task.previousOutput.isEmpty()
                                      ? task.previousOutput + resultText

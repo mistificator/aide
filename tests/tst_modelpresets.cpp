@@ -77,6 +77,10 @@ void TestModelPresets::thinkingCapabilitiesFollowModel() {
     QVERIFY(ModelPresets::thinkingLevels(qwen.thinking).isEmpty());
     QCOMPARE(ModelPresets::normalizeReasoningEffort(qwen.thinking, QStringLiteral("high")),
              QStringLiteral("true"));
+    QCOMPARE(ModelPresets::normalizeReasoningEffort(qwen.thinking, QStringLiteral("false")),
+             QStringLiteral("false"));
+    QCOMPARE(ModelPresets::normalizeReasoningEffort(qwen.thinking, QStringLiteral("none")),
+             QStringLiteral("false"));
 
     QCOMPARE(ModelPresets::forModel(QStringLiteral("qwen38b")).contextWindow, 131072);
     QVERIFY(ModelPresets::thinkingLevels(ModelPresets::forModel(QStringLiteral("qwen38b")).thinking).isEmpty());
@@ -94,6 +98,8 @@ void TestModelPresets::thinkingCapabilitiesFollowModel() {
              (QStringList{QStringLiteral("low"), QStringLiteral("medium"), QStringLiteral("high")}));
     QCOMPARE(ModelPresets::normalizeReasoningEffort(gptOss.thinking, QStringLiteral("xhigh")),
              QStringLiteral("medium"));
+    QCOMPARE(ModelPresets::normalizeReasoningEffort(gptOss.thinking, QStringLiteral("none")),
+             QStringLiteral("none"));
 
     const QJsonObject detected{
         {QStringLiteral("values"), QJsonArray{false, QStringLiteral("low"), QStringLiteral("xhigh")}},

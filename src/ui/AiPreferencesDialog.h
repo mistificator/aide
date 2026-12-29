@@ -162,6 +162,7 @@ private:
     QComboBox* m_modelCombo = nullptr;
     QComboBox* m_modelPresetCombo = nullptr;
     QComboBox* m_reasoningEffortCombo = nullptr;
+    QLabel* m_reasoningEffortLabel = nullptr;
     QJsonObject m_thinkingCapabilities;
     QPushButton* m_applyModelPresetBtn = nullptr;
     QPushButton* m_fetchBtn = nullptr;

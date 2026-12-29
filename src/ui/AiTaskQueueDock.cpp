@@ -13,6 +13,16 @@
 
 namespace {
 constexpr int kMaxDisplayedQueuedRows = 250;
+
+QString taskStatusText(const AiTask& task) {
+    if (task.isPromptEvaluating) {
+        return task.isReviewing ? QStringLiteral("Review Prompt Eval...") : QStringLiteral("Prompt Eval...");
+    }
+    if (task.isThinking) {
+        return task.isReviewing ? QStringLiteral("Review Thinking...") : QStringLiteral("Thinking...");
+    }
+    return task.isReviewing ? QStringLiteral("Reviewing...") : QStringLiteral("Running...");
+}
 } // namespace
 
 AiTaskQueueDock::AiTaskQueueDock(AiTaskQueue* taskQueue, QWidget* parent)
@@ -149,17 +159,33 @@ QString AiTaskQueueDock::targetTypeToString(const AiTask& task) {
 void AiTaskQueueDock::updateActiveRowWidgets(const AiTask& cur) {
     if (m_table->rowCount() == 0) return;
     if (auto* statusItem = m_table->item(0, 0)) {
-        statusItem->setText(cur.isReviewing ? "Reviewing..." : (cur.isThinking ? "Thinking" : "Running..."));
+        statusItem->setText(taskStatusText(cur));
         statusItem->setForeground(cur.isThinking || cur.isReviewing ? ColorScheme::semanticColor(SemanticColor::Info) : ColorScheme::semanticColor(SemanticColor::Success));
     }
     if (auto* elapsedItem = m_table->item(0, 2)) {
         elapsedItem->setText(formatDurationMs(cur.elapsedMs));
     }
     if (m_activeTaskProgressBar) {
-        int totalTok = cur.generatedTokens + cur.thinkingTokens;
-        if (totalTok == 0) {
-            m_activeTaskProgressBar->setRange(0, 0);
-            m_activeTaskProgressBar->setFormat("Prompt Eval...");
+        const int totalTok = cur.generatedTokens + cur.thinkingTokens;
+        if (cur.isPromptEvaluating) {
+            m_activeTaskProgressBar->setRange(0, 1);
+            m_activeTaskProgressBar->setValue(0);
+            const QString stage = cur.isReviewing ? QStringLiteral("Review prompt") : QStringLiteral("Prompt eval");
+            if (cur.promptTokensPerSec > 0.1) {
+                m_activeTaskProgressBar->setFormat(QString("%1: %2 tok (%3 tok/s)")
+                                                       .arg(stage)
+                                                       .arg(cur.promptTokens)
+                                                       .arg(cur.promptTokensPerSec, 0, 'f', 1));
+            } else {
+                m_activeTaskProgressBar->setFormat(QString("%1: ~%2 tok | %3")
+                                                       .arg(stage)
+                                                       .arg(cur.promptTokens)
+                                                       .arg(formatDurationMs(cur.elapsedMs)));
+            }
+        } else if (totalTok == 0) {
+            m_activeTaskProgressBar->setRange(0, 1);
+            m_activeTaskProgressBar->setValue(0);
+            m_activeTaskProgressBar->setFormat(cur.isReviewing ? QStringLiteral("Reviewing...") : QStringLiteral("Running..."));
         } else {
             int targetMax = qMax(cur.expectedTokens, totalTok + 32);
             if (cur.maxOutputTokens > 0) targetMax = qMin(targetMax, cur.maxOutputTokens);
@@ -168,11 +194,14 @@ void AiTaskQueueDock::updateActiveRowWidgets(const AiTask& cur) {
             m_activeTaskProgressBar->setRange(0, targetMax);
             m_activeTaskProgressBar->setValue(totalTok);
 
-            QString speedStr = cur.tokensPerSec > 0.1
-                                   ? QString(" (%1 tok/s)").arg(cur.tokensPerSec, 0, 'f', 1)
-                                   : QString();
+            const QString speedStr = cur.tokensPerSec > 0.1
+                                         ? QString(" (%1 tok/s)").arg(cur.tokensPerSec, 0, 'f', 1)
+                                         : QString();
             if (cur.isThinking) {
-                m_activeTaskProgressBar->setFormat(QString("Think: %1 tok%2").arg(cur.thinkingTokens).arg(speedStr));
+                const QString stage = cur.isReviewing ? QStringLiteral("Review think") : QStringLiteral("Think");
+                m_activeTaskProgressBar->setFormat(QString("%1: %2 tok%3").arg(stage).arg(cur.thinkingTokens).arg(speedStr));
+            } else if (cur.isReviewing) {
+                m_activeTaskProgressBar->setFormat(QString("Review: %1 tok%2").arg(cur.generatedTokens).arg(speedStr));
             } else {
                 m_activeTaskProgressBar->setFormat(QString("%1 tok%2").arg(cur.generatedTokens).arg(speedStr));
             }
@@ -255,6 +284,7 @@ void AiTaskQueueDock::appendTaskRow(const AiTask& task, const QString& statusTex
 
     if (isRunning) {
         m_activeTaskProgressBar = new QProgressBar(m_table);
+        m_activeTaskProgressBar->setObjectName(QStringLiteral("activeTaskProgressBar"));
         m_activeTaskProgressBar->setTextVisible(true);
         m_activeTaskProgressBar->setStyleSheet(
             "QProgressBar { border: 1px solid palette(mid); border-radius: 3px; background: palette(base); text-align: center; color: palette(text); font-size: 11px; margin: 2px; }"
@@ -304,7 +334,7 @@ void AiTaskQueueDock::refreshQueueView() {
 
     if (running) {
         const AiTask cur = m_taskQueue->currentTask();
-        appendTaskRow(cur, cur.isReviewing ? "Reviewing..." : (cur.isThinking ? "Thinking" : "Running..."), true);
+        appendTaskRow(cur, taskStatusText(cur), true);
         if (!m_liveTickTimer.isActive()) m_liveTickTimer.start();
     } else {
         m_liveTickTimer.stop();

@@ -561,7 +561,12 @@ void ProjectPromptResultDialog::appendStreamChunk(const QString& chunk) {
     }
 }
 
-void ProjectPromptResultDialog::finalizeResponse(const QString& fullMarkdownText) {
+void ProjectPromptResultDialog::showAutoReviewProgress() {
+    if (!m_isStreaming) return;
+    setStatusText(QStringLiteral("AI: Auto-reviewing the buffered draft response..."));
+}
+
+void ProjectPromptResultDialog::finalizeResponse(const QString& fullMarkdownText, bool autoReviewed) {
     m_isStreaming = false;
     m_streamRenderTimer.stop();
 
@@ -588,9 +593,10 @@ void ProjectPromptResultDialog::finalizeResponse(const QString& fullMarkdownText
     updateAgentFollowUpButtonState();
 
     m_statusLabel->setStyleSheet("color: palette(link); font-weight: bold;");
-    setStatusText(QString("Completed: %1 chars | Extracted %2 code block(s)")
-                               .arg(m_markdownText.length())
-                               .arg(m_snippets.size()));
+    setStatusText(QString(autoReviewed ? "Completed after auto-review: %1 chars | Extracted %2 code block(s)"
+                                       : "Completed: %1 chars | Extracted %2 code block(s)")
+                      .arg(m_markdownText.length())
+                      .arg(m_snippets.size()));
 }
 
 void ProjectPromptResultDialog::markFailedOrCancelled(const QString& message) {

@@ -89,6 +89,7 @@ private slots:
     void onEditorAiAction(CodeEditor* editor, AiEditAction action, const QString& selectedText, const QString& customInstruction, const QStringList& selectedSkillNames);
     void onEditorAiContinue(CodeEditor* editor, const QString& followUpInstruction, bool seamlessAppend);
     void onTaskStreamChunk(const AiTask& task, const QString& chunk);
+    void onAutoReviewStarted(const AiTask& task);
     void onTaskCompleted(const AiTask& task, const QString& resultText);
     void onTaskFailed(const AiTask& task, const QString& errorText);
     void onTaskCancelled(const AiTask& task);

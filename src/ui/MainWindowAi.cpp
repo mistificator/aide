@@ -1907,6 +1907,15 @@ void MainWindow::onTaskStreamChunk(const AiTask& task, const QString& chunk) {
     }
 }
 
+void MainWindow::onAutoReviewStarted(const AiTask& task) {
+    if (task.targetType == TaskTargetType::ProjectCustomPrompt) {
+        if (auto win = m_projectPromptWindows.value(task.taskId)) {
+            win->showAutoReviewProgress();
+        }
+    }
+    statusBar()->showMessage(QStringLiteral("Auto-reviewing the buffered draft response..."), 5000);
+}
+
 void MainWindow::onTaskCompleted(const AiTask& task, const QString& resultText) {
     if (task.targetEditor) {
         QVector<AiChatMessage> updatedHistory = task.conversationHistory;
@@ -1921,7 +1930,7 @@ void MainWindow::onTaskCompleted(const AiTask& task, const QString& resultText) 
 
     if (task.targetType == TaskTargetType::ProjectCustomPrompt) {
         if (auto win = m_projectPromptWindows.take(task.taskId)) {
-            win->finalizeResponse(resultText);
+            win->finalizeResponse(resultText, task.wasAutoReviewed);
         }
         return;
     }
@@ -1938,7 +1947,7 @@ void MainWindow::onTaskCompleted(const AiTask& task, const QString& resultText) 
         task.userPrompt,
         this);
     resWin->setWindowTitle(documentMode ? "AI Text Explanation" : "AI Code Explanation");
-    resWin->finalizeResponse(resultText);
+    resWin->finalizeResponse(resultText, task.wasAutoReviewed);
 
     connect(resWin, &ProjectPromptResultDialog::cancelTaskRequested, m_taskQueue, &AiTaskQueue::cancelTaskById);
     connect(resWin, &ProjectPromptResultDialog::continueRequestTriggered, this,

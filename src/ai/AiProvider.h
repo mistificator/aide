@@ -49,7 +49,9 @@ signals:
                          int generatedTokens,
                          int thinkingTokens,
                          qint64 elapsedMs,
-                         double tokensPerSec);
+                         double tokensPerSec,
+                         int promptTokens,
+                         double promptTokensPerSec);
     void requestFinished(const QString& taskId, const QString& fullResponse,
                          bool responseTruncated, const QString& finishReason);
     void requestError(const QString& taskId, const QString& errorMessage);
@@ -88,6 +90,7 @@ private:
     QPointer<QNetworkReply> m_currentReply;
     quint64 m_nextModelsRequestId = 0;
     QTimer m_timeoutTimer;
+    QTimer m_liveProgressTimer;
     int m_activeTimeoutMs = 120000;
     QString m_activeTaskId, m_accumulatedResponse;
     AiBackendType m_activeBackend = AiBackendType::Ollama;
@@ -128,4 +131,5 @@ private:
     int m_apiPromptTokens = 0;
     int m_apiCompletionTokens = 0;
     double m_apiTokensPerSec = 0.0;
+    double m_apiPromptTokensPerSec = 0.0;
 };

@@ -55,11 +55,15 @@ struct AiTask {
     // Метрики выполнения в реальном времени
     bool isThinking = false;
     bool isReviewing = false;
+    bool isPromptEvaluating = false;
+    bool wasAutoReviewed = false;
     int generatedTokens = 0;
     int thinkingTokens = 0;
     int expectedTokens = 512;
+    int promptTokens = 0;
     qint64 elapsedMs = 0;
     double tokensPerSec = 0.0;
+    double promptTokensPerSec = 0.0;
 };
 
 class AiTaskQueue : public QObject {
@@ -98,6 +102,7 @@ signals:
     void taskStreamChunk(const AiTask& task, const QString& chunk);
     void taskProgressChanged(const AiTask& task);
     void taskCompleted(const AiTask& task, const QString& resultText);
+    void autoReviewStarted(const AiTask& task);
     void autoReviewFailed(const AiTask& task, const QString& errorText);
     void taskFailed(const AiTask& task, const QString& errorText);
     void taskCancelled(const AiTask& task);
@@ -107,7 +112,8 @@ signals:
 private slots:
     void processNext();
     void onProviderChunk(const QString& taskId, const QString& chunk);
-    void onProviderProgress(const QString& taskId, int outputChunks, int thinkingChunks, qint64 elapsedMs, double tokPerSec);
+    void onProviderProgress(const QString& taskId, int outputChunks, int thinkingChunks, qint64 elapsedMs,
+                            double tokPerSec, int promptTokens, double promptTokensPerSec);
     void onProviderThinkingState(const QString& taskId, bool isThinking);
     void onProviderTimedOut(const QString& taskId);
     void onProviderFinished(const QString& taskId, const QString& fullText,
@@ -124,7 +130,8 @@ private:
     bool shouldAutoReview(const AiTask& task) const;
     void startAutoReview();
     void finishWithOriginalAfterReviewError(const QString& error);
-    void finishCurrentTask(const QString& fullText, bool responseTruncated, const QString& finishReason);
+    void finishCurrentTask(const QString& fullText, bool responseTruncated, const QString& finishReason,
+                           bool autoReviewed = false);
 
     enum class ReviewStage {
         Disabled,

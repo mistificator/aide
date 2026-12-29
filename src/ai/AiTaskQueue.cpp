@@ -141,7 +141,8 @@ bool AiTaskQueue::shouldAutoReview(const AiTask& task) const {
     }
     return task.targetType == TaskTargetType::ModifyEditorCode ||
            task.targetType == TaskTargetType::ExplainToDialog ||
-           task.targetType == TaskTargetType::ProjectCustomPrompt;
+           task.targetType == TaskTargetType::ProjectCustomPrompt ||
+           task.targetType == TaskTargetType::AgentStep;
 }
 
 bool AiTaskQueue::hasPendingOrActiveTask(TaskTargetType targetType, const QString& filePath) const {
@@ -476,6 +477,8 @@ void AiTaskQueue::processNext() {
     m_isProcessing = true;
     m_currentTask.isThinking = false;
     m_currentTask.isReviewing = false;
+    m_currentTask.isPromptEvaluating = true;
+    m_currentTask.wasAutoReviewed = false;
     m_reviewStage = shouldAutoReview(m_currentTask) ? ReviewStage::InitialResponse : ReviewStage::Disabled;
     m_reviewRawResponse.clear();
     m_reviewRawTruncated = false;
@@ -558,7 +561,7 @@ void AiTaskQueue::processNext() {
     m_provider->sendRequest(m_currentTask.taskId,
                             m_currentTask.systemPrompt,
                             m_currentTask.userPrompt,
-                            m_currentTask.stream && m_reviewStage == ReviewStage::Disabled,
+                            m_currentTask.stream,
                             m_activeAiConfig,
                             m_currentTask.maxOutputTokens,
                             m_currentTask.conversationHistory,
@@ -577,18 +580,24 @@ void AiTaskQueue::onProviderProgress(const QString& taskId,
                                      int outputChunks,
                                      int thinkingChunks,
                                      qint64 elapsedMs,
-                                     double tokPerSec) {
+                                     double tokPerSec,
+                                     int promptTokens,
+                                     double promptTokensPerSec) {
     if (!m_isProcessing || m_currentTask.taskId != taskId) return;
     m_currentTask.generatedTokens = outputChunks;
     m_currentTask.thinkingTokens = thinkingChunks;
     m_currentTask.elapsedMs = elapsedMs;
     m_currentTask.tokensPerSec = tokPerSec;
+    m_currentTask.promptTokens = promptTokens;
+    m_currentTask.promptTokensPerSec = promptTokensPerSec;
+    m_currentTask.isPromptEvaluating = outputChunks == 0 && thinkingChunks == 0;
     emit taskProgressChanged(m_currentTask);
 }
 
 void AiTaskQueue::onProviderThinkingState(const QString& taskId, bool isThinking) {
     if (!m_isProcessing || m_currentTask.taskId != taskId) return;
     m_currentTask.isThinking = isThinking;
+    if (isThinking) m_currentTask.isPromptEvaluating = false;
     emit taskProgressChanged(m_currentTask);
 }
 
@@ -610,16 +619,27 @@ void AiTaskQueue::onProviderFinished(const QString& taskId, const QString& fullT
         finishWithOriginalAfterReviewError(QStringLiteral("Auto-review returned an empty response."));
         return;
     }
-    finishCurrentTask(fullText, responseTruncated, finishReason);
+    finishCurrentTask(fullText, responseTruncated, finishReason,
+                      m_reviewStage == ReviewStage::ReviewResponse);
 }
 
 void AiTaskQueue::startAutoReview() {
     m_reviewStage = ReviewStage::ReviewResponse;
     m_currentTask.isReviewing = true;
+    m_currentTask.isPromptEvaluating = true;
+    m_currentTask.isThinking = false;
+    m_currentTask.generatedTokens = 0;
+    m_currentTask.thinkingTokens = 0;
+    m_currentTask.expectedTokens = 64;
+    m_currentTask.promptTokens = 0;
+    m_currentTask.elapsedMs = 0;
+    m_currentTask.tokensPerSec = 0.0;
+    m_currentTask.promptTokensPerSec = 0.0;
     if (m_currentTask.targetEditor) {
         m_currentTask.targetEditor->setAiBusy(true, QStringLiteral("Reviewing..."));
     }
     emit taskProgressChanged(m_currentTask);
+    emit autoReviewStarted(m_currentTask);
 
     QString reviewSystemPrompt = m_currentTask.systemPrompt;
     if (!reviewSystemPrompt.trimmed().isEmpty()) reviewSystemPrompt += QStringLiteral("\n\n");
@@ -629,6 +649,11 @@ void AiTaskQueue::startAutoReview() {
         "Correct genuine issues while preserving correct content and the required output format. "
         "If the draft is already correct, reproduce it exactly. Do not invent missing information. "
         "Return only the complete final response without review notes or commentary.");
+    if (m_currentTask.targetType == TaskTargetType::AgentStep) {
+        reviewSystemPrompt += QStringLiteral(
+            " The response is an agent protocol action: return exactly one valid JSON action that follows the schemas above. "
+            "Check the action, arguments and patch carefully before it is parsed or executed.");
+    }
     const QString reviewUserPrompt = QStringLiteral(
         "ORIGINAL USER REQUEST:\n%1\n\nDRAFT RESPONSE TO REVIEW:\n%2")
         .arg(m_currentTask.userPrompt, m_reviewRawResponse);
@@ -650,10 +675,12 @@ void AiTaskQueue::startAutoReview() {
     }
 
     AiRequestOptions options;
+    options.expectJsonObject = m_currentTask.expectJsonObject;
+    m_currentTask.expectedTokens = qMax(64, rawTokens);
     m_provider->sendRequest(m_currentTask.taskId,
                             prepared.systemPrompt,
                             prepared.userPrompt,
-                            false,
+                            m_currentTask.stream,
                             m_activeAiConfig,
                             prepared.maxOutputTokens,
                             prepared.history,
@@ -670,9 +697,12 @@ void AiTaskQueue::finishWithOriginalAfterReviewError(const QString& error) {
 
 void AiTaskQueue::finishCurrentTask(const QString& fullText,
                                     bool responseTruncated,
-                                    const QString& finishReason) {
+                                    const QString& finishReason,
+                                    bool autoReviewed) {
     AiTask finished = m_currentTask;
     finished.isReviewing = false;
+    finished.isPromptEvaluating = false;
+    finished.wasAutoReviewed = autoReviewed;
     finished.responseTruncated = responseTruncated;
     finished.finishReason = finishReason;
     m_isProcessing = false;

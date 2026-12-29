@@ -67,7 +67,8 @@ public:
 
     void beginFollowUpStream(const QString& newTaskId, const QString& displayFollowUp, bool seamlessAppend);
     void appendStreamChunk(const QString& chunk);
-    void finalizeResponse(const QString& fullMarkdownText);
+    void showAutoReviewProgress();
+    void finalizeResponse(const QString& fullMarkdownText, bool autoReviewed = false);
     void markFailedOrCancelled(const QString& message);
 
 signals:

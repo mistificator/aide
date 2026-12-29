@@ -224,8 +224,12 @@ QStringList ModelPresets::thinkingLevels(const QJsonObject& capabilities) {
 
 QString ModelPresets::normalizeReasoningEffort(const QJsonObject& capabilities, const QString& requested) {
     const QStringList levels = thinkingLevels(capabilities);
+    const QString clean = requested.trimmed();
+    const bool requestsNoThink = clean.compare(QStringLiteral("none"), Qt::CaseInsensitive) == 0 ||
+                                 clean.compare(QStringLiteral("false"), Qt::CaseInsensitive) == 0 ||
+                                 clean.compare(QStringLiteral("disabled"), Qt::CaseInsensitive) == 0;
     if (!levels.isEmpty()) {
-        const QString clean = requested.trimmed();
+        if (requestsNoThink) return QStringLiteral("none");
         for (const QString& level : levels) {
             if (level.compare(clean, Qt::CaseInsensitive) == 0) return level;
         }
@@ -237,9 +241,25 @@ QString ModelPresets::normalizeReasoningEffort(const QJsonObject& capabilities, 
         return highIndex >= 0 ? levels[highIndex] : levels.first();
     }
 
+    bool supportsEnabled = false;
+    bool supportsDisabled = false;
     for (const auto& value : capabilities.value(QStringLiteral("values")).toArray()) {
-        if (value.isBool() && value.toBool()) return QStringLiteral("true");
+        if (!value.isBool()) continue;
+        supportsEnabled = supportsEnabled || value.toBool();
+        supportsDisabled = supportsDisabled || !value.toBool();
     }
+    if (requestsNoThink && supportsDisabled) return QStringLiteral("false");
+    if (clean.compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0 ||
+        clean.compare(QStringLiteral("enabled"), Qt::CaseInsensitive) == 0) {
+        if (supportsEnabled) return QStringLiteral("true");
+    }
+    const QJsonValue defaultValue = capabilities.value(QStringLiteral("default"));
+    if (defaultValue.isBool()) {
+        if (defaultValue.toBool() && supportsEnabled) return QStringLiteral("true");
+        if (!defaultValue.toBool() && supportsDisabled) return QStringLiteral("false");
+    }
+    if (supportsEnabled) return QStringLiteral("true");
+    if (supportsDisabled) return QStringLiteral("false");
     return QStringLiteral("default");
 }
 

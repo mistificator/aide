@@ -1,10 +1,13 @@
 #include <QtTest>
 #include <QJsonDocument>
+#include <QPointer>
+#include <QProgressBar>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include "ai/AiProvider.h"
 #include "ai/AiTaskQueue.h"
 #include "core/PathUtils.h"
+#include "ui/AiTaskQueueDock.h"
 #include "fakellmserver.h"
 #include "testutils.h"
 
@@ -18,8 +21,10 @@ private slots:
     void backgroundCoalescingAndBatchCancellation();
     void priorityAndRealProviderIntegration();
     void autoReviewBuffersEditorResultUntilReviewCompletes();
+    void autoReviewBuffersAgentActionUntilReviewCompletes();
     void autoReviewFailureFallsBackToOriginal();
-    void autoReviewSkipsInternalAndContinuationTasks();
+    void autoReviewSkipsContinuationAndBackgroundTasks();
+    void queueDockShowsPromptThinkingRunningAndReviewSpeed();
     void contextFailureDoesNotBlockNextTask();
     void activeCancellationContinuesQueue();
     void editorTaskLifecycle();
@@ -178,8 +183,12 @@ void TestAiTaskQueue::autoReviewBuffersEditorResultUntilReviewCompletes() {
     configureServer(server);
     server.enqueueJson({{QStringLiteral("response"), QStringLiteral("int raw = 1;\n")}});
     FakeHttpResponse reviewed;
-    reviewed.delayMs = 100;
-    reviewed.body = R"({"response":"int reviewed = 2;\n"})";
+    reviewed.chunkIntervalMs = 80;
+    reviewed.chunks = {
+        "{\"response\":\"int reviewed\"}\n",
+        "{\"response\":\" = 2;\\n\"}\n",
+        "{\"response\":\"\",\"done\":true,\"done_reason\":\"stop\"}\n"
+    };
     server.enqueueResponse(reviewed);
 
     AiProvider provider;
@@ -187,6 +196,8 @@ void TestAiTaskQueue::autoReviewBuffersEditorResultUntilReviewCompletes() {
     CodeEditor editor;
     editor.setPlainText(QStringLiteral("int original = 0;\n"));
     QSignalSpy streamed(&queue, &AiTaskQueue::taskStreamChunk);
+    QSignalSpy reviewStarted(&queue, &AiTaskQueue::autoReviewStarted);
+    QSignalSpy progress(&queue, &AiTaskQueue::taskProgressChanged);
     QSignalSpy completed(&queue, &AiTaskQueue::taskCompleted);
     QSignalSpy failed(&queue, &AiTaskQueue::taskFailed);
     AiTask editTask = task(QStringLiteral("auto-review"));
@@ -204,20 +215,73 @@ void TestAiTaskQueue::autoReviewBuffersEditorResultUntilReviewCompletes() {
     QCOMPARE(streamed.size(), 0);
     QCOMPARE(editor.toPlainText(), QStringLiteral("int original = 0;\n"));
     QJsonObject firstRequest = QJsonDocument::fromJson(server.requests().at(0).body).object();
-    QVERIFY(!firstRequest.value(QStringLiteral("stream")).toBool());
+    QVERIFY(firstRequest.value(QStringLiteral("stream")).toBool());
 
     QVERIFY(TestUtils::waitUntil([&] { return completed.size() == 1 && queue.isIdle(); }));
     QCOMPARE(failed.size(), 0);
     QCOMPARE(streamed.size(), 0);
     QCOMPARE(completed.first().at(1).toString(), QStringLiteral("int reviewed = 2;"));
-    QCOMPARE(editor.toPlainText(), QStringLiteral("int reviewed = 2;"));
+    QVERIFY(completed.first().at(0).value<AiTask>().wasAutoReviewed);
+    QCOMPARE(reviewStarted.size(), 1);
+    const AiTask reviewStartTask = reviewStarted.first().at(0).value<AiTask>();
+    QVERIFY(reviewStartTask.isPromptEvaluating);
+    QCOMPARE(reviewStartTask.generatedTokens, 0);
+    QCOMPARE(reviewStartTask.thinkingTokens, 0);
+    QCOMPARE(editor.toPlainText(), QStringLiteral("int reviewed = 2;\n"));
     QCOMPARE(server.requestCount(), 2);
+    bool sawReviewSpeed = false;
+    for (const auto& sample : progress) {
+        const AiTask current = sample.at(0).value<AiTask>();
+        if (current.isReviewing && !current.isPromptEvaluating &&
+            current.generatedTokens > 0 && current.tokensPerSec > 0.0) {
+            sawReviewSpeed = true;
+            break;
+        }
+    }
+    QVERIFY(sawReviewSpeed);
     const QJsonObject reviewRequest = QJsonDocument::fromJson(server.lastRequest().body).object();
-    QVERIFY(!reviewRequest.value(QStringLiteral("stream")).toBool());
+    QVERIFY(reviewRequest.value(QStringLiteral("stream")).toBool());
     QVERIFY(reviewRequest.value(QStringLiteral("system")).toString().contains(QStringLiteral("AUTO-REVIEW")));
     const QString reviewPrompt = reviewRequest.value(QStringLiteral("prompt")).toString();
     QVERIFY(reviewPrompt.contains(QStringLiteral("Prompt for auto-review")));
     QVERIFY(reviewPrompt.contains(QStringLiteral("int raw = 1;")));
+}
+
+void TestAiTaskQueue::autoReviewBuffersAgentActionUntilReviewCompletes() {
+    auto& config = ConfigManager::instance();
+    const AiBehaviorConfig originalBehavior = config.aiBehavior();
+    const auto restoreBehavior = qScopeGuard([&config, originalBehavior] { config.setAiBehavior(originalBehavior); });
+    AiBehaviorConfig behavior = originalBehavior;
+    behavior.autoReviewResponses = true;
+    config.setAiBehavior(behavior);
+
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configureServer(server);
+    server.enqueueJson({{QStringLiteral("response"), QStringLiteral(R"({"action":"final","answer":"raw"})")}});
+    FakeHttpResponse reviewed;
+    reviewed.delayMs = 100;
+    reviewed.body = R"({"response":"{\"action\":\"final\",\"answer\":\"reviewed\"}"})";
+    server.enqueueResponse(reviewed);
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    QSignalSpy reviewStarted(&queue, &AiTaskQueue::autoReviewStarted);
+    QSignalSpy completed(&queue, &AiTaskQueue::taskCompleted);
+    AiTask agentTask = task(QStringLiteral("agent-review"));
+    agentTask.expectJsonObject = true;
+    queue.enqueueTask(agentTask);
+    queue.setLlmConnected(true);
+
+    QVERIFY(TestUtils::waitUntil([&] { return reviewStarted.size() == 1 && queue.currentTask().isReviewing; }));
+    QCOMPARE(completed.size(), 0);
+    QVERIFY(TestUtils::waitUntil([&] { return completed.size() == 1 && queue.isIdle(); }));
+    QCOMPARE(completed.first().at(1).toString(), QStringLiteral(R"({"action":"final","answer":"reviewed"})"));
+    QVERIFY(completed.first().at(0).value<AiTask>().wasAutoReviewed);
+    QCOMPARE(server.requestCount(), 2);
+    const QJsonObject reviewRequest = QJsonDocument::fromJson(server.lastRequest().body).object();
+    QCOMPARE(reviewRequest.value(QStringLiteral("format")).toString(), QStringLiteral("json"));
+    QVERIFY(reviewRequest.value(QStringLiteral("system")).toString().contains(QStringLiteral("agent protocol action")));
 }
 
 void TestAiTaskQueue::autoReviewFailureFallsBackToOriginal() {
@@ -250,6 +314,7 @@ void TestAiTaskQueue::autoReviewFailureFallsBackToOriginal() {
     queue.setLlmConnected(true);
     QVERIFY(TestUtils::waitUntil([&] { return completed.size() == 1 && queue.isIdle(); }));
     QCOMPARE(completed.first().at(1).toString(), QStringLiteral("original draft"));
+    QVERIFY(!completed.first().at(0).value<AiTask>().wasAutoReviewed);
     QCOMPARE(reviewFailed.size(), 1);
     QCOMPARE(taskFailed.size(), 0);
 
@@ -264,7 +329,7 @@ void TestAiTaskQueue::autoReviewFailureFallsBackToOriginal() {
     QCOMPARE(server.requestCount(), 4);
 }
 
-void TestAiTaskQueue::autoReviewSkipsInternalAndContinuationTasks() {
+void TestAiTaskQueue::autoReviewSkipsContinuationAndBackgroundTasks() {
     auto& config = ConfigManager::instance();
     const AiBehaviorConfig originalBehavior = config.aiBehavior();
     const auto restoreBehavior = qScopeGuard([&config, originalBehavior] { config.setAiBehavior(originalBehavior); });
@@ -275,7 +340,7 @@ void TestAiTaskQueue::autoReviewSkipsInternalAndContinuationTasks() {
     FakeLlmServer server;
     QVERIFY(server.start());
     configureServer(server);
-    for (const char* answer : {"agent", "continuation", "summary"}) {
+    for (const char* answer : {"continuation", "summary"}) {
         server.enqueueJson({{QStringLiteral("response"), QString::fromLatin1(answer)}});
     }
     AiProvider provider;
@@ -284,15 +349,86 @@ void TestAiTaskQueue::autoReviewSkipsInternalAndContinuationTasks() {
     AiTask continuation = task(QStringLiteral("continuation"));
     continuation.targetType = TaskTargetType::ProjectCustomPrompt;
     continuation.isContinuation = true;
-    queue.enqueueTask(task(QStringLiteral("agent")));
     queue.enqueueTask(continuation);
     queue.enqueueTask(task(QStringLiteral("summary"), TaskPriority::Low_BackgroundSummary));
     queue.setLlmConnected(true);
-    QVERIFY(TestUtils::waitUntil([&] { return completed.size() == 3 && queue.isIdle(); }));
-    QCOMPARE(server.requestCount(), 3);
+    QVERIFY(TestUtils::waitUntil([&] { return completed.size() == 2 && queue.isIdle(); }));
+    QCOMPARE(server.requestCount(), 2);
     for (int i = 0; i < completed.size(); ++i) {
         QVERIFY(!completed.at(i).at(0).value<AiTask>().isReviewing);
+        QVERIFY(!completed.at(i).at(0).value<AiTask>().wasAutoReviewed);
     }
+}
+
+void TestAiTaskQueue::queueDockShowsPromptThinkingRunningAndReviewSpeed() {
+    auto& config = ConfigManager::instance();
+    const AiBehaviorConfig originalBehavior = config.aiBehavior();
+    const auto restoreBehavior = qScopeGuard([&config, originalBehavior] { config.setAiBehavior(originalBehavior); });
+    AiBehaviorConfig behavior = originalBehavior;
+    behavior.autoReviewResponses = true;
+    config.setAiBehavior(behavior);
+
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configureServer(server);
+    FakeHttpResponse initial;
+    initial.delayMs = 1000;
+    initial.chunkIntervalMs = 300;
+    initial.chunks = {
+        "{\"thinking\":\"consider\"}\n",
+        "{\"thinking\":\" more\"}\n",
+        "{\"response\":\"draft\"}\n",
+        "{\"response\":\"\",\"done\":true,\"done_reason\":\"stop\"}\n"
+    };
+    server.enqueueResponse(initial);
+    FakeHttpResponse reviewed;
+    reviewed.chunkIntervalMs = 300;
+    reviewed.chunks = {
+        "{\"response\":\"review\"}\n",
+        "{\"response\":\"ed\"}\n",
+        "{\"response\":\"\",\"done\":true,\"done_reason\":\"stop\"}\n"
+    };
+    server.enqueueResponse(reviewed);
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    AiTaskQueueDock dock(&queue);
+    dock.show();
+    QSignalSpy completed(&queue, &AiTaskQueue::taskCompleted);
+    AiTask promptTask = task(QStringLiteral("queue-progress"));
+    promptTask.targetType = TaskTargetType::ProjectCustomPrompt;
+    promptTask.stream = true;
+    queue.enqueueTask(promptTask);
+    queue.setLlmConnected(true);
+
+    QPointer<QProgressBar> progress;
+    QVERIFY(TestUtils::waitUntil([&] {
+        if (!progress) progress = dock.findChild<QProgressBar*>(QStringLiteral("activeTaskProgressBar"));
+        return progress && queue.currentTask().isPromptEvaluating &&
+               progress->format().contains(QStringLiteral("Prompt eval:"));
+    }));
+    QVERIFY(queue.currentTask().promptTokens > 0);
+
+    QVERIFY(TestUtils::waitUntil([&] {
+        const AiTask current = queue.currentTask();
+        return progress && current.isThinking && progress->format().startsWith(QStringLiteral("Think:")) &&
+               progress->format().contains(QStringLiteral("tok/s"));
+    }));
+    QVERIFY(TestUtils::waitUntil([&] {
+        const AiTask current = queue.currentTask();
+        return progress && !current.isReviewing && !current.isThinking && current.generatedTokens > 0 &&
+               progress->format().contains(QStringLiteral("tok/s"));
+    }));
+    QVERIFY(TestUtils::waitUntil([&] {
+        const AiTask current = queue.currentTask();
+        return progress && current.isReviewing && current.generatedTokens > 0 &&
+               progress->format().startsWith(QStringLiteral("Review:")) &&
+               progress->format().contains(QStringLiteral("tok/s"));
+    }));
+    QVERIFY(TestUtils::waitUntil([&] { return completed.size() == 1 && queue.isIdle(); }));
+    QCOMPARE(completed.first().at(1).toString(), QStringLiteral("reviewed"));
+    QVERIFY(completed.first().at(0).value<AiTask>().wasAutoReviewed);
+    QCOMPARE(server.requestCount(), 2);
 }
 
 void TestAiTaskQueue::contextFailureDoesNotBlockNextTask() {

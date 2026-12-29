@@ -61,6 +61,13 @@ bool startsWithJsonOrFence(const QString& text) {
            text.mid(i, 3) == QStringLiteral("```");
 }
 
+bool reasoningEffortDisablesThinking(const QString& effort) {
+    const QString clean = effort.trimmed();
+    return clean.compare(QStringLiteral("none"), Qt::CaseInsensitive) == 0 ||
+           clean.compare(QStringLiteral("false"), Qt::CaseInsensitive) == 0 ||
+           clean.compare(QStringLiteral("disabled"), Qt::CaseInsensitive) == 0;
+}
+
 QString applyNoThinkDirective(const QString& systemPrompt, bool enabled) {
     if (!enabled) return systemPrompt;
     static const QRegularExpression noThinkRx(
@@ -117,6 +124,8 @@ void applyOpenAiThinking(QJsonObject& payload,
 AiProvider::AiProvider(QObject* parent) : QObject(parent) {
     m_timeoutTimer.setSingleShot(true);
     connect(&m_timeoutTimer, &QTimer::timeout, this, &AiProvider::onTimeoutTriggered);
+    m_liveProgressTimer.setInterval(200);
+    connect(&m_liveProgressTimer, &QTimer::timeout, this, &AiProvider::emitLiveProgress);
 }
 
 QString AiProvider::buildOpenAiEndpoint(QString base, const QString& subPathAfterV1) {
@@ -129,6 +138,7 @@ QString AiProvider::buildOpenAiEndpoint(QString base, const QString& subPathAfte
 
 void AiProvider::cleanupActiveReply() {
     m_timeoutTimer.stop();
+    m_liveProgressTimer.stop();
     if (m_currentReply) {
         m_currentReply->disconnect(this);
         if (m_currentReply->isRunning()) {
@@ -170,7 +180,9 @@ void AiProvider::emitLiveProgress() {
                            ? m_apiTokensPerSec
                            : ((genWindowMs > 50 && totalGenTok > 0) ? (totalGenTok * 1000.0 / genWindowMs) : 0.0);
 
-    emit progressUpdated(m_activeTaskId, m_outputChunks, m_thinkingChunks, elapsedMs, tokPerSec);
+    const int promptTokens = m_apiPromptTokens > 0 ? m_apiPromptTokens : m_estimatedPromptTokens;
+    emit progressUpdated(m_activeTaskId, m_outputChunks, m_thinkingChunks, elapsedMs, tokPerSec,
+                         promptTokens, m_apiPromptTokensPerSec);
 }
 
 void AiProvider::extractApiUsageAndTimings(const QJsonObject& obj) {
@@ -180,6 +192,12 @@ void AiProvider::extractApiUsageAndTimings(const QJsonObject& obj) {
     }
     if (obj.contains("eval_count")) {
         m_apiCompletionTokens = obj["eval_count"].toInt(m_apiCompletionTokens);
+    }
+    if (obj.contains("prompt_eval_duration") && m_apiPromptTokens > 0) {
+        const qint64 promptEvalNs = obj["prompt_eval_duration"].toVariant().toLongLong();
+        if (promptEvalNs > 0) {
+            m_apiPromptTokensPerSec = (m_apiPromptTokens * 1e9) / static_cast<double>(promptEvalNs);
+        }
     }
     if (obj.contains("eval_duration")) {
         qint64 evalNs = obj["eval_duration"].toVariant().toLongLong();
@@ -200,6 +218,7 @@ void AiProvider::extractApiUsageAndTimings(const QJsonObject& obj) {
         auto t = obj["timings"].toObject();
         if (t.contains("prompt_n")) m_apiPromptTokens = t["prompt_n"].toInt(m_apiPromptTokens);
         if (t.contains("predicted_n")) m_apiCompletionTokens = t["predicted_n"].toInt(m_apiCompletionTokens);
+        if (t.contains("prompt_per_second")) m_apiPromptTokensPerSec = t["prompt_per_second"].toDouble(m_apiPromptTokensPerSec);
         if (t.contains("predicted_per_second")) m_apiTokensPerSec = t["predicted_per_second"].toDouble(m_apiTokensPerSec);
     }
 }
@@ -717,7 +736,8 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
                                      ? m_activeOptions.temperatureOverride
                                      : m_activeCfg.temperature;
 
-    const bool forceNoThink = ConfigManager::instance().aiBehavior().forceNoThinkInSystemPrompt;
+    const bool forceNoThink = ConfigManager::instance().aiBehavior().forceNoThinkInSystemPrompt ||
+                              reasoningEffortDisablesThinking(m_activeCfg.reasoningEffort);
     const QString effectiveSystemPrompt = applyNoThinkDirective(m_activeSystemPrompt, forceNoThink);
 
     qint64 promptBytes = effectiveSystemPrompt.toUtf8().size() + m_activeUserPrompt.toUtf8().size();
@@ -735,6 +755,7 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
     m_apiPromptTokens = 0;
     m_apiCompletionTokens = 0;
     m_apiTokensPerSec = 0.0;
+    m_apiPromptTokensPerSec = 0.0;
     m_requestTimer.start();
 
     QString base = m_activeCfg.endpointUrl.trimmed();
@@ -864,7 +885,9 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
                       .arg(effectiveTemp, 0, 'f', 2),
                   QString::fromUtf8(jsonBytes));
 
+    emitLiveProgress();
     m_currentReply = m_netManager.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    m_liveProgressTimer.start();
     connect(m_currentReply, &QNetworkReply::readyRead, this, &AiProvider::onReadyRead);
     connect(m_currentReply, &QNetworkReply::finished, this, &AiProvider::onReplyFinished);
     m_timeoutTimer.start(m_activeTimeoutMs);
@@ -1015,6 +1038,7 @@ QString AiProvider::extractNonStreamText(AiBackendType backend,
 
 void AiProvider::onReplyFinished() {
     m_timeoutTimer.stop();
+    m_liveProgressTimer.stop();
     if (!m_currentReply) return;
 
     QNetworkReply* reply = m_currentReply;
@@ -1140,6 +1164,7 @@ void AiProvider::onReplyFinished() {
         m_finishReason = QStringLiteral("thinking_length");
     }
 
+    emitLiveProgress();
     emit debugLog("STATS", formatRequestStatsSummary("completed"), formatRequestStatsDetails());
 
     const QString resultText = m_accumulatedResponse;

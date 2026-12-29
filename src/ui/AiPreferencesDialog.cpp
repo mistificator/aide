@@ -1000,9 +1000,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
 
     m_reasoningEffortCombo = new QComboBox(connPage);
     m_reasoningEffortCombo->setObjectName(QStringLiteral("reasoningEffortCombo"));
-    m_reasoningEffortCombo->setToolTip(
-        "Reasoning effort for the selected model. Ollama values are detected through /api/show; otherwise model preset defaults are used. "
-        "The global No Think option overrides this selection.");
+    m_reasoningEffortLabel = new QLabel(QStringLiteral("Thinking:"), connPage);
 
     m_statusLabel = new QLabel(connPage);
     m_statusLabel->setWordWrap(true);
@@ -1052,7 +1050,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     form->addRow("API Key:", m_apiKeyEdit);
     form->addRow("Model Name:", modelRow);
     form->addRow("Model Preset:", presetRow);
-    form->addRow("Reasoning Effort:", m_reasoningEffortCombo);
+    form->addRow(m_reasoningEffortLabel, m_reasoningEffortCombo);
     form->addRow("", m_statusLabel);
     form->addRow("Temperature:", m_tempSpin);
     form->addRow("Top-P:", m_topPSpin);
@@ -1192,9 +1190,9 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     m_autoReviewCheck = new QCheckBox("Auto-review responses before showing or applying them", promptGroup);
     m_autoReviewCheck->setObjectName(QStringLiteral("autoReviewCheckBox"));
     m_autoReviewCheck->setToolTip(
-        "Buffers each direct user response, then sends it back to the same model with the original request for one review pass. "
-        "Streaming is deferred until review completes. Agent protocol steps, continuations, and background summaries are excluded. "
-        "If review fails or returns an empty response, the original response is used.");
+        "Buffers each direct user response or agent JSON action, then sends it back to the same model with the original request for one review pass. "
+        "The draft is hidden until review completes; agent actions are reviewed before parsing or executing tools. "
+        "Continuations and background summaries are excluded. If review fails or returns an empty response, the original response is used.");
     m_autoReviewCheck->setChecked(behCfg.autoReviewResponses);
     promptLay->addWidget(m_useDocSummaryCheck);
     promptLay->addWidget(m_useProjSummaryCheck);
@@ -1357,7 +1355,8 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     connect(m_modelCombo, &QComboBox::currentTextChanged, this, &AiPreferencesDialog::onModelNameChanged);
     connect(m_forceNoThinkCheck, &QCheckBox::toggled, this, [this](bool checked) {
         m_reasoningEffortCombo->setEnabled(
-            !checked && m_reasoningEffortCombo->currentData().toString() != QStringLiteral("default"));
+            !checked && m_reasoningEffortCombo->count() > 1 &&
+            m_reasoningEffortCombo->currentData().toString() != QStringLiteral("default"));
     });
     connect(m_ctxWindowSpin, &QSpinBox::valueChanged, this, [this](int) {
         if (m_updatingProfileUi) return;
@@ -1589,12 +1588,33 @@ void AiPreferencesDialog::updateReasoningEffortOptions(const QString& modelName,
         m_reasoningEffortCombo->addItem(label, level);
     }
 
-    if (levels.isEmpty()) {
-        bool supportsThinking = false;
-        for (const auto& value : m_thinkingCapabilities.value(QStringLiteral("values")).toArray()) {
-            if (value.isBool() && value.toBool()) supportsThinking = true;
+    bool supportsEnabled = false;
+    bool supportsDisabled = false;
+    for (const auto& value : m_thinkingCapabilities.value(QStringLiteral("values")).toArray()) {
+        if (!value.isBool()) continue;
+        supportsEnabled = supportsEnabled || value.toBool();
+        supportsDisabled = supportsDisabled || !value.toBool();
+    }
+
+    if (!levels.isEmpty()) {
+        if (m_reasoningEffortCombo->findData(QStringLiteral("none")) < 0) {
+            m_reasoningEffortCombo->addItem(QStringLiteral("None (no thinking)"), QStringLiteral("none"));
         }
-        if (supportsThinking) m_reasoningEffortCombo->addItem(QStringLiteral("Enabled"), QStringLiteral("true"));
+        m_reasoningEffortLabel->setText(QStringLiteral("Reasoning Effort:"));
+        m_reasoningEffortCombo->setToolTip(
+            QStringLiteral("Select the reasoning level saved for this model profile. None sends false when the model accepts boolean thinking, otherwise 'none'. "
+                           "The global No Think option overrides this selection for every request."));
+    } else if (supportsEnabled || supportsDisabled) {
+        if (supportsEnabled) m_reasoningEffortCombo->addItem(QStringLiteral("Enabled"), QStringLiteral("true"));
+        if (supportsDisabled) m_reasoningEffortCombo->addItem(QStringLiteral("Disabled (no thinking)"), QStringLiteral("false"));
+        m_reasoningEffortLabel->setText(QStringLiteral("Thinking:"));
+        m_reasoningEffortCombo->setToolTip(
+            QStringLiteral("This model has a boolean thinking control: Enabled sends true and Disabled sends false. "
+                           "Named effort levels are unavailable for this model. The global No Think option forces false."));
+    } else {
+        m_reasoningEffortLabel->setText(QStringLiteral("Thinking:"));
+        m_reasoningEffortCombo->setToolTip(
+            QStringLiteral("No thinking capabilities are known for this model. Fetch models to refresh Ollama metadata or select a model preset."));
     }
 
     if (m_reasoningEffortCombo->count() == 0) {
@@ -1603,7 +1623,7 @@ void AiPreferencesDialog::updateReasoningEffortOptions(const QString& modelName,
     const int selectedIndex = m_reasoningEffortCombo->findData(normalized);
     m_reasoningEffortCombo->setCurrentIndex(qMax(0, selectedIndex));
     m_reasoningEffortCombo->setEnabled(
-        normalized != QStringLiteral("default") &&
+        m_reasoningEffortCombo->count() > 1 && normalized != QStringLiteral("default") &&
         (!m_forceNoThinkCheck || !m_forceNoThinkCheck->isChecked()));
 }
 

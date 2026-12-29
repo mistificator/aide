@@ -22,6 +22,7 @@ private slots:
     void openAiThinkingPayload_data();
     void openAiThinkingPayload();
     void openAiStreamingAndReasoning();
+    void reportsLiveProgressAndPromptTimings();
     void koboldNativeRequests();
     void reportsHttpAndTruncationErrors();
     void rejectsMalformedResponsesAndHttp200Errors();
@@ -265,10 +266,12 @@ void TestAiProvider::ollamaThinkingPayload_data() {
 
     QTest::newRow("boolean no think") << "qwen3:8b" << true << "high" << QJsonObject{} << QJsonValue(false);
     QTest::newRow("boolean enabled") << "qwen3:8b" << false << "high" << QJsonObject{} << QJsonValue(true);
+    QTest::newRow("boolean disabled by profile") << "qwen3:8b" << false << "false" << QJsonObject{} << QJsonValue(false);
     QTest::newRow("named level") << "qwen3.8:27b" << false << "xhigh" << QJsonObject{} << QJsonValue("xhigh");
     QTest::newRow("mixed values no think") << "qwen3.8:27b" << true << "xhigh" << QJsonObject{} << QJsonValue(false);
     QTest::newRow("levels only no think") << "gpt-oss:20b" << true << "high" << QJsonObject{} << QJsonValue("none");
     QTest::newRow("levels only selection") << "gpt-oss:20b" << false << "low" << QJsonObject{} << QJsonValue("low");
+    QTest::newRow("levels only disabled by profile") << "gpt-oss:20b" << false << "none" << QJsonObject{} << QJsonValue("none");
     QTest::newRow("unsupported omitted") << "test-model" << false << "high" << QJsonObject{} << QJsonValue(QJsonValue::Undefined);
     QTest::newRow("detected custom levels") << "test-model" << false << "xhigh"
         << QJsonObject{{QStringLiteral("values"), QJsonArray{false, QStringLiteral("low"), QStringLiteral("xhigh")}},
@@ -317,8 +320,10 @@ void TestAiProvider::openAiThinkingPayload_data() {
 
     QTest::newRow("boolean enabled") << "qwen3:8b" << false << "high" << "enable_thinking" << QJsonValue(true);
     QTest::newRow("boolean no think") << "qwen3:8b" << true << "high" << "enable_thinking" << QJsonValue(false);
+    QTest::newRow("boolean disabled by profile") << "qwen3:8b" << false << "false" << "enable_thinking" << QJsonValue(false);
     QTest::newRow("named level") << "gpt-oss:20b" << false << "high" << "reasoning_effort" << QJsonValue("high");
     QTest::newRow("named level no think") << "gpt-oss:20b" << true << "high" << "reasoning_effort" << QJsonValue("none");
+    QTest::newRow("named level disabled by profile") << "gpt-oss:20b" << false << "none" << "reasoning_effort" << QJsonValue("none");
     QTest::newRow("extra high") << "qwen3.8:27b" << false << "xhigh" << "reasoning_effort" << QJsonValue("xhigh");
     QTest::newRow("unsupported omitted") << "test-model" << false << "high" << QString() << QJsonValue(QJsonValue::Undefined);
 }
@@ -369,7 +374,7 @@ void TestAiProvider::openAiStreamingAndReasoning() {
     QVERIFY(server.start());
     FakeHttpResponse response;
     response.contentType = "text/event-stream";
-    response.chunkIntervalMs = 5;
+    response.chunkIntervalMs = 70;
     response.chunks = {
         "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hidden\"}}]}\n\n",
         "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n",
@@ -382,6 +387,7 @@ void TestAiProvider::openAiStreamingAndReasoning() {
     AiProvider provider;
     QSignalSpy chunks(&provider, &AiProvider::streamChunkReceived);
     QSignalSpy thinking(&provider, &AiProvider::thinkingStateChanged);
+    QSignalSpy progress(&provider, &AiProvider::progressUpdated);
     QSignalSpy finished(&provider, &AiProvider::requestFinished);
     provider.sendRequest(QStringLiteral("stream"), QStringLiteral("System"), QStringLiteral("Prompt"),
                          true, configFor(server, AiBackendType::OpenAiCompatible));
@@ -389,10 +395,58 @@ void TestAiProvider::openAiStreamingAndReasoning() {
     QCOMPARE(finished.first().at(1).toString(), QStringLiteral("Final answer"));
     QVERIFY(chunks.size() >= 2);
     QVERIFY(thinking.size() >= 2);
+    bool sawThinkingSpeed = false;
+    for (const auto& sample : progress) {
+        if (sample.at(2).toInt() > 0 && sample.at(4).toDouble() > 0.0) {
+            sawThinkingSpeed = true;
+            break;
+        }
+    }
+    QVERIFY(sawThinkingSpeed);
     QCOMPARE(server.lastRequest().path, QStringLiteral("/v1/chat/completions"));
     const QJsonObject json = requestJson(server.lastRequest());
     QVERIFY(json.value(QStringLiteral("stream")).toBool());
     QCOMPARE(json.value(QStringLiteral("max_tokens")).toInt(), 321);
+}
+
+void TestAiProvider::reportsLiveProgressAndPromptTimings() {
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    FakeHttpResponse response;
+    response.chunkIntervalMs = 80;
+    response.chunks = {
+        "{\"response\":\"one\"}\n",
+        "{\"response\":\" two\"}\n",
+        "{\"response\":\"\",\"done\":true,\"done_reason\":\"stop\","
+        "\"prompt_eval_count\":12,\"prompt_eval_duration\":1000000000,"
+        "\"eval_count\":2,\"eval_duration\":500000000}\n"
+    };
+    server.enqueueResponse(response);
+
+    AiProvider provider;
+    QSignalSpy progress(&provider, &AiProvider::progressUpdated);
+    QSignalSpy finished(&provider, &AiProvider::requestFinished);
+    provider.sendRequest(QStringLiteral("progress"), QStringLiteral("System"), QStringLiteral("Prompt"),
+                         true, configFor(server));
+    QVERIFY(!progress.isEmpty());
+    QCOMPARE(progress.first().at(1).toInt(), 0);
+    QCOMPARE(progress.first().at(2).toInt(), 0);
+    QVERIFY(progress.first().at(5).toInt() > 0);
+    QVERIFY(finished.wait(5000));
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("one two"));
+
+    bool sawGenerationSpeed = false;
+    for (const auto& sample : progress) {
+        if (sample.at(1).toInt() > 0 && sample.at(4).toDouble() > 0.0) {
+            sawGenerationSpeed = true;
+            break;
+        }
+    }
+    QVERIFY(sawGenerationSpeed);
+    const auto finalSample = progress.constLast();
+    QCOMPARE(finalSample.at(5).toInt(), 12);
+    QCOMPARE(finalSample.at(6).toDouble(), 12.0);
+    QCOMPARE(finalSample.at(4).toDouble(), 4.0);
 }
 
 void TestAiProvider::koboldNativeRequests() {

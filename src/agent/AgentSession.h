@@ -94,6 +94,8 @@ signals:
 
 private slots:
     void onTaskStarted(const AiTask& task);
+    void onAutoReviewStarted(const AiTask& task);
+    void onAutoReviewFailed(const AiTask& task, const QString& errorText);
     void onTaskCompleted(const AiTask& task, const QString& resultText);
     void onTaskFailed(const AiTask& task, const QString& errorText);
     void onTaskCancelled(const AiTask& task);

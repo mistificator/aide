@@ -131,6 +131,7 @@ target_link_libraries(tst_aiprovider PRIVATE Qt6::Gui Qt6::Widgets Qt6::Network)
 aide_add_qt_test(tst_aitaskqueue
     tst_aitaskqueue.cpp
     ${AIDE_FAKE_SERVER_SOURCES}
+    "${CMAKE_SOURCE_DIR}/src/ui/AiTaskQueueDock.cpp"
 )
 target_link_libraries(tst_aitaskqueue PRIVATE aide_test_support)
 

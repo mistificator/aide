@@ -1172,6 +1172,7 @@ void MainWindow::setupConnections() {
     });
 
     connect(m_taskQueue, &AiTaskQueue::taskCompleted, this, &MainWindow::onTaskCompleted);
+    connect(m_taskQueue, &AiTaskQueue::autoReviewStarted, this, &MainWindow::onAutoReviewStarted);
     connect(m_taskQueue, &AiTaskQueue::autoReviewFailed, this, [this](const AiTask&, const QString& error) {
         statusBar()->showMessage(QStringLiteral("Auto-review failed; original response kept: %1").arg(error), 10000);
     });
