@@ -166,6 +166,8 @@ void TestAgentContext::mergesReadRangesAndOmitsThoughtEcho() {
     const QString prompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
     QVERIFY(prompt.contains(QStringLiteral("src/a.cpp | sha256=sha-a | read_lines=10-70 of 200 | step 3")));
     QVERIFY(prompt.contains(QStringLiteral("src/b.cpp | sha256=sha-b2 | patched_unsaved")));
+    QVERIFY(prompt.contains(QStringLiteral("STALE BEFORE PATCH STEP 5")));
+    QVERIFY(prompt.contains(QStringLiteral("post-patch buffer text supersedes earlier reads")));
     // Past thoughts must NOT be echoed back into the prompt (prevents hypothesis echo chamber)
     QVERIFY(!prompt.contains(QStringLiteral("Thought:")));
     QVERIFY(!prompt.contains(QStringLiteral("Initial hypothesis about parent_webpage")));
@@ -555,7 +557,7 @@ void TestAgentContext::failedPatchUpdatesKnownFilesShaAndInjectsRecoveryHint() {
     QVERIFY(prompt1.contains(QStringLiteral("PATCH RECOVERY: The actual lines from src/app.cpp are already shown above in ACTUAL FILE TEXT")));
     QVERIFY(prompt1.contains(QStringLiteral("Do NOT call read_file for these lines")));
 
-    // 2. Second consecutive failure on the same file switches to minimal substring/snippet guidance
+    // 2. Second consecutive failure requires fresh evidence before another patch attempt
     AgentEvent patchFail2 = patchFail1;
     patchFail2.step = 3;
     patchFail2.result = QStringLiteral(
@@ -567,7 +569,9 @@ void TestAgentContext::failedPatchUpdatesKnownFilesShaAndInjectsRecoveryHint() {
     state.events.append(patchFail2);
 
     const QString prompt2 = AgentContextBuilder::buildStatePrompt(state, 10, 4000, 1500);
-    QVERIFY(prompt2.contains(QStringLiteral("PATCH RECOVERY (attempt 2 on src/app.cpp): Shrink old_text to the smallest unique snippet")));
+    QVERIFY(prompt2.contains(QStringLiteral("PATCH RECOVERY (attempt 2 on src/app.cpp): Multiple variants of this patch did not match.")));
+    QVERIFY(prompt2.contains(QStringLiteral("Do not call apply_patch for this fragment again yet.")));
+    QVERIFY(prompt2.contains(QStringLiteral("Use read_file for the current target lines or search_text")));
 
     // 3. Adding one more event makes patchFail1 older (remaining >= 2), so it is clipped to <= 420 chars
     AgentEvent patchFail3;

@@ -25,6 +25,7 @@ private slots:
     void outlinesAndAsynchronousTextSearch();
     void readOnlyAndPatchValidation();
     void approvedPatchChangesOnlyUnsavedBuffer();
+    void patchReportsCurrentBufferAndAlreadyAppliedNoOps();
     void editedDiffContentIsAppliedToUnsavedBuffer();
     void createFileUsesEmptyDiffAndSupportsFollowupPatch();
     void numberedPatchFragmentIsNormalizedSafely();
@@ -340,8 +341,9 @@ void TestWorkspaceTools::readOnlyAndPatchValidation() {
     patch.insert(QStringLiteral("old_text"), QStringLiteral("unique"));
     patch.insert(QStringLiteral("new_text"), QStringLiteral("unique"));
     result = execute(tools, QStringLiteral("apply_patch"), patch);
-    QVERIFY(!result.success);
-    QVERIFY(result.content.contains(QStringLiteral("identical")));
+    QVERIFY(result.success);
+    QVERIFY(result.data.value(QStringLiteral("no_op")).toBool());
+    QVERIFY(result.content.contains(QStringLiteral("PATCH ALREADY APPLIED (NO-OP)")));
 
     patch.insert(QStringLiteral("old_text"), QString(200001, QChar('x')));
     patch.insert(QStringLiteral("new_text"), QStringLiteral("replacement"));
@@ -383,6 +385,59 @@ void TestWorkspaceTools::approvedPatchChangesOnlyUnsavedBuffer() {
     const WorkspaceToolResult limited = execute(tools, QStringLiteral("apply_patch"), patch);
     QVERIFY(!limited.success);
     QVERIFY(limited.content.contains(QStringLiteral("limit")));
+}
+
+void TestWorkspaceTools::patchReportsCurrentBufferAndAlreadyAppliedNoOps() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/a.cpp");
+    const QByteArray before("int value = 1;\nint other = 0;\n");
+    const QByteArray after("int value = 42;\nint other = 0;\n");
+    QVERIFY(TestUtils::writeFile(path, before));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setAccessPolicy({QStringLiteral("src"), {}, false, 1});
+    tools.setDiffApprovalRequired(false);
+
+    QJsonObject patch{{QStringLiteral("path"), QStringLiteral("src/a.cpp")},
+                      {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before)},
+                      {QStringLiteral("old_text"), QStringLiteral("value = 1")},
+                      {QStringLiteral("new_text"), QStringLiteral("value = 42")}};
+    const WorkspaceToolResult applied = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY2(applied.success, qPrintable(applied.content));
+    QVERIFY(applied.content.contains(QStringLiteral("CURRENT BUFFER TEXT AFTER PATCH")));
+    QVERIFY(applied.content.contains(QStringLiteral("int value = 42;")));
+    QVERIFY(applied.content.contains(QStringLiteral("supersedes all earlier read_file results")));
+
+    patch.insert(QStringLiteral("expected_sha256"), applied.data.value(QStringLiteral("sha256_after")));
+    const WorkspaceToolResult repeated = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY2(repeated.success, qPrintable(repeated.content));
+    QVERIFY(repeated.data.value(QStringLiteral("no_op")).toBool());
+    QVERIFY(repeated.data.value(QStringLiteral("unsaved")).toBool());
+    QCOMPARE(repeated.data.value(QStringLiteral("sha256_after")).toString(),
+             ProjectManager::computeSha256(after));
+    QVERIFY(repeated.content.contains(QStringLiteral("Do not retry this patch fragment")));
+
+    patch.insert(QStringLiteral("old_text"), QStringLiteral("value = 42"));
+    patch.insert(QStringLiteral("new_text"), QStringLiteral("value = 42"));
+    const WorkspaceToolResult identical = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY(identical.success);
+    QVERIFY(identical.data.value(QStringLiteral("no_op")).toBool());
+
+    patch.insert(QStringLiteral("old_text"), QStringLiteral("missing = true;"));
+    patch.insert(QStringLiteral("new_text"), QString());
+    const WorkspaceToolResult ambiguousDeletion = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY(!ambiguousDeletion.success);
+    QVERIFY(!ambiguousDeletion.data.value(QStringLiteral("no_op")).toBool());
+    QCOMPARE(ambiguousDeletion.data.value(QStringLiteral("error_code")).toString(),
+             QStringLiteral("old_text_not_found"));
+
+    CodeEditor* editor = tabs.findEditorByPath(path);
+    QVERIFY(editor);
+    QCOMPARE(editor->toPlainText().toUtf8(), after);
+    QCOMPARE(TestUtils::readFile(path), before);
 }
 
 void TestWorkspaceTools::editedDiffContentIsAppliedToUnsavedBuffer() {

@@ -184,6 +184,8 @@ private:
     QMap<QString, FileReadCoverage> m_readCoverage;
     QMap<QString, QString> m_knownFileSha256;
     QSet<QString> m_patchRecoveryRereadAllowed;
+    QMap<QString, int> m_patchFailureCounts;
+    QSet<QString> m_patchRetryBlocked;
     QMap<QString, QVector<AgentLineRange>> m_lastVisibleReadRanges;
     QMap<QString, int> m_lastClippedReadLine;
 

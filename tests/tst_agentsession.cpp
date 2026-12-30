@@ -35,6 +35,8 @@ private slots:
     void continuesIncompleteJsonWithinSameStep();
     void retriesTruncatedModelResponse();
     void infersMissingPatchPathFromReadHash();
+    void alreadyAppliedRepeatUsesPostPatchHashWithoutAddingChange();
+    void repeatedPatchFailuresRequireFreshEvidence();
     void runToCompletionSkipsApprovalsAndOpensAllChangedFiles();
     void rejectsAmbiguousMissingPatchPath();
     void allowsOneRecoveryReadAfterFailedPatchAndBlocksSecondRedundantRead();
@@ -484,6 +486,150 @@ void TestAgentSession::infersMissingPatchPathFromReadHash() {
     QVERIFY(patchEvent.value(QStringLiteral("success")).toBool());
     QCOMPARE(patchEvent.value(QStringLiteral("arguments")).toObject().value(QStringLiteral("path")).toString(),
              QStringLiteral("src/main.cpp"));
+}
+
+void TestAgentSession::alreadyAppliedRepeatUsesPostPatchHashWithoutAddingChange() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/main.cpp");
+    const QByteArray before("int main() { return 0; }\n");
+    const QByteArray after("int main() { return 42; }\n");
+    QVERIFY(TestUtils::writeFile(path, before));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_file")},
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("apply_patch")},
+                           {QStringLiteral("arguments"), QJsonObject{
+                                                                     {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before)},
+                                                                     {QStringLiteral("old_text"), QStringLiteral("return 0")},
+                                                                     {QStringLiteral("new_text"), QStringLiteral("return 42")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("apply_patch")},
+                           {QStringLiteral("arguments"), QJsonObject{
+                                                                     {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(after)},
+                                                                     {QStringLiteral("old_text"), QStringLiteral("return 0")},
+                                                                     {QStringLiteral("new_text"), QStringLiteral("return 42")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Continued after already applied patch")}});
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setDiffApprovalRequired(false);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    AgentTaskRequest editRequest = request();
+    editRequest.taskType = QStringLiteral("fix");
+    editRequest.accessMode = AgentTaskAccessMode::EditWithDiffApproval;
+    editRequest.maxChangedFiles = 2;
+    queue.setLlmConnected(true);
+    session.start(editRequest);
+    QVERIFY(finished.wait(15000));
+
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(session.changedFilesCount(), 1);
+    QCOMPARE(server.requestCount(), 4);
+    const QJsonArray events = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object()
+                                  .value(QStringLiteral("events")).toArray();
+    QCOMPARE(events.size(), 4);
+    const QJsonObject repeatedPatch = events.at(2).toObject();
+    QVERIFY(repeatedPatch.value(QStringLiteral("success")).toBool());
+    QVERIFY(repeatedPatch.value(QStringLiteral("result")).toString().contains(QStringLiteral("PATCH ALREADY APPLIED (NO-OP)")));
+    QCOMPARE(repeatedPatch.value(QStringLiteral("arguments")).toObject().value(QStringLiteral("path")).toString(),
+             QStringLiteral("src/main.cpp"));
+
+    const QString step3Prompt = QJsonDocument::fromJson(server.requests().at(2).body).object()
+                                    .value(QStringLiteral("prompt")).toString();
+    QVERIFY(step3Prompt.contains(QStringLiteral("CURRENT BUFFER TEXT AFTER PATCH")));
+    QVERIFY(step3Prompt.contains(QStringLiteral("STALE BEFORE PATCH STEP 2")));
+    const QString step4Prompt = QJsonDocument::fromJson(server.requests().at(3).body).object()
+                                    .value(QStringLiteral("prompt")).toString();
+    QVERIFY(step4Prompt.contains(QStringLiteral("PATCH CONTINUATION:")));
+    QVERIFY(step4Prompt.contains(QStringLiteral("Use search_text to find remaining references")));
+
+    CodeEditor* editor = tabs.findEditorByPath(path);
+    QVERIFY(editor);
+    QCOMPARE(editor->toPlainText().toUtf8(), after);
+    QCOMPARE(TestUtils::readFile(path), before);
+}
+
+void TestAgentSession::repeatedPatchFailuresRequireFreshEvidence() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/main.cpp");
+    const QByteArray before("int main() { return 0; }\n");
+    QVERIFY(TestUtils::writeFile(path, before));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_file")},
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}}});
+    const auto failedPatch = [&](const QString& oldText, const QString& newText) {
+        enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("apply_patch")},
+                               {QStringLiteral("arguments"), QJsonObject{
+                                                                         {QStringLiteral("path"), QStringLiteral("src/main.cpp")},
+                                                                         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before)},
+                                                                         {QStringLiteral("old_text"), oldText},
+                                                                         {QStringLiteral("new_text"), newText}}}});
+    };
+    failedPatch(QStringLiteral("missing one"), QStringLiteral("replacement one"));
+    failedPatch(QStringLiteral("missing two"), QStringLiteral("replacement two"));
+    failedPatch(QStringLiteral("missing three"), QStringLiteral("replacement three"));
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("search_text")},
+                           {QStringLiteral("arguments"), QJsonObject{
+                                                                     {QStringLiteral("path"), QStringLiteral("src")},
+                                                                     {QStringLiteral("query"), QStringLiteral("return 0")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("apply_patch")},
+                           {QStringLiteral("arguments"), QJsonObject{
+                                                                     {QStringLiteral("path"), QStringLiteral("src/main.cpp")},
+                                                                     {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before)},
+                                                                     {QStringLiteral("old_text"), QStringLiteral("return 0")},
+                                                                     {QStringLiteral("new_text"), QStringLiteral("return 42")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Recovered after fresh evidence")}});
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setDiffApprovalRequired(false);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    AgentTaskRequest editRequest = request();
+    editRequest.taskType = QStringLiteral("fix");
+    editRequest.accessMode = AgentTaskAccessMode::EditWithDiffApproval;
+    editRequest.maxChangedFiles = 2;
+    queue.setLlmConnected(true);
+    session.start(editRequest);
+    QVERIFY(finished.wait(15000));
+
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(session.changedFilesCount(), 1);
+    QCOMPARE(server.requestCount(), 7);
+    const QJsonArray events = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object()
+                                  .value(QStringLiteral("events")).toArray();
+    QCOMPARE(events.size(), 7);
+    QCOMPARE(events.at(3).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("loop_warning"));
+    QVERIFY(events.at(3).toObject().value(QStringLiteral("result")).toString().contains(
+        QStringLiteral("Repeated patch failures blocked for src/main.cpp")));
+    QCOMPARE(events.at(4).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("search_text"));
+    QVERIFY(events.at(4).toObject().value(QStringLiteral("success")).toBool());
+    QVERIFY(events.at(5).toObject().value(QStringLiteral("success")).toBool());
+
+    const QString step4Prompt = QJsonDocument::fromJson(server.requests().at(3).body).object()
+                                    .value(QStringLiteral("prompt")).toString();
+    QVERIFY(step4Prompt.contains(QStringLiteral("Do not call apply_patch for this fragment again yet.")));
+    CodeEditor* editor = tabs.findEditorByPath(path);
+    QVERIFY(editor);
+    QVERIFY(editor->toPlainText().contains(QStringLiteral("return 42")));
 }
 
 void TestAgentSession::runToCompletionSkipsApprovalsAndOpensAllChangedFiles() {

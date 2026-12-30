@@ -1097,6 +1097,70 @@ WorkspaceToolResult failure(const QString& message, bool cancelled = false) {
     result.content = QStringLiteral("ERROR: ") + message;
     return result;
 }
+
+struct CurrentBufferSnapshot {
+    QString text;
+    int startLine = 0;
+    int endLine = 0;
+};
+
+CurrentBufferSnapshot currentBufferSnapshot(const QString& text, int focusStartLine, int focusEndLine) {
+    const QVector<TextLineSpan> spans = splitLinesWithOffsets(text);
+    CurrentBufferSnapshot snapshot;
+    if (spans.isEmpty()) return snapshot;
+
+    const int focusStart = qBound(0, focusStartLine - 1, static_cast<int>(spans.size()) - 1);
+    const int focusEnd = qBound(focusStart, focusEndLine - 1, static_cast<int>(spans.size()) - 1);
+    int start = qMax(0, focusStart - 2);
+    int end = qMin(static_cast<int>(spans.size()) - 1, focusEnd + 2);
+    constexpr int kMaxSnapshotLines = 22;
+    if (end - start + 1 > kMaxSnapshotLines) {
+        start = qBound(0, focusStart - 6, qMax(0, static_cast<int>(spans.size()) - kMaxSnapshotLines));
+        end = qMin(static_cast<int>(spans.size()) - 1, start + kMaxSnapshotLines - 1);
+    }
+
+    QStringList lines;
+    int chars = 0;
+    constexpr int kMaxSnapshotChars = 2200;
+    snapshot.startLine = start + 1;
+    for (int i = start; i <= end; ++i) {
+        const QString& row = spans[i].text;
+        if (!lines.isEmpty() && chars + row.size() + 1 > kMaxSnapshotChars) break;
+        lines.append(row.size() > kMaxSnapshotChars ? row.left(kMaxSnapshotChars) : row);
+        chars += row.size() + 1;
+        snapshot.endLine = i + 1;
+    }
+    snapshot.text = lines.join(QLatin1Char('\n'));
+    return snapshot;
+}
+
+WorkspaceToolResult alreadyAppliedResult(const QString& relativePath,
+                                         const QString& currentText,
+                                         const QString& currentSha,
+                                         int resultLine,
+                                         bool unsaved) {
+    const CurrentBufferSnapshot snapshot = currentBufferSnapshot(currentText, resultLine, resultLine);
+    WorkspaceToolResult result;
+    result.success = true;
+    result.content = QStringLiteral(
+                         "PATCH ALREADY APPLIED (NO-OP): %1\n"
+                         "SHA256 BEFORE: %2\n"
+                         "SHA256 AFTER: %2\n"
+                         "The requested resulting text is already present in the current buffer.\n"
+                         "CURRENT BUFFER TEXT (lines %3-%4):\n%5\n"
+                         "Do not retry this patch fragment. Continue with remaining references or other task steps.")
+                         .arg(relativePath, currentSha)
+                         .arg(snapshot.startLine)
+                         .arg(snapshot.endLine)
+                         .arg(snapshot.text);
+    result.data["path"] = relativePath;
+    result.data["sha256_before"] = currentSha;
+    result.data["sha256_after"] = currentSha;
+    result.data["actual_sha256"] = currentSha;
+    result.data["no_op"] = true;
+    result.data["unsaved"] = unsaved;
+    return result;
+}
 } // namespace
 
 WorkspaceTools::WorkspaceTools(ProjectManager* projectManager, EditorTabWidget* tabs, QObject* parent)
@@ -2086,6 +2150,15 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
         }
 
         if (matches.isEmpty()) {
+            if (oldText != newText && !newText.isEmpty()) {
+                const QVector<PatchMatchCandidate> resultingMatches =
+                    findExactCandidates(workingBefore, spans, newText);
+                if (resultingMatches.size() == 1) {
+                    return alreadyAppliedResult(rel, workingBefore, actualSha,
+                                                resultingMatches.first().startLine,
+                                                m_changedPaths.contains(patchKey));
+                }
+            }
             if (oldText == newText) {
                 return failure(QStringLiteral("old_text and new_text are identical."));
             }
@@ -2219,7 +2292,8 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
         }
 
         if (matchedOriginalSlice == replacementText) {
-            return failure(QStringLiteral("old_text and new_text are identical."));
+            return alreadyAppliedResult(rel, workingBefore, actualSha, chosen.startLine,
+                                        m_changedPaths.contains(patchKey));
         }
 
         workingAfter = workingBefore;
@@ -2296,6 +2370,13 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
     }
     result.content = QString("PATCH APPLIED TO UNSAVED EDITOR BUFFER: %1\nSHA256 BEFORE: %2\nSHA256 AFTER: %3\nThe user must review and save the tab; AIDE did not write the file to disk.%4")
                          .arg(rel, actualSha, shaAfter, modeNote);
+    const CurrentBufferSnapshot snapshot = currentBufferSnapshot(appliedContent, resultStartLine, resultEndLine);
+    result.content += QStringLiteral(
+                          "\nCURRENT BUFFER TEXT AFTER PATCH (lines %1-%2):\n%3\n"
+                          "This buffer version supersedes all earlier read_file results for %4 before this patch.")
+                          .arg(snapshot.startLine)
+                          .arg(snapshot.endLine)
+                          .arg(snapshot.text, rel);
     result.data["path"] = rel;
     result.data["sha256_before"] = actualSha;
     result.data["sha256_after"] = shaAfter;

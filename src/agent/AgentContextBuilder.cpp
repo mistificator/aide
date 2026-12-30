@@ -125,6 +125,10 @@ QString extractReportedShaFromPatchFailure(const QString& text) {
     return match.hasMatch() ? match.captured(1).toLower() : QString();
 }
 
+bool isAlreadyAppliedPatchResult(const QString& result) {
+    return result.startsWith(QStringLiteral("PATCH ALREADY APPLIED (NO-OP):"));
+}
+
 bool isRecoverablePatchFailure(const AgentEvent& event) {
     if (event.success || event.action != QStringLiteral("apply_patch")) return false;
     if (event.result.contains(QStringLiteral("User rejected the proposed patch"), Qt::CaseInsensitive) ||
@@ -148,6 +152,9 @@ EditProgress computeEditProgress(const QVector<AgentEvent>& events) {
     for (const AgentEvent& event : events) {
         if (!event.success) continue;
         if (event.action == QStringLiteral("apply_patch") || event.action == QStringLiteral("create_file")) {
+            if (event.action == QStringLiteral("apply_patch") && isAlreadyAppliedPatchResult(event.result)) {
+                continue;
+            }
             progress.lastEditStep = event.step;
             progress.evidenceActionsSinceLastEdit = 0;
         } else if (event.action == QStringLiteral("search_files") ||
@@ -166,6 +173,14 @@ EditProgress computeEditProgress(const QVector<AgentEvent>& events) {
 QString buildPatchRecoveryHint(const AgentContextState& state) {
     if (state.events.isEmpty()) return {};
     const AgentEvent& last = state.events.last();
+    if (last.success && last.action == QStringLiteral("apply_patch") &&
+        isAlreadyAppliedPatchResult(last.result)) {
+        const QString path = last.arguments.value(QStringLiteral("path")).toString().trimmed();
+        return QStringLiteral(
+                   "PATCH CONTINUATION: The requested change on %1 is already present in the current buffer. "
+                   "Do not retry this patch fragment. Use search_text to find remaining references or inspect the next unprocessed part of the task.")
+            .arg(path.isEmpty() ? QStringLiteral("the target file") : path);
+    }
     if (!isRecoverablePatchFailure(last)) return {};
 
     const QString rawPath = last.arguments.value(QStringLiteral("path")).toString().trimmed();
@@ -198,16 +213,10 @@ QString buildPatchRecoveryHint(const AgentContextState& state) {
     }
 
     if (consecutiveFailuresOnFile >= 2) {
-        if (last.result.contains(QStringLiteral("ACTUAL FILE TEXT"))) {
-            return QStringLiteral(
-                       "PATCH RECOVERY (attempt %1 on %2): Shrink old_text to the smallest unique snippet copied from ACTUAL FILE TEXT above (2-5 lines, or a substring for minified/one-line files; no 'N: ' prefixes) and make one logical change. "
-                       "If ACTUAL FILE TEXT is not the location you meant to edit, use search_text or read_file once to verify the right lines before retrying.")
-                .arg(consecutiveFailuresOnFile)
-                .arg(pathLabel);
-        }
         return QStringLiteral(
-                   "PATCH RECOVERY (attempt %1 on %2): Previous patches did not match. "
-                   "Use search_text or read_file once to confirm the exact location (start_column/end_column for a long single line), then retry apply_patch with a short unique substring or 2-5 line old_text and one logical change.")
+                   "PATCH RECOVERY (attempt %1 on %2): Multiple variants of this patch did not match. "
+                   "Do not call apply_patch for this fragment again yet. Use read_file for the current target lines or search_text to verify remaining references; "
+                   "a later patch must use fresh current text rather than another rearrangement of the failed old_text.")
             .arg(consecutiveFailuresOnFile)
             .arg(pathLabel);
     }
@@ -314,9 +323,9 @@ QStringList buildKnownFilesLines(const AgentContextState& state,
             KnownFileEntry& entry = byKey[key];
             entry.path = path;
             entry.lastStep = event.step;
-            entry.modified = true;
+            entry.modified = entry.modified || !isAlreadyAppliedPatchResult(event.result);
             if (!shaAfter.isEmpty()) entry.sha256 = shaAfter;
-            entry.readRanges.clear();
+            if (!isAlreadyAppliedPatchResult(event.result)) entry.readRanges.clear();
         }
     }
 
@@ -362,7 +371,7 @@ QStringList buildKnownFilesLines(const AgentContextState& state,
             }
             meta.append(rangeInfo);
         } else if (entry.modified) {
-            meta.append(QStringLiteral("patched_unsaved (re-read if editing again)"));
+            meta.append(QStringLiteral("patched_unsaved (post-patch buffer text supersedes earlier reads; re-read only the next target lines if needed)"));
         }
         if (entry.lastStep > 0) meta.append(QStringLiteral("step %1").arg(entry.lastStep));
         lines.append(QStringLiteral("- %1 | %2").arg(entry.path, meta.join(QStringLiteral(" | "))));
@@ -402,6 +411,9 @@ AgentTargetFileStatus AgentContextBuilder::targetFileStatus(const QString& targe
                                    (event.action == QStringLiteral("create_file") ||
                                     event.action == QStringLiteral("apply_patch"));
         if (isTargetWrite) {
+            if (event.action == QStringLiteral("apply_patch") && isAlreadyAppliedPatchResult(event.result)) {
+                continue;
+            }
             if (event.action == QStringLiteral("create_file") && status.createdStep == 0) {
                 status.createdStep = event.step;
             }
@@ -434,6 +446,15 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
     const int detailedCount = qBound(0, maxDetailedEvents, state.events.size());
     const int oldCount = state.events.size() - detailedCount;
     const int firstDetailed = oldCount;
+    QMap<QString, int> lastRealPatchSteps;
+    for (const AgentEvent& event : state.events) {
+        if (!event.success || event.action != QStringLiteral("apply_patch") ||
+            isAlreadyAppliedPatchResult(event.result)) {
+            continue;
+        }
+        const QString key = normalizePathKey(event.arguments.value(QStringLiteral("path")).toString());
+        if (!key.isEmpty()) lastRealPatchSteps.insert(key, event.step);
+    }
     const int oldEventLimit = qBound(160, mediumExcerptChars / 3, 1200);
 
     // Pre-compute visible read ranges for detailed events so KNOWN FILES and AgentSession stay in exact sync
@@ -479,6 +500,7 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
                 }
             }
         } else if (event.action == QStringLiteral("apply_patch")) {
+            if (isAlreadyAppliedPatchResult(event.result)) continue;
             const QString key = normalizePathKey(event.arguments.value(QStringLiteral("path")).toString());
             if (!key.isEmpty()) {
                 visibleReadRanges.remove(key);
@@ -591,10 +613,22 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
     for (int i = firstDetailed; i < state.events.size(); ++i) {
         const AgentEvent& event = state.events[i];
         const int resultLimit = detailedLimits[i - firstDetailed];
+        QString eventResult = event.result;
+        if (event.action == QStringLiteral("read_file")) {
+            const QString key = normalizePathKey(event.arguments.value(QStringLiteral("path")).toString());
+            const int laterPatchStep = lastRealPatchSteps.value(key, 0);
+            if (laterPatchStep > event.step) {
+                eventResult.prepend(QStringLiteral(
+                                        "STALE BEFORE PATCH STEP %1: This read is retained only as history. "
+                                        "Use the post-patch buffer text or a newer read for %2.\n")
+                                        .arg(laterPatchStep)
+                                        .arg(event.arguments.value(QStringLiteral("path")).toString()));
+            }
+        }
         lines.append(QString("Step %1 | %2 | %3 | %4\n%5")
                          .arg(event.step)
                          .arg(event.action, event.success ? QStringLiteral("ok") : QStringLiteral("error"),
-                              compactActionArguments(event.arguments), clip(event.result, resultLimit)));
+                              compactActionArguments(event.arguments), clip(eventResult, resultLimit)));
     }
 
     const int stepsRemaining = state.maxSteps - state.step;
