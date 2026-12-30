@@ -131,6 +131,8 @@ private:
     bool targetFileNeedsCreation() const;
     QString buildSystemPrompt(const QString& skillsContext) const;
     QString buildWorkspaceFilesSection() const;
+    QStringList buildAvailableSummaryPages() const;
+    QString targetWriteBlockReason() const;
     QString progressReport(const QString& reason) const;
     QString inferPatchPath(const QJsonObject& arguments) const;
     bool tryCorrectPatchSha256(QJsonObject* arguments, QString* outPath = nullptr) const;
@@ -165,6 +167,8 @@ private:
     int m_invalidResponses = 0;
     int m_loopWarnings = 0;
     int m_lastHypothesisResetEventIndex = 0;
+    bool m_forceTargetWriteStep = false;
+    QString m_forceTargetWriteReason;
     bool m_forcePatchOrFinalStep = false;
     QString m_forcePatchOrFinalReason;
     bool m_forceFinalStep = false;

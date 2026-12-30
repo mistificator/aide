@@ -48,6 +48,17 @@ QString normalizedPathKey(const QString& rawPath) {
     return clean.toLower();
 }
 
+QString summaryWikiPathForSource(const QString& sourceRel) {
+    const QFileInfo info(sourceRel);
+    const QString fileName = info.fileName().compare(QStringLiteral("README.md"), Qt::CaseInsensitive) == 0
+                                 ? info.fileName() + QStringLiteral(".summary.md")
+                                 : info.fileName() + QStringLiteral(".md");
+    const QString dir = (info.path() == QStringLiteral(".") || info.path().isEmpty()) ? QString() : info.path();
+    return dir.isEmpty() ? fileName : dir + QLatin1Char('/') + fileName;
+}
+
+constexpr int kSummaryEvidenceCheckpoint = 5;
+
 bool pathInsideRoot(const QString& path, const QString& root) {
     const QString cleanPath = QDir::cleanPath(path).replace('\\', '/');
     const QString cleanRoot = QDir::cleanPath(root).replace('\\', '/');
@@ -750,6 +761,13 @@ QStringList AgentSession::allowedActionNames() const {
     if (m_forceFinalStep) {
         return {QStringLiteral("final")};
     }
+    if (m_forceTargetWriteStep) {
+        QStringList names{QStringLiteral("apply_patch")};
+        if (m_accessMode == AgentTaskAccessMode::EditWithDiffApproval || targetFileNeedsCreation()) {
+            names.append(QStringLiteral("create_file"));
+        }
+        return names;
+    }
     if (m_forcePatchOrFinalStep) {
         QStringList names{QStringLiteral("apply_patch")};
         if (m_accessMode == AgentTaskAccessMode::EditWithDiffApproval || targetFileNeedsCreation()) {
@@ -1195,6 +1213,73 @@ QString AgentSession::buildWorkspaceFilesSection() const {
     return section;
 }
 
+QStringList AgentSession::buildAvailableSummaryPages() const {
+    QStringList pages;
+    if (m_taskType != QStringLiteral("summary") || !m_projectManager ||
+        !m_projectManager->hasOpenProject()) {
+        return pages;
+    }
+
+    auto inScope = [this](const QString& rel) {
+        return m_scope.isEmpty() || rel.compare(m_scope, Qt::CaseInsensitive) == 0 ||
+               rel.startsWith(m_scope + QLatin1Char('/'), Qt::CaseInsensitive);
+    };
+    QSet<QString> seen;
+    auto appendPage = [&pages, &seen](const QString& page) {
+        const QString key = normalizedPathKey(page);
+        if (!key.isEmpty() && !seen.contains(key)) {
+            seen.insert(key);
+            pages.append(page);
+        }
+    };
+
+    appendPage(QStringLiteral("README.md"));
+    if (!m_scope.isEmpty() && m_projectManager->isSubprojectDir(m_scope)) {
+        appendPage(m_scope + QStringLiteral("/README.md"));
+    }
+    QStringList subprojects = m_projectManager->subprojectRelPaths();
+    std::sort(subprojects.begin(), subprojects.end(), [](const QString& a, const QString& b) {
+        return a.compare(b, Qt::CaseInsensitive) < 0;
+    });
+    for (const QString& subproject : subprojects) {
+        if (!subproject.isEmpty() && inScope(subproject)) appendPage(subproject + QStringLiteral("/README.md"));
+    }
+
+    QStringList filePages;
+    for (const QString& sourceRel : m_projectManager->allProjectFileRelPaths()) {
+        if (!inScope(sourceRel)) continue;
+        const FileContextData context = m_projectManager->fileContext(sourceRel);
+        if (context.summaryCreated || !context.aiSummary.trimmed().isEmpty()) {
+            filePages.append(summaryWikiPathForSource(sourceRel));
+        }
+    }
+    std::sort(filePages.begin(), filePages.end(), [](const QString& a, const QString& b) {
+        return a.compare(b, Qt::CaseInsensitive) < 0;
+    });
+    for (const QString& page : filePages) appendPage(page);
+    return pages;
+}
+
+QString AgentSession::targetWriteBlockReason() const {
+    if (m_taskType != QStringLiteral("summary") ||
+        m_accessMode != AgentTaskAccessMode::EditTargetFile || m_targetFile.isEmpty()) {
+        return {};
+    }
+    const AgentTargetFileStatus status = AgentContextBuilder::targetFileStatus(m_targetFile, m_events);
+    if (status.lastWriteStep == 0) {
+        return QString("TARGET WRITE REQUIRED: %1 has not been created or patched in this session. "
+                       "Write the synthesized report to the target buffer before returning final.")
+            .arg(m_targetFile);
+    }
+    if (status.evidenceActionsSinceLastWrite >= kSummaryEvidenceCheckpoint) {
+        return QString("TARGET WRITE REQUIRED: %1 research action(s) followed the last write to %2. "
+                       "Synthesize and write those results before returning final.")
+            .arg(status.evidenceActionsSinceLastWrite)
+            .arg(m_targetFile);
+    }
+    return {};
+}
+
 QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
     const bool diffApprovalRequired =
         ConfigManager::instance().aiBehavior().agentExecutionMode == AgentExecutionMode::ConfirmEachChange;
@@ -1299,6 +1384,13 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
                                 "%2")
                                 .arg(m_targetFile, changeHandlingRule));
         }
+        if (m_taskType == QStringLiteral("summary")) {
+            sections.append(QStringLiteral(
+                                "SUMMARY CRAWLER DELIVERY: begin with read_summary on README.md and the authorized scope's README.md, then use indexed file summaries for breadth. "
+                                "Verify key claims and exact file:line references with targeted source reads. After every five research actions, write the synthesized findings to the target file; "
+                                "an early create_file is only a checkpoint, not task completion. Reserve the penultimate step for a complete target-file write and use the last step only for final. "
+                                "A final response is accepted only after the gathered results have been written to the target buffer."));
+        }
     } else if (m_accessMode == AgentTaskAccessMode::EditWithDiffApproval) {
         sections.append(QStringLiteral("AUTHORIZED PROJECT SCOPE: %1. Source file reads, searches and edits must stay inside this scope; attempts outside it are rejected by the workspace layer. Root and indexed subproject architecture summaries are also available through read_summary.")
                             .arg(m_scope.isEmpty() ? QStringLiteral("project root") : m_scope));
@@ -1315,6 +1407,16 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
                             "You may modify at most %1 unique file(s), including new files. %2")
                             .arg(m_maxChangedFiles)
                             .arg(changeHandlingRule));
+        if (m_taskType == QStringLiteral("fix")) {
+            sections.append(QStringLiteral(
+                                "FIX DELIVERY WORKFLOW: a verified diagnosis is the input to the edit, not the final deliverable. "
+                                "Once the root cause and minimal correction are supported by exact source lines, apply the fix to the unsaved editor buffer. "
+                                "Use the remaining steps to complete verified required patches, then return final with changed files and validation notes."));
+        } else if (m_taskType == QStringLiteral("refactor")) {
+            sections.append(QStringLiteral(
+                                "REFACTOR DELIVERY WORKFLOW: once the behavior-preserving refactor path is verified, apply it incrementally to unsaved editor buffers. "
+                                "Use the remaining steps to complete the requested in-scope edits rather than stopping at a refactoring plan, then return final with changed files, compatibility notes and validation notes."));
+        }
     } else {
         sections.append(QStringLiteral("AUTHORIZED PROJECT SCOPE: %1. Source file reads, searches and edits must stay inside this scope; attempts outside it are rejected by the workspace layer. Root and indexed subproject architecture summaries are also available through read_summary.")
                             .arg(m_scope.isEmpty() ? QStringLiteral("project root") : m_scope));
@@ -1339,11 +1441,19 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
             if (m_projectManager->isProjectSummaryDirty()) {
                 summary += QStringLiteral("\nNOTE: this project summary is dirty/outdated.");
             }
-            sections.append(
-                QStringLiteral("=== ROOT PROJECT SUMMARY (INCOMPLETE NAVIGATION HINT ONLY — DO NOT TRUST WITHOUT READING SOURCE) ===\n"
-                               "WARNING: This summary may be incomplete or outdated and often omits internal classes, helper headers, and state fields. "
-                               "NEVER infer what a function calls or how a bug happens from this summary alone; verify every claim in exact source lines first.\n\n") +
-                summary);
+            if (m_taskType == QStringLiteral("summary")) {
+                sections.append(
+                    QStringLiteral("=== ROOT PROJECT SUMMARY (ARCHITECTURE NAVIGATION FOR SUMMARY CRAWLER) ===\n"
+                                   "Use this overview and read_summary wiki pages to cover the project breadth. Fresh file summaries are SHA-256 verified when opened; "
+                                   "verify key architectural claims and exact file:line references with targeted source reads.\n\n") +
+                    summary);
+            } else {
+                sections.append(
+                    QStringLiteral("=== ROOT PROJECT SUMMARY (INCOMPLETE NAVIGATION HINT ONLY — DO NOT TRUST WITHOUT READING SOURCE) ===\n"
+                                   "WARNING: This summary may be incomplete or outdated and often omits internal classes, helper headers, and state fields. "
+                                   "NEVER infer what a function calls or how a bug happens from this summary alone; verify every claim in exact source lines first.\n\n") +
+                    summary);
+            }
         }
     }
     return sections.join(QStringLiteral("\n\n"));
@@ -1403,6 +1513,8 @@ void AgentSession::start(const AgentTaskRequest& request, const QString& skillsC
     m_invalidResponses = 0;
     m_loopWarnings = 0;
     m_lastHypothesisResetEventIndex = 0;
+    m_forceTargetWriteStep = false;
+    m_forceTargetWriteReason.clear();
     m_forcePatchOrFinalStep = false;
     m_forcePatchOrFinalReason.clear();
     m_forceFinalStep = false;
@@ -1445,18 +1557,40 @@ QString AgentSession::progressReport(const QString& reason) const {
 void AgentSession::enqueueNextStep() {
     if (!m_running) return;
     m_jsonContinuationAttempted = false;
-    if (!m_forceFinalStep && !m_forcePatchOrFinalStep && m_step >= m_maxSteps) {
+    if (!m_forceFinalStep && !m_forceTargetWriteStep && !m_forcePatchOrFinalStep && m_step >= m_maxSteps) {
         finish(false, progressReport(QString("Agent reached the %1-step limit before producing a final result.").arg(m_maxSteps)),
                QStringLiteral("paused"));
         return;
     }
+    if (!m_forceFinalStep && !m_forceTargetWriteStep && !m_forcePatchOrFinalStep &&
+        m_taskType == QStringLiteral("summary") &&
+        m_accessMode == AgentTaskAccessMode::EditTargetFile && m_step < m_maxSteps) {
+        const AgentTargetFileStatus targetStatus = AgentContextBuilder::targetFileStatus(m_targetFile, m_events);
+        const bool checkpointDue = targetStatus.evidenceActionsSinceLastWrite >= kSummaryEvidenceCheckpoint;
+        const bool finalWritePhase = m_step + 1 >= m_maxSteps - 1 &&
+                                     (targetStatus.lastWriteStep == 0 ||
+                                      targetStatus.evidenceActionsSinceLastWrite > 0);
+        if (checkpointDue || finalWritePhase) {
+            m_forceTargetWriteStep = true;
+            m_forceTargetWriteReason = checkpointDue
+            ? QString("Checkpoint: %1 research actions have produced unwritten findings.").arg(targetStatus.evidenceActionsSinceLastWrite)
+            : QStringLiteral("The next steps are reserved for writing the complete result and then returning final.");
+        }
+    }
+    if (!m_forceFinalStep && !m_forceTargetWriteStep && !m_forcePatchOrFinalStep &&
+        m_taskType == QStringLiteral("summary") &&
+        m_accessMode == AgentTaskAccessMode::EditTargetFile &&
+        m_step + 1 == m_maxSteps && targetWriteBlockReason().isEmpty()) {
+        m_forceFinalStep = true;
+        m_forceFinalReason = QStringLiteral("The target-file result is written; return the final report now.");
+    }
     ++m_step;
-    if ((m_forceFinalStep || m_forcePatchOrFinalStep) && m_step > m_maxSteps) {
+    if ((m_forceFinalStep || m_forceTargetWriteStep || m_forcePatchOrFinalStep) && m_step > m_maxSteps) {
         m_maxSteps = m_step;
     }
 
     QString hypothesisResetHint;
-    if (!m_forceFinalStep && !m_forcePatchOrFinalStep && m_step < m_maxSteps && detectHypothesisStagnation()) {
+    if (!m_forceFinalStep && !m_forceTargetWriteStep && !m_forcePatchOrFinalStep && m_step < m_maxSteps && detectHypothesisStagnation()) {
         m_lastHypothesisResetEventIndex = m_events.size();
         if (AgentTaskTemplates::isEditMode(m_accessMode) &&
             m_changedFiles.isEmpty() && !m_readCoverage.isEmpty()) {
@@ -1499,16 +1633,20 @@ void AgentSession::enqueueNextStep() {
     state.goal = m_goal;
     state.activeFileRel = m_activeFileRel;
     state.targetFileRel = m_targetFile;
+    state.taskType = m_taskType;
     state.targetFileNeedsCreation = targetFileNeedsCreation();
     state.step = m_step;
     state.maxSteps = m_maxSteps;
     state.editMode = AgentTaskTemplates::isEditMode(m_accessMode);
+    state.forceTargetWriteStep = m_forceTargetWriteStep;
+    state.forceTargetWriteReason = m_forceTargetWriteReason;
     state.forcePatchOrFinalStep = m_forcePatchOrFinalStep;
     state.forcePatchOrFinalReason = m_forcePatchOrFinalReason;
     state.forceFinalStep = m_forceFinalStep;
     state.forceFinalReason = m_forceFinalReason;
     state.hypothesisResetHint = hypothesisResetHint;
     state.changedFiles = m_changedFiles;
+    state.availableSummaryPages = buildAvailableSummaryPages();
     state.events = m_events;
     const AgentContextPreparation agentContext = AgentContextBuilder::prepare(
         m_systemPrompt, state, cfg.contextWindow, requestedOutput);
@@ -1542,7 +1680,9 @@ void AgentSession::enqueueNextStep() {
     saveSession();
     const QString modeNote = m_forceFinalStep
                                  ? QStringLiteral(", final report only")
-                                 : (m_forcePatchOrFinalStep ? QStringLiteral(", patch or final only") : QString());
+                                 : (m_forceTargetWriteStep
+                                        ? QStringLiteral(", target write only")
+                                        : (m_forcePatchOrFinalStep ? QStringLiteral(", patch or final only") : QString()));
     emit traceAppended(QString("Step %1 queued (compaction level %2, %3 detailed events%4). Prompt ~%5 tokens; output limit %6.")
                            .arg(m_step)
                            .arg(agentContext.compactionLevel)
@@ -1726,8 +1866,38 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
                 thought);
             return;
         }
+        QString targetWriteReason = targetWriteBlockReason();
+        if (m_forceTargetWriteStep && targetWriteReason.isEmpty()) {
+            targetWriteReason = QStringLiteral("The forced target-file write must complete before final.");
+        }
+        if (!targetWriteReason.isEmpty()) {
+            if (!thought.isEmpty()) {
+                emit traceAppended(QString("Step %1 thought: %2").arg(m_step).arg(thought));
+            }
+            appendEvent({m_step,
+                         QStringLiteral("deliverable_warning"),
+                         arguments,
+                         targetWriteReason,
+                         false,
+                         QDateTime::currentDateTimeUtc(),
+                         thought});
+            if (m_step >= m_maxSteps) {
+                finish(false, progressReport(targetWriteReason), QStringLiteral("paused"));
+                return;
+            }
+            m_forceTargetWriteStep = true;
+            m_forceTargetWriteReason = targetWriteReason;
+            m_forcePatchOrFinalStep = false;
+            m_forcePatchOrFinalReason.clear();
+            m_forceFinalStep = false;
+            m_forceFinalReason.clear();
+            QTimer::singleShot(0, this, &AgentSession::enqueueNextStep);
+            return;
+        }
         m_invalidResponses = 0;
         m_loopWarnings = 0;
+        m_forceTargetWriteStep = false;
+        m_forceTargetWriteReason.clear();
         m_forcePatchOrFinalStep = false;
         m_forcePatchOrFinalReason.clear();
         m_forceFinalStep = false;
@@ -1748,6 +1918,28 @@ void AgentSession::processModelResponse(const QString& response, const AiTask& t
         finish(false,
                progressReport(QStringLiteral("Stopped a repeated-action loop: ") + clip(signature, 500)),
                QStringLiteral("error"));
+        return;
+    }
+
+    if (m_forceTargetWriteStep && action != QStringLiteral("apply_patch") &&
+        action != QStringLiteral("create_file")) {
+        const QString reason = QString("Action '%1' is disabled until the synthesized findings are written to %2.")
+                                   .arg(action, m_targetFile);
+        if (!thought.isEmpty()) {
+            emit traceAppended(QString("Step %1 thought: %2").arg(m_step).arg(thought));
+        }
+        appendEvent({m_step,
+                     QStringLiteral("deliverable_warning"),
+                     arguments,
+                     reason,
+                     false,
+                     QDateTime::currentDateTimeUtc(),
+                     thought});
+        if (m_step >= m_maxSteps) {
+            finish(false, progressReport(reason), QStringLiteral("paused"));
+        } else {
+            QTimer::singleShot(0, this, &AgentSession::enqueueNextStep);
+        }
         return;
     }
 
@@ -2016,7 +2208,21 @@ void AgentSession::onToolFinished(const QString& requestId, const WorkspaceToolR
     m_pendingAction.clear();
     m_pendingArguments = QJsonObject();
     m_pendingThought.clear();
-    appendEvent({m_step, action, arguments, result.content, result.success, QDateTime::currentDateTimeUtc(), thought});
+    QString eventContent = result.content;
+    if (action == QStringLiteral("read_file") && result.success &&
+        m_taskType == QStringLiteral("summary") && m_projectManager) {
+        const FileContextData context = m_projectManager->fileContext(
+            arguments.value(QStringLiteral("path")).toString());
+        if (context.summaryCreated || !context.aiSummary.trimmed().isEmpty()) {
+            const QString sourceRel = context.relativePath.isEmpty()
+            ? arguments.value(QStringLiteral("path")).toString()
+            : context.relativePath;
+            eventContent += QString("\nSUMMARY AVAILABLE: call read_summary on %1 for a broad overview; freshness is checked when the page is opened. "
+                                    "Use targeted source reads for exact file:line references.")
+                                .arg(summaryWikiPathForSource(sourceRel));
+        }
+    }
+    appendEvent({m_step, action, arguments, eventContent, result.success, QDateTime::currentDateTimeUtc(), thought});
 
     if (result.cancelled) {
         finish(false, result.content, QStringLiteral("cancelled"));
@@ -2050,6 +2256,15 @@ void AgentSession::onToolFinished(const QString& requestId, const WorkspaceToolR
         }
         m_lastHypothesisResetEventIndex = m_events.size();
         m_loopWarnings = 0;
+        if (m_forceTargetWriteStep) {
+            m_forceTargetWriteStep = false;
+            m_forceTargetWriteReason.clear();
+        }
+        if (m_taskType == QStringLiteral("summary") &&
+            m_accessMode == AgentTaskAccessMode::EditTargetFile && m_step >= m_maxSteps) {
+            m_forceFinalStep = true;
+            m_forceFinalReason = QStringLiteral("The target-file write completed; return the final report now.");
+        }
         saveSession();
     } else if (action == QStringLiteral("apply_patch") && !result.success && !result.userRejected) {
         const QString rawPath = result.data.contains(QStringLiteral("path"))
@@ -2072,6 +2287,12 @@ void AgentSession::onToolFinished(const QString& requestId, const WorkspaceToolR
             }
         }
     }
+    if (m_forceTargetWriteStep && !result.success && m_step >= m_maxSteps) {
+        finish(false,
+               progressReport(QStringLiteral("The required target-file write failed: ") + clip(result.content, 500)),
+               QStringLiteral("paused"));
+        return;
+    }
     QTimer::singleShot(0, this, &AgentSession::enqueueNextStep);
 }
 
@@ -2083,6 +2304,8 @@ void AgentSession::finish(bool success, const QString& message, const QString& s
     m_currentTaskId.clear();
     m_pendingToolRequestId.clear();
     m_pendingThought.clear();
+    m_forceTargetWriteStep = false;
+    m_forceTargetWriteReason.clear();
     m_forcePatchOrFinalStep = false;
     m_forcePatchOrFinalReason.clear();
     m_forceFinalStep = false;

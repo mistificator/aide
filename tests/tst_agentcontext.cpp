@@ -12,7 +12,9 @@ private slots:
     void tracksClippedReadVisibilityAndResetHints();
     void largeContextWindowUsesExpandedExcerptBudgets();
     void editBudgetReminderTriggersOnlyInEditModeWithoutPatches();
+    void fixAndRefactorLateRemindersEncourageVerifiedEdits();
     void targetFileModeAdaptsContextPrompts();
+    void targetStatusAndSummaryCoverageSurviveCompaction();
     void failedPatchUpdatesKnownFilesShaAndInjectsRecoveryHint();
     void preparationChoosesSmallerBudgetWithoutMutatingJournal();
     void preparationRejectsOversizedPinnedGoal();
@@ -307,6 +309,83 @@ void TestAgentContext::editBudgetReminderTriggersOnlyInEditModeWithoutPatches() 
     QVERIFY(!finalPrompt.contains(QStringLiteral("EDIT BUDGET REMINDER")));
 }
 
+void TestAgentContext::fixAndRefactorLateRemindersEncourageVerifiedEdits() {
+    AgentContextState state = makeState();
+    state.changedFiles = QJsonArray();
+    state.step = 18;
+    state.maxSteps = 24;
+    state.editMode = true;
+    state.taskType = QStringLiteral("fix");
+
+    AgentEvent readEvent;
+    readEvent.step = 1;
+    readEvent.action = QStringLiteral("read_file");
+    readEvent.arguments = QJsonObject{{QStringLiteral("path"), QStringLiteral("src/a.cpp")}};
+    readEvent.result = QStringLiteral("Verified source evidence");
+    readEvent.success = true;
+    state.events.append(readEvent);
+
+    const QString fixPrompt = AgentContextBuilder::buildStatePrompt(state, 0, 10, 10);
+    QVERIFY(fixPrompt.contains(QStringLiteral("FIX DELIVERY REMINDER: 6 step(s) remain")));
+    QVERIFY(fixPrompt.contains(QStringLiteral("call apply_patch now with the minimal verified fix")));
+    QVERIFY(fixPrompt.contains(QStringLiteral("If the evidence is insufficient, return final")));
+
+    state.taskType = QStringLiteral("refactor");
+    const QString refactorPrompt = AgentContextBuilder::buildStatePrompt(state, 0, 10, 10);
+    QVERIFY(refactorPrompt.contains(QStringLiteral("REFACTOR DELIVERY REMINDER: 6 step(s) remain")));
+    QVERIFY(refactorPrompt.contains(QStringLiteral("apply the next focused patch now")));
+    QVERIFY(refactorPrompt.contains(QStringLiteral("behavior-preserving change is verified")));
+
+    AgentEvent patchEvent;
+    patchEvent.step = 2;
+    patchEvent.action = QStringLiteral("apply_patch");
+    patchEvent.arguments = QJsonObject{{QStringLiteral("path"), QStringLiteral("src/a.cpp")}};
+    patchEvent.result = QStringLiteral("PATCH APPLIED TO UNSAVED EDITOR BUFFER: src/a.cpp\nSHA256 AFTER: sha-a2");
+    patchEvent.success = true;
+    state.events.append(patchEvent);
+    state.changedFiles = QJsonArray{QJsonObject{
+        {QStringLiteral("path"), QStringLiteral("src/a.cpp")},
+        {QStringLiteral("sha256_after"), QStringLiteral("sha-a2")}}
+    };
+
+    AgentEvent secondRead = readEvent;
+    secondRead.step = 3;
+    secondRead.arguments = QJsonObject{{QStringLiteral("path"), QStringLiteral("src/b.cpp")}};
+    state.events.append(secondRead);
+    AgentEvent searchEvent;
+    searchEvent.step = 4;
+    searchEvent.action = QStringLiteral("search_text");
+    searchEvent.arguments = QJsonObject{{QStringLiteral("query"), QStringLiteral("refactorTarget")}};
+    searchEvent.result = QStringLiteral("Found another required edit");
+    searchEvent.success = true;
+    state.events.append(searchEvent);
+
+    const QString additionalEditPrompt = AgentContextBuilder::buildStatePrompt(state, 0, 10, 10);
+    QVERIFY(additionalEditPrompt.contains(QStringLiteral("EDIT BUDGET REMINDER: 6 step(s) remain before FINAL STEP, and 2 research action(s) followed the last edit at step 2.")));
+    QVERIFY(additionalEditPrompt.contains(QStringLiteral("call apply_patch now")));
+    QVERIFY(additionalEditPrompt.contains(QStringLiteral("preserve the findings in the unsaved editor buffer")));
+    QVERIFY(additionalEditPrompt.contains(QStringLiteral("If the current unsaved edits already satisfy the goal, return final")));
+
+    state.events.removeLast();
+    state.events.removeLast();
+    const QString finalizationPrompt = AgentContextBuilder::buildStatePrompt(state, 0, 10, 10);
+    QVERIFY(finalizationPrompt.contains(QStringLiteral("EDIT FINALIZATION REMINDER: 6 step(s) remain")));
+    QVERIFY(finalizationPrompt.contains(QStringLiteral("latest edit was at step 2")));
+    QVERIFY(finalizationPrompt.contains(QStringLiteral("If the goal is complete, return final now")));
+
+    state.step = 8;
+    const QString earlyPrompt = AgentContextBuilder::buildStatePrompt(state, 0, 10, 10);
+    QVERIFY(!earlyPrompt.contains(QStringLiteral("DELIVERY REMINDER")));
+    QVERIFY(!earlyPrompt.contains(QStringLiteral("EDIT BUDGET REMINDER")));
+    QVERIFY(!earlyPrompt.contains(QStringLiteral("EDIT FINALIZATION REMINDER")));
+
+    state.step = 18;
+    state.editMode = false;
+    const QString readOnlyPrompt = AgentContextBuilder::buildStatePrompt(state, 0, 10, 10);
+    QVERIFY(!readOnlyPrompt.contains(QStringLiteral("DELIVERY REMINDER")));
+    QVERIFY(!readOnlyPrompt.contains(QStringLiteral("EDIT FINALIZATION REMINDER")));
+}
+
 void TestAgentContext::targetFileModeAdaptsContextPrompts() {
     AgentContextState state = makeState();
     state.changedFiles = QJsonArray();
@@ -346,6 +425,84 @@ void TestAgentContext::targetFileModeAdaptsContextPrompts() {
     state.forcePatchOrFinalStep = true;
     const QString createOrFinalPrompt = AgentContextBuilder::buildStatePrompt(state, 10, 500, 300);
     QVERIFY(createOrFinalPrompt.contains(QStringLiteral("Call create_file on docs/SUMMARY.md now")));
+}
+
+void TestAgentContext::targetStatusAndSummaryCoverageSurviveCompaction() {
+    AgentContextState state = makeState();
+    state.targetFileRel = QStringLiteral("docs/SUMMARY.md");
+    state.taskType = QStringLiteral("summary");
+    state.editMode = true;
+    state.step = 8;
+    state.maxSteps = 40;
+    state.changedFiles = QJsonArray{QJsonObject{
+        {QStringLiteral("path"), state.targetFileRel},
+        {QStringLiteral("sha256_after"), QStringLiteral("sha-target")}}
+    };
+    state.availableSummaryPages = {
+        QStringLiteral("README.md"),
+        QStringLiteral("src/README.md"),
+        QStringLiteral("src/a.cpp.md")
+    };
+
+    AgentEvent summaryEvent;
+    summaryEvent.step = 1;
+    summaryEvent.action = QStringLiteral("read_summary");
+    summaryEvent.arguments = QJsonObject{{QStringLiteral("path"), QStringLiteral("README.md")}};
+    summaryEvent.result = QStringLiteral("Root summary");
+    summaryEvent.success = true;
+    state.events.append(summaryEvent);
+
+    AgentEvent createEvent;
+    createEvent.step = 2;
+    createEvent.action = QStringLiteral("create_file");
+    createEvent.arguments = QJsonObject{
+        {QStringLiteral("path"), state.targetFileRel},
+        {QStringLiteral("content"), QStringLiteral("# Summary\n\nResults will be added later.\n")}
+    };
+    createEvent.result = QStringLiteral("FILE CREATED IN UNSAVED EDITOR BUFFER: docs/SUMMARY.md\nSHA256 AFTER: sha-target");
+    createEvent.success = true;
+    state.events.append(createEvent);
+
+    for (int i = 0; i < 5; ++i) {
+        AgentEvent readEvent;
+        readEvent.step = i + 3;
+        readEvent.action = QStringLiteral("read_file");
+        readEvent.arguments = QJsonObject{{QStringLiteral("path"), QStringLiteral("src/%1.cpp").arg(i)}};
+        readEvent.result = QStringLiteral("Source evidence");
+        readEvent.success = true;
+        state.events.append(readEvent);
+    }
+
+    const AgentTargetFileStatus status = AgentContextBuilder::targetFileStatus(state.targetFileRel, state.events);
+    QCOMPARE(status.createdStep, 2);
+    QCOMPARE(status.lastWriteStep, 2);
+    QCOMPARE(status.writesAfterCreation, 0);
+    QCOMPARE(status.evidenceActionsSinceLastWrite, 5);
+
+    const QString compactPrompt = AgentContextBuilder::buildStatePrompt(state, 0, 10, 10);
+    QVERIFY(compactPrompt.contains(QStringLiteral("TARGET FILE STATUS: created at step 2; last write: 2; writes after creation: 0; evidence actions since last write: 5.")));
+    QVERIFY(compactPrompt.contains(QStringLiteral("SUMMARY COVERAGE: 3 available; 1 read; 2 unread.")));
+    QVERIFY(compactPrompt.contains(QStringLiteral("Next unread summary pages: src/README.md, src/a.cpp.md")));
+    QVERIFY(compactPrompt.contains(QStringLiteral("Older events compacted: 7")));
+
+    state.forceTargetWriteStep = true;
+    state.forceTargetWriteReason = QStringLiteral("Checkpoint: 5 research actions have produced unwritten findings.");
+    const QString writePrompt = AgentContextBuilder::buildStatePrompt(state, 0, 10, 10);
+    QVERIFY(writePrompt.contains(QStringLiteral("TARGET WRITE STEP (SEARCH/READ/FINAL DISABLED)")));
+    QVERIFY(writePrompt.contains(QStringLiteral("Call apply_patch on docs/SUMMARY.md now")));
+    QVERIFY(writePrompt.contains(QStringLiteral("Return final only after a successful target-file write")));
+
+    AgentEvent patchEvent;
+    patchEvent.step = 8;
+    patchEvent.action = QStringLiteral("apply_patch");
+    patchEvent.arguments = QJsonObject{{QStringLiteral("path"), state.targetFileRel}};
+    patchEvent.result = QStringLiteral("PATCH APPLIED TO UNSAVED EDITOR BUFFER: docs/SUMMARY.md\nSHA256 AFTER: sha-new");
+    patchEvent.success = true;
+    state.events.append(patchEvent);
+    const AgentTargetFileStatus patched = AgentContextBuilder::targetFileStatus(state.targetFileRel, state.events);
+    QCOMPARE(patched.lastWriteStep, 8);
+    QCOMPARE(patched.writesAfterCreation, 1);
+    QCOMPARE(patched.evidenceActionsSinceLastWrite, 0);
 }
 
 void TestAgentContext::failedPatchUpdatesKnownFilesShaAndInjectsRecoveryHint() {

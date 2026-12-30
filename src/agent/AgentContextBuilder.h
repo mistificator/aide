@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QMap>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 #include "../ai/ContextBroker.h"
 
@@ -27,21 +28,32 @@ struct AgentEvent {
     QString thought;
 };
 
+struct AgentTargetFileStatus {
+    int createdStep = 0;
+    int lastWriteStep = 0;
+    int writesAfterCreation = 0;
+    int evidenceActionsSinceLastWrite = 0;
+};
+
 struct AgentContextState {
     QString sessionId;
     QString goal;
     QString activeFileRel;
     QString targetFileRel;
+    QString taskType;
     bool targetFileNeedsCreation = false;
     int step = 0;
     int maxSteps = 24;
     bool editMode = false;
+    bool forceTargetWriteStep = false;
+    QString forceTargetWriteReason;
     bool forcePatchOrFinalStep = false;
     QString forcePatchOrFinalReason;
     bool forceFinalStep = false;
     QString forceFinalReason;
     QString hypothesisResetHint;
     QJsonArray changedFiles;
+    QStringList availableSummaryPages;
     QVector<AgentEvent> events;
 };
 
@@ -59,6 +71,8 @@ class AgentContextBuilder {
 public:
     static QString clip(const QString& text, int maxChars);
     static QString compactActionArguments(const QJsonObject& arguments);
+    static AgentTargetFileStatus targetFileStatus(const QString& targetFileRel,
+                                                  const QVector<AgentEvent>& events);
     static QString buildStatePrompt(const AgentContextState& state,
                                     int maxDetailedEvents = 40,
                                     int recentExcerptChars = 5000,

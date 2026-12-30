@@ -219,11 +219,11 @@ QJsonObject ConfigManager::defaultPromptTemplates() {
         {"AgentDiagnoseProblem",
          "Diagnose the reported problem. Search for concrete evidence, identify the most likely root cause and relevant code paths, and propose a focused fix plan. Do not edit anything."},
         {"AgentFixBug",
-         "Implement the smallest justified fix. Preserve unrelated behavior, inspect exact source before every patch, and report each changed buffer. The user will build and test; do not claim validation you did not perform."},
+         "Implement the smallest justified fix. Preserve unrelated behavior, inspect exact source before every patch, and once the root cause and correction are verified use the remaining edit steps to apply the fix rather than stopping at a diagnosis. Report each changed buffer. The user will build and test; do not claim validation you did not perform."},
         {"AgentSmallFeature",
          "Implement the requested small feature within the stated scope. Prefer existing project patterns and minimal cohesive changes. Stop and explain if the task requires a larger redesign or exceeds the file limit."},
         {"AgentRefactorSafely",
-         "Perform a behavior-preserving refactor within the stated scope. Avoid unrelated cleanup and public API changes unless explicitly required. Explain compatibility risks and leave build/test validation to the user."},
+         "Perform a behavior-preserving refactor within the stated scope. Once the refactor path is verified, apply it incrementally and use the remaining edit steps to complete the requested changes rather than stopping at a plan. Avoid unrelated cleanup and public API changes unless explicitly required. Explain compatibility risks and leave build/test validation to the user."},
         {"AgentDocumentation",
          "Create or improve documentation based on verified source. Use clear Markdown, correct file references, and avoid inventing behavior. In edit mode use apply_patch for existing files and create_file only when a new document is needed."},
         {"AgentDraftTests",
@@ -231,9 +231,10 @@ QJsonObject ConfigManager::defaultPromptTemplates() {
         {"AgentDocumentEdit",
          "Work on the document as prose, not source code. Preserve facts, established terminology and authorial voice. In edit mode make only focused changes to the existing document with apply_patch."},
         {"AgentSummaryCrawler",
-         "Search the project within the stated scope to gather all information relevant to the given topic. "
-         "If the target file exists, inspect it first and update it through apply_patch; if it does not exist, synthesize the complete structured overview and use create_file. "
-         "Include project-relative source references and write only that single target file."},
+         "Begin with read_summary on the root README.md and the authorized scope's README.md, then use indexed file summaries for breadth and targeted source reads for key claims and exact references. "
+         "Search the project within the stated scope to gather all information relevant to the given topic. Write synthesized findings to the target file after every five research actions instead of waiting until all exploration is finished. "
+         "If the target file exists, inspect it first and update it through apply_patch; if it does not exist, create it with the synthesized structured overview and extend it with apply_patch as needed. "
+         "Reserve the penultimate step for writing the complete result and the last step for final. Include project-relative source references and write only that single target file."},
         {"ExplainText",
          "Explain the meaning, structure, central ideas or events, and notable details of the following text clearly and concisely. "
          "Do not rewrite the source text; provide the explanation in Markdown:"},
