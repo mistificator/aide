@@ -129,7 +129,9 @@ void TestAiTaskQueue::backgroundCoalescingAndBatchCancellation() {
     AiTask other = task(QStringLiteral("other"), TaskPriority::Low_BackgroundSummary);
     queue.enqueueTasksBatch({replacement, other});
     QCOMPARE(queue.lowQueueTasks().size(), 2);
-    QVERIFY(queue.hasPendingOrActiveTask(TaskTargetType::FileSummary, QStringLiteral("SRC/FILE.cpp")));
+    QVERIFY(queue.hasPendingOrActiveTask(TaskTargetType::FileSummary, QStringLiteral("SRC/File.cpp")));
+    QCOMPARE(queue.hasPendingOrActiveTask(TaskTargetType::FileSummary, QStringLiteral("SRC/FILE.cpp")),
+             PathUtils::caseSensitivity() == Qt::CaseInsensitive);
     QSignalSpy cancelled(&queue, &AiTaskQueue::taskCancelled);
     queue.cancelAllBackgroundTasks();
     QCOMPARE(cancelled.size(), 2);
