@@ -652,7 +652,8 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
             lines.append(QStringLiteral(
                 "FINAL STEP: return {\"action\":\"final\",\"answer\":\"...\"} now with a useful result. Summarize verified findings, unsaved edits and any remaining work. Do not call another tool."));
         } else if (state.editMode && state.targetFileRel.isEmpty() &&
-                   (state.taskType == QStringLiteral("fix") || state.taskType == QStringLiteral("refactor")) &&
+                   (state.taskType == QStringLiteral("fix") || state.taskType == QStringLiteral("refactor") ||
+                    state.taskType == QStringLiteral("feature")) &&
                    state.step >= 3 && (stepsRemaining <= 6 || state.step * 2 >= state.maxSteps)) {
             const EditProgress progress = computeEditProgress(state.events);
             if (state.changedFiles.isEmpty()) {
@@ -662,11 +663,17 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
                                      "If exact source evidence confirms the root cause and its correction, call apply_patch now with the minimal verified fix using the current SHA-256 from KNOWN FILES. "
                                      "If the evidence is insufficient, return final with the verified diagnosis and the precise missing evidence instead of continuing broad searches.")
                                      .arg(stepsRemaining));
-                } else {
+                } else if (state.taskType == QStringLiteral("refactor")) {
                     lines.append(QStringLiteral(
                                      "REFACTOR DELIVERY REMINDER: %1 step(s) remain before FINAL STEP and no patches have been applied yet. "
                                      "If the behavior-preserving change is verified, apply the next focused patch now using the current SHA-256 from KNOWN FILES and keep the refactor within the requested scope. "
                                      "If the current evidence supports only a plan, return final with that plan and the remaining blocker instead of continuing broad exploration.")
+                                     .arg(stepsRemaining));
+                } else {
+                    lines.append(QStringLiteral(
+                                     "FEATURE DELIVERY REMINDER: %1 step(s) remain before FINAL STEP and no patches have been applied yet. "
+                                     "If the requested behavior and implementation path are verified, apply the next focused patch now using the current SHA-256 from KNOWN FILES and follow existing project patterns. "
+                                     "Complete the cohesive in-scope implementation instead of stopping at a plan; if the feature exceeds the authorized scope or file limit, return final with the concrete blocker.")
                                      .arg(stepsRemaining));
                 }
             } else if (progress.evidenceActionsSinceLastEdit > 0) {

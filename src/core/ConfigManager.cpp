@@ -221,7 +221,7 @@ QJsonObject ConfigManager::defaultPromptTemplates() {
         {"AgentFixBug",
          "Implement the smallest justified fix. Preserve unrelated behavior, inspect exact source before every patch, and once the root cause and correction are verified use the remaining edit steps to apply the fix rather than stopping at a diagnosis. Report each changed buffer. The user will build and test; do not claim validation you did not perform."},
         {"AgentSmallFeature",
-         "Implement the requested small feature within the stated scope. Prefer existing project patterns and minimal cohesive changes. Stop and explain if the task requires a larger redesign or exceeds the file limit."},
+         "Implement the requested small feature within the stated scope. Prefer existing project patterns and minimal cohesive changes. Once the implementation path is verified, use the remaining edit steps to complete the feature rather than stopping at a plan. Stop and explain if the task requires a larger redesign or exceeds the file limit."},
         {"AgentRefactorSafely",
          "Perform a behavior-preserving refactor within the stated scope. Once the refactor path is verified, apply it incrementally and use the remaining edit steps to complete the requested changes rather than stopping at a plan. Avoid unrelated cleanup and public API changes unless explicitly required. Explain compatibility risks and leave build/test validation to the user."},
         {"AgentDocumentation",

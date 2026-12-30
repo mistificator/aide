@@ -1416,6 +1416,10 @@ QString AgentSession::buildSystemPrompt(const QString& skillsContext) const {
             sections.append(QStringLiteral(
                                 "REFACTOR DELIVERY WORKFLOW: once the behavior-preserving refactor path is verified, apply it incrementally to unsaved editor buffers. "
                                 "Use the remaining steps to complete the requested in-scope edits rather than stopping at a refactoring plan, then return final with changed files, compatibility notes and validation notes."));
+        } else if (m_taskType == QStringLiteral("feature")) {
+            sections.append(QStringLiteral(
+                                "FEATURE DELIVERY WORKFLOW: once the requested behavior and implementation path are verified, implement the feature incrementally in unsaved editor buffers using existing project patterns. "
+                                "Use the remaining steps to complete the cohesive in-scope implementation rather than stopping at a plan, then return final with changed files and validation notes."));
         }
     } else {
         sections.append(QStringLiteral("AUTHORIZED PROJECT SCOPE: %1. Source file reads, searches and edits must stay inside this scope; attempts outside it are rejected by the workspace layer. Root and indexed subproject architecture summaries are also available through read_summary.")

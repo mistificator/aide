@@ -12,7 +12,7 @@ private slots:
     void tracksClippedReadVisibilityAndResetHints();
     void largeContextWindowUsesExpandedExcerptBudgets();
     void editBudgetReminderTriggersOnlyInEditModeWithoutPatches();
-    void fixAndRefactorLateRemindersEncourageVerifiedEdits();
+    void editWorkflowLateRemindersEncourageVerifiedEdits();
     void targetFileModeAdaptsContextPrompts();
     void targetStatusAndSummaryCoverageSurviveCompaction();
     void failedPatchUpdatesKnownFilesShaAndInjectsRecoveryHint();
@@ -309,7 +309,7 @@ void TestAgentContext::editBudgetReminderTriggersOnlyInEditModeWithoutPatches() 
     QVERIFY(!finalPrompt.contains(QStringLiteral("EDIT BUDGET REMINDER")));
 }
 
-void TestAgentContext::fixAndRefactorLateRemindersEncourageVerifiedEdits() {
+void TestAgentContext::editWorkflowLateRemindersEncourageVerifiedEdits() {
     AgentContextState state = makeState();
     state.changedFiles = QJsonArray();
     state.step = 18;
@@ -335,6 +335,14 @@ void TestAgentContext::fixAndRefactorLateRemindersEncourageVerifiedEdits() {
     QVERIFY(refactorPrompt.contains(QStringLiteral("REFACTOR DELIVERY REMINDER: 6 step(s) remain")));
     QVERIFY(refactorPrompt.contains(QStringLiteral("apply the next focused patch now")));
     QVERIFY(refactorPrompt.contains(QStringLiteral("behavior-preserving change is verified")));
+
+    state.taskType = QStringLiteral("feature");
+    const QString featurePrompt = AgentContextBuilder::buildStatePrompt(state, 0, 10, 10);
+    QVERIFY(featurePrompt.contains(QStringLiteral("FEATURE DELIVERY REMINDER: 6 step(s) remain")));
+    QVERIFY(featurePrompt.contains(QStringLiteral("requested behavior and implementation path are verified")));
+    QVERIFY(featurePrompt.contains(QStringLiteral("apply the next focused patch now")));
+    QVERIFY(featurePrompt.contains(QStringLiteral("Complete the cohesive in-scope implementation instead of stopping at a plan")));
+    QVERIFY(featurePrompt.contains(QStringLiteral("exceeds the authorized scope or file limit")));
 
     AgentEvent patchEvent;
     patchEvent.step = 2;
