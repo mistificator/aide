@@ -39,6 +39,7 @@ add_library(aide_test_support STATIC
     ${CMAKE_SOURCE_DIR}/src/ui/SkillSelectionComboBox.cpp
     ${CMAKE_SOURCE_DIR}/src/ui/MarkdownRenderer.cpp
     ${CMAKE_SOURCE_DIR}/src/ui/ProjectPromptResultDialog.cpp
+    ${CMAKE_SOURCE_DIR}/src/ui/PromptEnhancer.cpp
     ${CMAKE_SOURCE_DIR}/src/ui/DiffViewerDialog.cpp
     ${CMAKE_SOURCE_DIR}/src/ui/AgentTaskWizard.cpp
     ${CMAKE_SOURCE_DIR}/src/ui/RecursiveSummaryDialog.cpp

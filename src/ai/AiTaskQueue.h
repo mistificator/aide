@@ -20,6 +20,7 @@ enum class TaskTargetType {
     ModifyEditorCode,
     ExplainToDialog,
     ProjectCustomPrompt,
+    PromptEnhancement,
     AgentStep,
     FileSummary,
     ProjectSummary

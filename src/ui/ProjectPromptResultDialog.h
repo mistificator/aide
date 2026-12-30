@@ -15,6 +15,8 @@ class QLabel;
 class QPushButton;
 class QStackedWidget;
 class LexicalHighlighter;
+class PromptEnhancer;
+class QToolButton;
 
 struct ExtractedCodeSnippet {
     int index = 0;
@@ -46,7 +48,8 @@ public:
                                        const QString& systemPrompt,
                                        const QString& initialUserPrompt,
                                        QWidget* parent = nullptr,
-                                       bool allowFollowUp = true);
+                                       bool allowFollowUp = true,
+                                       PromptEnhancer* promptEnhancer = nullptr);
 
     // Конструктор для встроенного просмотра .md-документа прямо во вкладке редактора (без отдельного окна)
     explicit ProjectPromptResultDialog(const QString& projectRootPath,
@@ -163,6 +166,8 @@ private:
     QWidget* m_followUpBox = nullptr;
     QPlainTextEdit* m_followUpEdit = nullptr;
     QPushButton* m_sendFollowUpBtn = nullptr;
+    QToolButton* m_enhanceFollowUpBtn = nullptr;
+    PromptEnhancer* m_promptEnhancer = nullptr;
 
     QTreeWidget* m_snippetTree = nullptr;
     QLabel* m_snippetHeaderLabel = nullptr;

@@ -9,6 +9,7 @@
 class QComboBox;
 class QCompleter;
 class QLabel;
+class QHBoxLayout;
 class QLineEdit;
 class QPlainTextEdit;
 class QPushButton;
@@ -16,6 +17,7 @@ class QSpinBox;
 class QToolButton;
 class QWidget;
 class SkillSelectionComboBox;
+class PromptEnhancer;
 struct SkillDefinition;
 
 class AgentTaskWizard : public QDialog {
@@ -28,6 +30,7 @@ public:
                     QWidget* parent = nullptr);
 
     void setProjectRootPath(const QString& projectRootPath);
+    void setPromptEnhancer(PromptEnhancer* promptEnhancer);
     void setProjectFiles(const QStringList& projectFiles);
     void setAdvancedFields(const PromptHistoryAdvancedFields& fields);
     void setInitialRequest(const AgentTaskRequest& req, bool applyTaskType = false);
@@ -50,6 +53,9 @@ private:
     QComboBox* m_templateCombo = nullptr;
     QLabel* m_templateDescription = nullptr;
     QPlainTextEdit* m_goalEdit = nullptr;
+    QHBoxLayout* m_goalButtonRow = nullptr;
+    QToolButton* m_enhanceButton = nullptr;
+    QPushButton* m_startButton = nullptr;
     QToolButton* m_advancedToggle = nullptr;
     QWidget* m_advancedContainer = nullptr;
     QPlainTextEdit* m_expectedEdit = nullptr;

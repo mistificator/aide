@@ -50,6 +50,7 @@
 #include "ui/MarkdownRenderer.h"
 #include "editor/CodeEditor.h"
 #include "ui/ProjectPromptResultDialog.h"
+#include "ui/PromptEnhancer.h"
 #include "ui/PromptHistoryDock.h"
 #include "ui/RecursiveSummaryDialog.h"
 #include "ui/SkillSelectionComboBox.h"
@@ -100,6 +101,10 @@ private slots:
     void projectFileSelectorPresets();
     void findReplaceSupportsOptionsRegexAndClosedDocuments();
     void resultWindowElidesLongSavedFileNames();
+    void promptEnhancerPreservesConcurrentUserEdits();
+    void promptEnhancerUsesOnlyVerifiedFileSummaries();
+    void promptEnhancerUsesConfiguredResponseLanguage();
+    void promptEnhancementButtonsExposeExpectedModes();
 
 private:
     QTemporaryDir m_home;
@@ -1637,6 +1642,153 @@ void TestUiHelpers::resultWindowElidesLongSavedFileNames() {
     QVERIFY(status->text().size() < savedStatus.size());
     QVERIFY(status->text() != savedStatus);
     QVERIFY(status->width() <= status->parentWidget()->width());
+}
+
+void TestUiHelpers::promptEnhancerPreservesConcurrentUserEdits() {
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    PromptEnhancer enhancer(&queue, nullptr);
+    QWidget window;
+    QPlainTextEdit edit(&window);
+    QPushButton runButton(QStringLiteral("Run"), &window);
+    edit.setPlainText(QStringLiteral("Improve error handling"));
+    QToolButton* enhanceButton = enhancer.createButton(
+        &window, &edit, &runButton, []() { return PromptEnhancementRequest(); });
+    QVERIFY(enhanceButton);
+
+    enhanceButton->click();
+    QCOMPARE(queue.highQueueTasks().size(), 1);
+    const AiTask firstTask = queue.highQueueTasks().first();
+    QCOMPARE(firstTask.targetType, TaskTargetType::PromptEnhancement);
+    QCOMPARE(firstTask.priority, TaskPriority::High_UserAction);
+    QVERIFY(!firstTask.stream);
+    QVERIFY(!enhanceButton->isEnabled());
+    QVERIFY(!runButton.isEnabled());
+
+    edit.setPlainText(QStringLiteral("User edited the request while enhancement was running"));
+    emit queue.taskCompleted(firstTask, QStringLiteral("Generated replacement"));
+    QCOMPARE(edit.toPlainText(), QStringLiteral("User edited the request while enhancement was running"));
+    QVERIFY(enhanceButton->isEnabled());
+    QVERIFY(runButton.isEnabled());
+    queue.cancelTaskById(firstTask.taskId);
+
+    enhanceButton->click();
+    QCOMPARE(queue.highQueueTasks().size(), 1);
+    const AiTask secondTask = queue.highQueueTasks().first();
+    emit queue.taskCompleted(secondTask, QStringLiteral("```text\nExpanded user request\n```"));
+    QCOMPARE(edit.toPlainText(), QStringLiteral("Expanded user request"));
+    QVERIFY(edit.document()->isUndoAvailable());
+    edit.undo();
+    QCOMPARE(edit.toPlainText(), QStringLiteral("User edited the request while enhancement was running"));
+    QVERIFY(enhanceButton->isEnabled());
+    QVERIFY(runButton.isEnabled());
+    queue.cancelTaskById(secondTask.taskId);
+}
+
+void TestUiHelpers::promptEnhancerUsesOnlyVerifiedFileSummaries() {
+    QTemporaryDir projectDir;
+    QVERIFY(projectDir.isValid());
+    const QString sourceText = QStringLiteral("int answer() { return 42; }\n");
+    QVERIFY(TestUtils::writeFile(projectDir.filePath("src/a.cpp"), sourceText.toUtf8()));
+
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(projectDir.path()));
+    project.setProjectSummary(QStringLiteral("ROOT_PROJECT_SUMMARY"));
+    project.ensureSubprojectNode(QStringLiteral("src"));
+    project.setProjectSummary(QStringLiteral("SRC_SUBPROJECT_SUMMARY"), {}, QStringLiteral("src"));
+    project.updateFileSummary(QStringLiteral("src/a.cpp"),
+                              ProjectManager::computeSha256(sourceText.toUtf8()),
+                              QStringLiteral("test-model"),
+                              QStringLiteral("CURRENT_FILE_SUMMARY"));
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    PromptEnhancer enhancer(&queue, &project);
+    PromptEnhancementRequest request;
+    request.activeFilePath = QStringLiteral("src/a.cpp");
+    request.selectedSkills = {QStringLiteral("testing")};
+    const AiTask currentTask = enhancer.buildTask(
+        QStringLiteral("Explain this code"), request, PromptEnhancementMode::Auto);
+    QVERIFY(currentTask.userPrompt.contains(QStringLiteral("ROOT_PROJECT_SUMMARY")));
+    QVERIFY(currentTask.userPrompt.contains(QStringLiteral("SRC_SUBPROJECT_SUMMARY")));
+    QVERIFY(currentTask.userPrompt.contains(QStringLiteral("CURRENT_FILE_SUMMARY")));
+    QVERIFY(currentTask.userPrompt.contains(QStringLiteral("Selected skills: testing")));
+    QVERIFY(!currentTask.userPrompt.contains(sourceText));
+
+    enhancer.setOpenBuffersProvider([&project]() {
+        return QMap<QString, QString>{{project.toAbsolutePath(QStringLiteral("src/a.cpp")),
+                                      QStringLiteral("int answer() { return 7; }\n")}};
+    });
+    const AiTask staleTask = enhancer.buildTask(
+        QStringLiteral("Explain this code"), request, PromptEnhancementMode::Auto);
+    QVERIFY(!staleTask.userPrompt.contains(QStringLiteral("CURRENT_FILE_SUMMARY")));
+    QVERIFY(staleTask.userPrompt.contains(QStringLiteral("ROOT_PROJECT_SUMMARY")));
+
+    PromptEnhancementRequest agentRequest;
+    agentRequest.agentTask = true;
+    agentRequest.agentRequest.taskType = QStringLiteral("fix");
+    agentRequest.agentRequest.accessMode = AgentTaskAccessMode::EditWithDiffApproval;
+    agentRequest.agentRequest.expectedResult = QStringLiteral("Returns the correct answer");
+    agentRequest.agentRequest.constraints = QStringLiteral("Keep the public API unchanged");
+    const AiTask agentTask = enhancer.buildTask(
+        QStringLiteral("Fix the return value"), agentRequest, PromptEnhancementMode::AgentReady);
+    QVERIFY(agentTask.userPrompt.contains(QStringLiteral("Fix Bug")));
+    QVERIFY(agentTask.userPrompt.contains(QStringLiteral("Returns the correct answer")));
+    QVERIFY(agentTask.userPrompt.contains(QStringLiteral("Keep the public API unchanged")));
+    QVERIFY(agentTask.userPrompt.contains(QStringLiteral("Rewrite only the agent's primary goal")));
+    QVERIFY(!agentTask.userPrompt.contains(QStringLiteral("PRIMARY GOAL:")));
+}
+
+void TestUiHelpers::promptEnhancerUsesConfiguredResponseLanguage() {
+    auto& config = ConfigManager::instance();
+    const AiBehaviorConfig originalBehavior = config.aiBehavior();
+    const auto restoreBehavior = qScopeGuard([&config, originalBehavior] {
+        config.setAiBehavior(originalBehavior);
+    });
+
+    AiBehaviorConfig behavior = originalBehavior;
+    behavior.responseLocale = QStringLiteral("ru");
+    config.setAiBehavior(behavior);
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    PromptEnhancer enhancer(&queue, nullptr);
+    const AiTask russianTask = enhancer.buildTask(
+        QStringLiteral("Improve validation"), PromptEnhancementRequest(), PromptEnhancementMode::Auto);
+    QVERIFY(russianTask.systemPrompt.contains(QStringLiteral("LANGUAGE REQUIREMENT:")));
+    QVERIFY(russianTask.systemPrompt.contains(QStringLiteral("Russian")));
+    QVERIFY(russianTask.systemPrompt.contains(QStringLiteral("overrides preserving the original language")));
+
+    behavior.responseLocale = QStringLiteral("default");
+    config.setAiBehavior(behavior);
+    const AiTask defaultTask = enhancer.buildTask(
+        QStringLiteral("Improve validation"), PromptEnhancementRequest(), PromptEnhancementMode::Auto);
+    QVERIFY(!defaultTask.systemPrompt.contains(QStringLiteral("LANGUAGE REQUIREMENT:")));
+    QVERIFY(defaultTask.systemPrompt.contains(QStringLiteral("Preserve the original language")));
+}
+
+void TestUiHelpers::promptEnhancementButtonsExposeExpectedModes() {
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    PromptEnhancer enhancer(&queue, nullptr);
+
+    AgentTaskWizard wizard(QStringLiteral("Initial goal"), QStringLiteral("src/main.cpp"), {}, {});
+    wizard.setPromptEnhancer(&enhancer);
+    auto* agentButton = wizard.findChild<QToolButton*>(QStringLiteral("agentEnhanceButton"));
+    QVERIFY(agentButton && agentButton->menu());
+    QStringList agentModes;
+    for (QAction* action : agentButton->menu()->actions()) agentModes.append(action->text());
+    QVERIFY(agentModes.contains(QStringLiteral("Agent-ready (selected workflow)")));
+    QVERIFY(agentModes.contains(QStringLiteral("Add acceptance criteria")));
+
+    ProjectPromptResultDialog result(QStringLiteral("Result"), {}, QStringLiteral("task"), {}, {},
+                                     nullptr, true, &enhancer);
+    auto* followUpButton = result.findChild<QToolButton*>(QStringLiteral("followUpEnhanceButton"));
+    QVERIFY(followUpButton);
+    QVERIFY(!followUpButton->isEnabled());
+    result.finalizeResponse(QStringLiteral("Response"));
+    QVERIFY(followUpButton->isEnabled());
+    result.beginFollowUpStream(QStringLiteral("next"), QStringLiteral("Continue"), false);
+    QVERIFY(!followUpButton->isEnabled());
 }
 
 QTEST_MAIN(TestUiHelpers)

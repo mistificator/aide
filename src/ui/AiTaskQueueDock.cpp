@@ -147,6 +147,7 @@ QString AiTaskQueueDock::targetTypeToString(const AiTask& task) {
     case TaskTargetType::ModifyEditorCode:    return "Code Edit (User)";
     case TaskTargetType::ExplainToDialog:     return "Explain Code (User)";
     case TaskTargetType::ProjectCustomPrompt: return "Project Prompt (User)";
+    case TaskTargetType::PromptEnhancement:   return "Prompt Enhance (User)";
     case TaskTargetType::AgentStep:           return "Agent Step (Agent)";
     case TaskTargetType::FileSummary:         return task.priority == TaskPriority::Low_BackgroundSummary
                                                        ? "File Summary (Bg)" : "File Summary (User)";

@@ -31,6 +31,7 @@ class SkillRegistry;
 class ThemeAndSyntaxDownloader;
 class PromptHistoryDock;
 class ProjectPromptResultDialog;
+class PromptEnhancer;
 class AgentDock;
 class AgentSession;
 class WorkspaceTools;
@@ -168,6 +169,7 @@ private:
     SkillRegistry* m_skillRegistry = nullptr;
     AiProvider* m_aiProvider = nullptr;
     AiTaskQueue* m_taskQueue = nullptr;
+    PromptEnhancer* m_promptEnhancer = nullptr;
     SummaryWorker* m_summaryWorker = nullptr;
     AgentSession* m_agentSession = nullptr;
     WorkspaceTools* m_workspaceTools = nullptr;

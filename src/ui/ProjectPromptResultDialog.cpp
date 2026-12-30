@@ -2,6 +2,7 @@
 #include "ProjectPromptResultDialog.h"
 #include "DiffViewerDialog.h"
 #include "MarkdownRenderer.h"
+#include "PromptEnhancer.h"
 #include "../syntax/LexicalHighlighter.h"
 #include "../syntax/ColorScheme.h"
 #include "../core/ConfigManager.h"
@@ -11,6 +12,7 @@
 #include <QSplitter>
 #include <QTextBrowser>
 #include <QTextEdit>
+#include <QToolButton>
 #include "../editor/SafeTextEdit.h"
 #include <QTreeWidget>
 #include <QHeaderView>
@@ -40,7 +42,8 @@ ProjectPromptResultDialog::ProjectPromptResultDialog(const QString& promptTitle,
                                                      const QString& systemPrompt,
                                                      const QString& initialUserPrompt,
                                                      QWidget* parent,
-                                                     bool allowFollowUp)
+                                                     bool allowFollowUp,
+                                                     PromptEnhancer* promptEnhancer)
     : QWidget(parent, Qt::Window | Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint),
     m_viewerMode(MarkdownViewerMode::ProjectPromptResult),
     m_subMode(MarkdownDisplaySubMode::ExtendedCodeView),
@@ -49,6 +52,7 @@ ProjectPromptResultDialog::ProjectPromptResultDialog(const QString& promptTitle,
     m_systemPrompt(systemPrompt),
     m_currentTurnUserPrompt(initialUserPrompt),
     m_allowFollowUp(allowFollowUp),
+    m_promptEnhancer(promptEnhancer),
     m_isStreaming(true) {
     setAttribute(Qt::WA_DeleteOnClose);
     refreshProjectFilesIndex();
@@ -332,6 +336,19 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
     m_sendFollowUpBtn->setEnabled(false);
 
     followUpLay->addWidget(m_followUpEdit, 1);
+    if (m_promptEnhancer) {
+        m_enhanceFollowUpBtn = m_promptEnhancer->createButton(
+            m_followUpBox, m_followUpEdit, m_sendFollowUpBtn,
+            [this]() {
+                PromptEnhancementRequest request;
+                request.conversationHistory = m_conversationHistory;
+                return request;
+            });
+        m_enhanceFollowUpBtn->setObjectName(QStringLiteral("followUpEnhanceButton"));
+        m_enhanceFollowUpBtn->setEnabled(false);
+        m_enhanceFollowUpBtn->setMinimumHeight(56);
+        followUpLay->addWidget(m_enhanceFollowUpBtn);
+    }
     followUpLay->addWidget(m_sendFollowUpBtn);
     m_followUpBox->setVisible(m_allowFollowUp);
     mainLay->addWidget(m_followUpBox);
@@ -535,6 +552,7 @@ void ProjectPromptResultDialog::beginFollowUpStream(const QString& newTaskId,
                                                     const QString& displayFollowUp,
                                                     bool seamlessAppend) {
     if (!m_allowFollowUp) return;
+    if (m_promptEnhancer) m_promptEnhancer->cancelEnhancement(m_followUpEdit);
     m_taskId = newTaskId;
     m_isStreaming = true;
     m_followStreamScroll = true;
@@ -550,6 +568,7 @@ void ProjectPromptResultDialog::beginFollowUpStream(const QString& newTaskId,
     m_continueGenBtn->hide();
     m_followUpEdit->setEnabled(false);
     m_sendFollowUpBtn->setEnabled(false);
+    if (m_enhanceFollowUpBtn) m_enhanceFollowUpBtn->setEnabled(false);
     m_statusLabel->setStyleSheet("color: palette(link); font-weight: bold;");
     setStatusText("AI: Continuing Markdown response...");
     updateAgentFollowUpButtonState();
@@ -594,6 +613,7 @@ void ProjectPromptResultDialog::finalizeResponse(const QString& fullMarkdownText
     m_continueGenBtn->setVisible(m_allowFollowUp);
     m_followUpEdit->setEnabled(m_allowFollowUp);
     m_sendFollowUpBtn->setEnabled(m_allowFollowUp);
+    if (m_enhanceFollowUpBtn) m_enhanceFollowUpBtn->setEnabled(m_allowFollowUp);
     m_followUpBox->setVisible(m_allowFollowUp);
     renderMarkdownView(false);
     parseCodeSnippetsFromMarkdown();
@@ -622,6 +642,7 @@ void ProjectPromptResultDialog::markFailedOrCancelled(const QString& message) {
     m_continueGenBtn->setVisible(m_allowFollowUp && !m_markdownText.trimmed().isEmpty());
     m_followUpEdit->setEnabled(m_allowFollowUp);
     m_sendFollowUpBtn->setEnabled(m_allowFollowUp);
+    if (m_enhanceFollowUpBtn) m_enhanceFollowUpBtn->setEnabled(m_allowFollowUp);
     m_followUpBox->setVisible(m_allowFollowUp);
     m_statusLabel->setStyleSheet("color: palette(bright-text); font-weight: bold;");
     setStatusText(message);

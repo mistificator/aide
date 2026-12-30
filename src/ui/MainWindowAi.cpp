@@ -9,6 +9,7 @@
 #include "AgentTaskWizard.h"
 #include "GitReviewDialog.h"
 #include "ProjectPromptResultDialog.h"
+#include "PromptEnhancer.h"
 #include "SkillSelectionComboBox.h"
 #include "../core/ConfigManager.h"
 #include "../core/ModelPresets.h"
@@ -48,6 +49,7 @@
 #include <QSplitter>
 #include <QStatusBar>
 #include <QTimer>
+#include <QToolButton>
 #include <QTreeView>
 #include <QThreadPool>
 #include <QVBoxLayout>
@@ -1069,6 +1071,7 @@ void MainWindow::onAgentStart(const QString& goal,
 
     AgentTaskWizard wizard(goal, activeFileRel, selectedSkills, m_skillRegistry->skills(), this);
     wizard.setProjectRootPath(m_projectMgr->projectRootPath());
+    wizard.setPromptEnhancer(m_promptEnhancer);
     wizard.setProjectFiles(m_projectMgr->allProjectFileRelPaths());
 
     AgentTaskRequest initialReq;
@@ -1404,10 +1407,29 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
     lay->addWidget(estimateLbl);
 
     auto* btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
-    if (auto* okBtn = btns->button(QDialogButtonBox::Ok)) {
-        okBtn->setText("Run Project Prompt");
+    auto* runPromptBtn = btns->button(QDialogButtonBox::Ok);
+    if (runPromptBtn) {
+        runPromptBtn->setText("Run Project Prompt");
     }
-    lay->addWidget(btns);
+    auto* enhanceButton = m_promptEnhancer->createButton(
+        &dlg, promptEdit, runPromptBtn,
+        [this, ctxCombo, fileSelector, skillCombo]() {
+            PromptEnhancementRequest request;
+            if (m_tabWidget && m_tabWidget->currentEditor()) {
+                request.activeFilePath = m_tabWidget->currentEditor()->filePath();
+            }
+            if (static_cast<ProjectCustomPromptContextMode>(ctxCombo->currentData().toInt()) !=
+                ProjectCustomPromptContextMode::ProjectSummaryOnly) {
+                request.selectedFiles = fileSelector->selectedFilePaths();
+            }
+            request.selectedSkills = skillCombo->selectedSkillNames();
+            return request;
+        });
+    auto* promptButtonRow = new QHBoxLayout();
+    promptButtonRow->addWidget(enhanceButton);
+    promptButtonRow->addStretch();
+    promptButtonRow->addWidget(btns);
+    lay->addLayout(promptButtonRow);
 
     const auto openBuffers = collectOpenEditorBuffers();
     const QString baseSysPrompt = m_projectMgr->buildInheritedInstructionContext();
@@ -1674,7 +1696,8 @@ ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString&
                                                                   const QString& agentScope,
                                                                   const QString& continueTaskLabel) {
     auto* resWin = new ProjectPromptResultDialog(
-        promptTitle, m_projectMgr->projectRootPath(), taskId, systemPrompt, userPrompt, this, allowFollowUp);
+        promptTitle, m_projectMgr->projectRootPath(), taskId, systemPrompt, userPrompt, this, allowFollowUp,
+        m_promptEnhancer);
     resWin->setAgentFollowUpEnabled(allowAgentFollowUp && m_projectMgr && m_projectMgr->hasOpenProject());
     if (allowFollowUp) m_projectPromptWindows.insert(taskId, resWin);
 
@@ -2012,7 +2035,9 @@ void MainWindow::onTaskCompleted(const AiTask& task, const QString& resultText) 
         task.taskId,
         task.systemPrompt,
         task.userPrompt,
-        this);
+        this,
+        true,
+        m_promptEnhancer);
     resWin->setWindowTitle(documentMode ? "AI Text Explanation" : "AI Code Explanation");
     resWin->finalizeResponse(resultText, task.wasAutoReviewed);
 
@@ -2051,6 +2076,10 @@ void MainWindow::onTaskCompleted(const AiTask& task, const QString& resultText) 
 }
 
 void MainWindow::onTaskFailed(const AiTask& task, const QString& errorText) {
+    if (task.targetType == TaskTargetType::PromptEnhancement) {
+        statusBar()->showMessage("Prompt enhancement failed: " + errorText, 6000);
+        return;
+    }
     if (task.targetType == TaskTargetType::ProjectCustomPrompt) {
         if (auto win = m_projectPromptWindows.take(task.taskId)) {
             win->markFailedOrCancelled("AI Request Error: " + errorText);

@@ -2,12 +2,16 @@
 #include <QJsonDocument>
 #include <QPointer>
 #include <QProgressBar>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QToolButton>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include "ai/AiProvider.h"
 #include "ai/AiTaskQueue.h"
 #include "core/PathUtils.h"
 #include "ui/AiTaskQueueDock.h"
+#include "ui/PromptEnhancer.h"
 #include "fakellmserver.h"
 #include "testutils.h"
 
@@ -20,6 +24,7 @@ private slots:
     void disconnectedQueueDefaultsAndCancellation();
     void backgroundCoalescingAndBatchCancellation();
     void priorityAndRealProviderIntegration();
+    void promptEnhancementRealProviderIntegration();
     void autoReviewBuffersEditorResultUntilReviewCompletes();
     void autoReviewBuffersAgentActionUntilReviewCompletes();
     void autoReviewFailureFallsBackToOriginal();
@@ -168,6 +173,47 @@ void TestAiTaskQueue::priorityAndRealProviderIntegration() {
     QVERIFY(queue.totalBatchElapsedMs() >= 0);
     queue.setLlmConnected(false);
     QVERIFY(!queue.isLlmConnected());
+}
+
+void TestAiTaskQueue::promptEnhancementRealProviderIntegration() {
+    auto& config = ConfigManager::instance();
+    const AiBehaviorConfig originalBehavior = config.aiBehavior();
+    const auto restoreBehavior = qScopeGuard([&config, originalBehavior] { config.setAiBehavior(originalBehavior); });
+    AiBehaviorConfig behavior = originalBehavior;
+    behavior.autoReviewResponses = true;
+    config.setAiBehavior(behavior);
+
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configureServer(server);
+    server.enqueueJson({{QStringLiteral("response"), QStringLiteral("Expanded implementation request")}});
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    PromptEnhancer enhancer(&queue, nullptr);
+    QPlainTextEdit edit;
+    QPushButton runButton(QStringLiteral("Run"), &edit);
+    edit.setPlainText(QStringLiteral("Add validation"));
+    QToolButton* enhanceButton = enhancer.createButton(
+        &edit, &edit, &runButton, []() { return PromptEnhancementRequest(); });
+    QSignalSpy completed(&queue, &AiTaskQueue::taskCompleted);
+    QSignalSpy failed(&queue, &AiTaskQueue::taskFailed);
+
+    enhanceButton->click();
+    queue.setLlmConnected(true);
+    QVERIFY(TestUtils::waitUntil([&] {
+        return completed.size() == 1 && queue.isIdle();
+    }));
+    QCOMPARE(failed.size(), 0);
+    QCOMPARE(edit.toPlainText(), QStringLiteral("Expanded implementation request"));
+    QVERIFY(enhanceButton->isEnabled());
+    QVERIFY(runButton.isEnabled());
+    QCOMPARE(server.requestCount(QStringLiteral("/api/generate")), 1);
+
+    const QJsonObject request = QJsonDocument::fromJson(server.lastRequest().body).object();
+    QVERIFY(!request.value(QStringLiteral("stream")).toBool());
+    QVERIFY(request.value(QStringLiteral("prompt")).toString().contains(QStringLiteral("Add validation")));
+    QVERIFY(request.value(QStringLiteral("system")).toString().contains(QStringLiteral("prompt editor")));
 }
 
 void TestAiTaskQueue::autoReviewBuffersEditorResultUntilReviewCompletes() {

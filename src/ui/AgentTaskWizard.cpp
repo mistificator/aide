@@ -1,6 +1,7 @@
 // src/ui/AgentTaskWizard.cpp
 #include "AgentTaskWizard.h"
 #include "SkillSelectionComboBox.h"
+#include "PromptEnhancer.h"
 #include "../core/ConfigManager.h"
 #include "../core/SkillRegistry.h"
 #include <QAbstractItemModel>
@@ -326,6 +327,9 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     m_goalEdit->setMaximumHeight(105);
     taskLayout->addWidget(new QLabel(QStringLiteral("Goal / requested outcome:"), taskGroup));
     taskLayout->addWidget(m_goalEdit);
+    m_goalButtonRow = new QHBoxLayout();
+    m_goalButtonRow->addStretch();
+    taskLayout->addLayout(m_goalButtonRow);
 
     m_advancedToggle = new QToolButton(taskGroup);
     m_advancedToggle->setObjectName(QStringLiteral("advancedDetailsToggle"));
@@ -458,8 +462,8 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     layout->addWidget(m_previewEdit);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, this);
-    auto* startButton = buttons->addButton(QStringLiteral("Start Task"), QDialogButtonBox::AcceptRole);
-    startButton->setDefault(true);
+    m_startButton = buttons->addButton(QStringLiteral("Start Task"), QDialogButtonBox::AcceptRole);
+    m_startButton->setDefault(true);
     outerLayout->addWidget(buttons);
 
     connect(m_advancedToggle, &QToolButton::toggled, this, [this](bool expanded) {
@@ -533,6 +537,14 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     updateMissingSkillsWarning();
     updatePreview();
     m_goalEdit->setFocus();
+}
+
+void AgentTaskWizard::setPromptEnhancer(PromptEnhancer* promptEnhancer) {
+    if (!promptEnhancer || m_enhanceButton) return;
+    m_enhanceButton = promptEnhancer->createAgentButton(
+        this, m_goalEdit, m_startButton, [this]() { return buildRequest(); });
+    m_enhanceButton->setToolTip(QStringLiteral("Improve only the primary goal for the selected workflow and task settings. The task will not start automatically."));
+    m_goalButtonRow->addWidget(m_enhanceButton);
 }
 
 void AgentTaskWizard::setProjectRootPath(const QString& projectRootPath) {

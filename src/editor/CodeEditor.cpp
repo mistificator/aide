@@ -3,6 +3,7 @@
 #include "../syntax/LexicalHighlighter.h"
 #include "../core/ConfigManager.h"
 #include "../ui/SkillSelectionComboBox.h"
+#include "../ui/PromptEnhancer.h"
 #include <QPainter>
 #include <QTextBlock>
 #include <QFile>
@@ -25,6 +26,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QTextOption>
+#include <QToolButton>
 #include <QStringDecoder>
 #include <QStringEncoder>
 #include <QCryptographicHash>
@@ -45,7 +47,10 @@ bool showWrappedPromptDialog(QWidget* parent,
                              bool showOutputTargetSelector = false,
                              bool initialOutputToWindow = false,
                              bool* outOutputToWindow = nullptr,
-                             const QString& windowModeLabelText = {}) {
+                             const QString& windowModeLabelText = {},
+                             PromptEnhancer* promptEnhancer = nullptr,
+                             const QString& activeFilePath = {},
+                             const QVector<AiChatMessage>& enhancementHistory = {}) {
     QDialog dlg(parent);
     dlg.setObjectName(QStringLiteral("customPromptDialog"));
     dlg.setWindowTitle(windowTitle);
@@ -139,10 +144,28 @@ bool showWrappedPromptDialog(QWidget* parent,
     lay->addWidget(edit, 1);
 
     auto* btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
-    if (auto* okBtn = btns->button(QDialogButtonBox::Ok)) {
+    auto* okBtn = btns->button(QDialogButtonBox::Ok);
+    if (okBtn) {
         okBtn->setText("Run Prompt");
     }
-    lay->addWidget(btns);
+    if (promptEnhancer) {
+        auto* enhanceButton = promptEnhancer->createButton(
+            &dlg, edit, okBtn,
+            [skillsCombo, activeFilePath, enhancementHistory]() {
+                PromptEnhancementRequest request;
+                request.activeFilePath = activeFilePath;
+                request.selectedSkills = skillsCombo ? skillsCombo->selectedSkillNames() : QStringList();
+                request.conversationHistory = enhancementHistory;
+                return request;
+            });
+        auto* buttonRow = new QHBoxLayout();
+        buttonRow->addWidget(enhanceButton);
+        buttonRow->addStretch();
+        buttonRow->addWidget(btns);
+        lay->addLayout(buttonRow);
+    } else {
+        lay->addWidget(btns);
+    }
 
     QObject::connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     QObject::connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
@@ -708,7 +731,9 @@ void CodeEditor::triggerCustomPromptWithText(const QString& initialPromptText,
                                  true,
                                  m_customPromptOutputToWindow,
                                  &outputToWindow,
-                                 windowLabelText) ||
+                                 windowLabelText,
+                                 m_promptEnhancer,
+                                 m_filePath) ||
         customInst.isEmpty()) {
         return;
     }
@@ -742,7 +767,19 @@ void CodeEditor::triggerFollowUpAiPrompt() {
             "Continue Last AI Request (Follow-up)",
             "Enter follow-up instructions for the LLM (previous conversation history is preserved):",
             ConfigManager::instance().lastCustomPrompt(),
-            &followUpInst) ||
+            &followUpInst,
+            false,
+            {},
+            {},
+            nullptr,
+            nullptr,
+            false,
+            false,
+            nullptr,
+            {},
+            m_promptEnhancer,
+            m_filePath,
+            m_lastAiHistory) ||
         followUpInst.isEmpty()) {
         return;
     }

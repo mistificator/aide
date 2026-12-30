@@ -10,6 +10,7 @@
 #include "FindReplaceDialog.h"
 #include "DiffViewerDialog.h"
 #include "PromptHistoryDock.h"
+#include "PromptEnhancer.h"
 #include "../core/ConfigManager.h"
 #include "../core/ProjectManager.h"
 #include "../core/SkillRegistry.h"
@@ -451,6 +452,7 @@ MainWindow::MainWindow(QWidget* parent)
     m_skillRegistry(new SkillRegistry(this)),
     m_aiProvider(new AiProvider(this)),
     m_taskQueue(new AiTaskQueue(m_aiProvider, this)),
+    m_promptEnhancer(new PromptEnhancer(m_taskQueue, m_projectMgr, this)),
     m_summaryWorker(new SummaryWorker(m_projectMgr, m_taskQueue, this)),
     m_webSearchManager(new WebSearchManager(this)),
     m_webPageFetcher(new WebPageFetcher(this)),
@@ -460,6 +462,9 @@ MainWindow::MainWindow(QWidget* parent)
     m_webSearchManager->setConfig(ConfigManager::instance().webSearchConfig());
     m_webPageFetcher->setConfig(m_webSearchManager->config().timeoutSec,
                                 m_webSearchManager->config().maxPageChars);
+    m_promptEnhancer->setOpenBuffersProvider([this]() { return collectOpenEditorBuffers(); });
+    connect(m_promptEnhancer, &PromptEnhancer::statusMessage, this,
+            [this](const QString& message) { statusBar()->showMessage(message, 7000); });
     setWindowTitle("AIDE - AI Development Environment");
     setWindowIcon(AppIcon::appIcon());
     resize(1400, 860);
@@ -1909,6 +1914,7 @@ void MainWindow::populateSyntaxMenu() {
 }
 
 void MainWindow::onActiveEditorChanged(CodeEditor* editor) {
+    if (editor) editor->setPromptEnhancer(m_promptEnhancer);
     updateAiActionsState();
     if (!editor) {
         m_inspectorDock->setActiveFile({});

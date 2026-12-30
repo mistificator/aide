@@ -51,6 +51,9 @@ int AiTaskQueue::estimateExpectedTokens(const AiTask& task) {
     case TaskTargetType::ProjectCustomPrompt:
         est = 1024;
         break;
+    case TaskTargetType::PromptEnhancement:
+        est = qBound(256, promptTok / 2, 2048);
+        break;
     case TaskTargetType::AgentStep:
         est = 2048;
         break;
@@ -402,7 +405,8 @@ void AiTaskQueue::cancelAllProjectTasks() {
     auto isProjectTask = [](const AiTask& task) {
         return task.targetType == TaskTargetType::FileSummary ||
                task.targetType == TaskTargetType::ProjectSummary ||
-               task.targetType == TaskTargetType::ProjectCustomPrompt;
+               task.targetType == TaskTargetType::ProjectCustomPrompt ||
+               task.targetType == TaskTargetType::PromptEnhancement;
     };
 
     QVector<AiTask> cancelled;

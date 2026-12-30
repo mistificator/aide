@@ -12,6 +12,7 @@ class QWidget;
 class QLabel;
 class QPushButton;
 class LexicalHighlighter;
+class PromptEnhancer;
 
 enum class AiEditAction {
     ExplainCode, RefactorCode, FindBugs, OptimizePerformance,
@@ -47,6 +48,7 @@ public:
     ProjectMode projectMode() const { return m_projectMode; }
     void setAvailableSkills(const QVector<SkillDefinition>& skills) { m_availableSkills = skills; }
     const QVector<SkillDefinition>& availableSkills() const { return m_availableSkills; }
+    void setPromptEnhancer(PromptEnhancer* enhancer) { m_promptEnhancer = enhancer; }
 
     void triggerAiAction(AiEditAction action);
     void triggerCustomPromptWithText(const QString& initialPromptText,
@@ -110,6 +112,7 @@ private:
     ColorScheme m_scheme;
     ProjectMode m_projectMode = ProjectMode::Code;
     QVector<SkillDefinition> m_availableSkills;
+    PromptEnhancer* m_promptEnhancer = nullptr;
     bool m_customPromptOutputToWindow = false;
 
     QWidget* m_busyBanner = nullptr;
