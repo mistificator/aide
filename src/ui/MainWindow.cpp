@@ -1843,8 +1843,12 @@ void MainWindow::onCompareUnsavedDiff(CodeEditor* targetEditor) {
         QMessageBox::information(this, "Diff Viewer", "No active document to compare.");
         return;
     }
-    DiffViewerDialog dlg(ed->displayName(), ed->savedDiskContent(), ed->toPlainText(), ed->syntaxLanguage(), this);
-    dlg.exec();
+    DiffViewerDialog dlg(ed->displayName(), ed->savedDiskContent(), ed->toPlainText(), ed->syntaxLanguage(), this,
+                         QStringLiteral("BEFORE (Saved on Disk)"),
+                         QStringLiteral("AFTER (Current Unsaved Buffer)"), true);
+    if (dlg.exec() == QDialog::Accepted) {
+        ed->replaceContentUnsaved(dlg.editedText());
+    }
 }
 
 void MainWindow::onEditorPreferences() {

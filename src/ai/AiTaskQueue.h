@@ -76,6 +76,7 @@ public:
     void setBackgroundTasksPaused(bool paused);
 
     QString enqueueTask(const AiTask& inputTask);
+    QString enqueueTaskNext(const AiTask& inputTask);
     void enqueueTasksBatch(const QVector<AiTask>& inputTasks);
 
     void cancelTaskForEditor(CodeEditor* editor);
@@ -122,6 +123,7 @@ private slots:
 
 private:
     static int estimateExpectedTokens(const AiTask& task);
+    QString enqueueTaskInternal(const AiTask& inputTask, bool placeNext);
     void prepareTaskDefaults(AiTask& task) const;
     void insertForegroundTask(const AiTask& task);
     void startBatchTimerIfNeeded();

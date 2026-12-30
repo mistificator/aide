@@ -95,6 +95,7 @@ private slots:
     void sessionBrowserAllowsResultWindowActivation();
     void diffViewerShowsBeforeAndAfter();
     void diffViewerSupportsEditingBlockActionsAndUndoRedo();
+    void diffViewerApprovalButtonReturnsEditedText();
     void promptResultStreamingModesAndSnippets();
     void projectFileSelectorPresets();
     void findReplaceSupportsOptionsRegexAndClosedDocuments();
@@ -1425,6 +1426,24 @@ void TestUiHelpers::diffViewerSupportsEditingBlockActionsAndUndoRedo() {
     triggerBlockAction(removedOnly, removedLeft, 1, QStringLiteral("diffInsertRemovedAbove"));
     QCOMPARE(removedOnly.editedText(), QStringLiteral("alpha\nremoved\nomega"));
     QCOMPARE(removedOnly.hunkCount(), 0);
+}
+
+void TestUiHelpers::diffViewerApprovalButtonReturnsEditedText() {
+    DiffViewerDialog dialog(QStringLiteral("file.cpp"), QStringLiteral("before"),
+                            QStringLiteral("after"), QStringLiteral("cpp"), nullptr,
+                            QStringLiteral("Before"), QStringLiteral("After"), true);
+    auto* rightPane = dialog.findChild<QPlainTextEdit*>(QStringLiteral("diffRightPane"));
+    auto* applyButton = dialog.findChild<QPushButton*>(QStringLiteral("diffApplyButton"));
+    QVERIFY(rightPane);
+    QVERIFY(applyButton);
+    dialog.show();
+    QCoreApplication::processEvents();
+    QVERIFY(applyButton->isVisible());
+
+    rightPane->setPlainText(QStringLiteral("edited proposal"));
+    applyButton->click();
+    QCOMPARE(dialog.result(), QDialog::Accepted);
+    QCOMPARE(dialog.editedText(), QStringLiteral("edited proposal"));
 }
 
 void TestUiHelpers::promptResultStreamingModesAndSnippets() {

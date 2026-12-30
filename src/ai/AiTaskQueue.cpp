@@ -164,6 +164,14 @@ bool AiTaskQueue::hasPendingOrActiveTask(TaskTargetType targetType, const QStrin
 }
 
 QString AiTaskQueue::enqueueTask(const AiTask& inputTask) {
+    return enqueueTaskInternal(inputTask, false);
+}
+
+QString AiTaskQueue::enqueueTaskNext(const AiTask& inputTask) {
+    return enqueueTaskInternal(inputTask, true);
+}
+
+QString AiTaskQueue::enqueueTaskInternal(const AiTask& inputTask, bool placeNext) {
     AiTask task = inputTask;
     prepareTaskDefaults(task);
     if (m_isLlmConnected) {
@@ -177,9 +185,14 @@ QString AiTaskQueue::enqueueTask(const AiTask& inputTask) {
                                   : ((m_isProcessing || !m_highQueue.isEmpty()) ? "Queued..." : "Generating...");
             task.targetEditor->setAiBusy(true, waitMsg);
         }
-        insertForegroundTask(task);
+        if (placeNext) {
+            m_highQueue.prepend(task);
+        } else {
+            insertForegroundTask(task);
+        }
     } else {
-        for (auto& existing : m_lowQueue) {
+        for (int i = 0; i < m_lowQueue.size(); ++i) {
+            AiTask& existing = m_lowQueue[i];
             if (existing.targetType == task.targetType &&
                 PathUtils::equal(existing.filePath, task.filePath)) {
                 existing.fileSha256 = task.fileSha256;
@@ -190,11 +203,19 @@ QString AiTaskQueue::enqueueTask(const AiTask& inputTask) {
                 existing.systemPrompt = task.systemPrompt;
                 existing.userPrompt = task.userPrompt;
                 existing.expectedTokens = task.expectedTokens;
+                const QString existingTaskId = existing.taskId;
+                if (placeNext) {
+                    m_lowQueue.prepend(m_lowQueue.takeAt(i));
+                }
                 emitStatus();
-                return existing.taskId;
+                return existingTaskId;
             }
         }
-        m_lowQueue.enqueue(task);
+        if (placeNext) {
+            m_lowQueue.prepend(task);
+        } else {
+            m_lowQueue.enqueue(task);
+        }
     }
 
     emitStatus();

@@ -4,6 +4,7 @@
 #include <QPlainTextEdit>
 #include <QTemporaryDir>
 #include <QTextCursor>
+#include <QPushButton>
 #include <QTimer>
 #include "agent/WorkspaceTools.h"
 #include "core/ProjectManager.h"
@@ -410,7 +411,9 @@ void TestWorkspaceTools::editedDiffContentIsAppliedToUnsavedBuffer() {
         QTextCursor cursor(rightPane->document());
         cursor.select(QTextCursor::Document);
         cursor.insertText(QStringLiteral("int value = 7;\n"));
-        dialog->accept();
+        auto* applyButton = dialog->findChild<QPushButton*>(QStringLiteral("diffApplyButton"));
+        QVERIFY(applyButton);
+        applyButton->click();
     });
     dialogTimer.start();
     const WorkspaceToolResult accepted = execute(tools, QStringLiteral("apply_patch"), patch);

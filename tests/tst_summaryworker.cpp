@@ -22,6 +22,7 @@ private slots:
     void failedChunkKeepsLastCompletedSummary();
     void nextChunkStartsAfterCheckpointIsSaved();
     void automaticQueueStopsAfterSuccessfulSummaries();
+    void batchKeepsFileChunksTogether();
     void batchSchedulingAndAutoSummaryFilter();
     void manualSummariesAreUserTasks();
     void automaticSummariesWaitForAgentSession();
@@ -416,6 +417,52 @@ void TestSummaryWorker::automaticQueueStopsAfterSuccessfulSummaries() {
     QTest::qWait(200);
     QVERIFY(queue.isIdle());
     QCOMPARE(server.requestCount(), completedRequests);
+}
+
+void TestSummaryWorker::batchKeepsFileChunksTogether() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QByteArray contentA(6000, 'A');
+    const QByteArray contentB(6000, 'B');
+    QVERIFY(TestUtils::writeFile(temp.filePath("a.cpp"), contentA));
+    QVERIFY(TestUtils::writeFile(temp.filePath("b.cpp"), contentB));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    FakeHttpResponse completed;
+    completed.contentType = "application/x-ndjson";
+    completed.body = QJsonDocument(QJsonObject{{QStringLiteral("response"), QStringLiteral("Compact summary")},
+                                               {QStringLiteral("done_reason"), QStringLiteral("stop")}})
+                         .toJson(QJsonDocument::Compact) + "\n";
+    server.setDefaultResponse(completed);
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    SummaryWorker worker(&project, &queue);
+    queue.setLlmConnected(true);
+    QCOMPARE(worker.scheduleFileSummariesBatch({{temp.filePath("a.cpp"), contentA},
+                                                {temp.filePath("b.cpp"), contentB}}, 64, 1024), 2);
+    QVERIFY(TestUtils::waitUntil([&] {
+        return project.fileContext(QStringLiteral("a.cpp")).summaryCreated &&
+               project.fileContext(QStringLiteral("b.cpp")).summaryCreated && queue.isIdle();
+    }, 20000));
+
+    QStringList sequence;
+    const QList<FakeHttpRequest> requests = server.requests();
+    for (const FakeHttpRequest& request : requests) {
+        const QString prompt = QJsonDocument::fromJson(request.body).object()
+                                   .value(QStringLiteral("prompt")).toString();
+        if (prompt.contains(QStringLiteral("source file a.cpp"))) sequence.append(QStringLiteral("a"));
+        if (prompt.contains(QStringLiteral("source file b.cpp"))) sequence.append(QStringLiteral("b"));
+    }
+    QCOMPARE(sequence.size(), server.requestCount());
+    QVERIFY(sequence.count(QStringLiteral("a")) >= 2);
+    QCOMPARE(sequence.count(QStringLiteral("a")), sequence.count(QStringLiteral("b")));
+    QStringList grouped = sequence;
+    std::sort(grouped.begin(), grouped.end());
+    QCOMPARE(sequence, grouped);
 }
 
 void TestSummaryWorker::batchSchedulingAndAutoSummaryFilter() {

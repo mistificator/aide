@@ -520,6 +520,7 @@ DiffViewerDialog::DiffViewerDialog(const QString& fileTitle,
         mainLay->addWidget(note);
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
         if (auto* apply = buttons->button(QDialogButtonBox::Ok)) {
+            apply->setObjectName(QStringLiteral("diffApplyButton"));
             apply->setText("Apply to Unsaved Buffer");
             apply->setDefault(true);
         }

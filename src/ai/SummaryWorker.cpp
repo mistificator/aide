@@ -290,7 +290,9 @@ void SummaryWorker::enqueueNextSummaryChunk(const QString& key) {
     task.systemPrompt = buildSystemPromptForNode(job.ownerSubRel);
     task.userPrompt = prompt;
     task.stream = true;
-    job.currentTaskId = m_taskQueue->enqueueTask(task);
+    job.currentTaskId = job.nextChunk > 0
+                            ? m_taskQueue->enqueueTaskNext(task)
+                            : m_taskQueue->enqueueTask(task);
     m_summaryTaskJobs.insert(job.currentTaskId, key);
 }
 
@@ -322,7 +324,7 @@ void SummaryWorker::enqueueSummaryContinuation(const QString& key,
     task.appendToPreviousOutput = true;
     task.previousOutput = partialSummary;
     task.stream = true;
-    job.currentTaskId = m_taskQueue->enqueueTask(task);
+    job.currentTaskId = m_taskQueue->enqueueTaskNext(task);
     m_summaryTaskJobs.insert(job.currentTaskId, key);
 }
 
