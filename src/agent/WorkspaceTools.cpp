@@ -3,6 +3,7 @@
 #include "WorkspaceSearch.h"
 #include "../core/ConfigManager.h"
 #include "../core/ProjectManager.h"
+#include "../core/PathUtils.h"
 #include "../editor/EditorTabWidget.h"
 #include "../ui/DiffViewerDialog.h"
 #include <QDir>
@@ -22,6 +23,7 @@ namespace {
 constexpr qint64 kMaxReadFileBytes = 8 * 1024 * 1024;
 constexpr int kMaxReadLines = 500;
 constexpr int kMaxReadChars = 50000;
+constexpr int kMaxReadSummaryChars = 50000;
 
 enum class LineMatchMode {
     TrailingWhitespace,
@@ -60,7 +62,7 @@ struct ClosestWindowResult {
 QString normalizedRelKey(const QString& path) {
     QString clean = QDir::cleanPath(path.trimmed()).replace('\\', '/');
     if (clean == QStringLiteral(".")) return {};
-    return clean.toLower();
+    return PathUtils::normalizedKey(clean);
 }
 
 bool pathInsideRoot(const QString& path, const QString& root) {
@@ -493,6 +495,104 @@ QVector<PatchMatchCandidate> findInlineWhitespaceCandidates(const QVector<TextLi
     return matches;
 }
 
+QString withoutWhitespace(const QString& text) {
+    QString result;
+    result.reserve(text.size());
+    for (const QChar ch : text) {
+        if (!ch.isSpace()) result.append(ch);
+    }
+    return result;
+}
+
+double editSimilarity(const QString& left, const QString& right) {
+    const QString a = withoutWhitespace(left);
+    const QString b = withoutWhitespace(right);
+    if (a == b) return 1.0;
+    if (a.isEmpty() || b.isEmpty()) return 0.0;
+
+    QVector<int> previous(b.size() + 1);
+    QVector<int> current(b.size() + 1);
+    for (int j = 0; j <= b.size(); ++j) previous[j] = j;
+    for (int i = 1; i <= a.size(); ++i) {
+        current[0] = i;
+        for (int j = 1; j <= b.size(); ++j) {
+            const int substitution = previous[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1);
+            current[j] = qMin(substitution, qMin(previous[j] + 1, current[j - 1] + 1));
+        }
+        std::swap(previous, current);
+    }
+    const int distance = previous[b.size()];
+    return 1.0 - static_cast<double>(distance) / static_cast<double>(qMax(a.size(), b.size()));
+}
+
+QVector<PatchMatchCandidate> findAnchoredMergeCandidates(const QString& before,
+                                                         const QVector<TextLineSpan>& spans,
+                                                         const QString& oldText,
+                                                         const QString& newText,
+                                                         QString* outReplacement) {
+    QVector<PatchMatchCandidate> matches;
+    const int sharedLimit = qMin(oldText.size(), newText.size());
+    int prefixSize = 0;
+    while (prefixSize < sharedLimit && oldText[prefixSize] == newText[prefixSize]) ++prefixSize;
+    int suffixSize = 0;
+    while (suffixSize < sharedLimit - prefixSize &&
+           oldText[oldText.size() - suffixSize - 1] == newText[newText.size() - suffixSize - 1]) {
+        ++suffixSize;
+    }
+
+    const int oldMiddleSize = oldText.size() - prefixSize - suffixSize;
+    const int newMiddleSize = newText.size() - prefixSize - suffixSize;
+    if (oldMiddleSize <= 0 || oldMiddleSize > 512 || newMiddleSize > 4096) return matches;
+
+    const QString oldMiddle = oldText.mid(prefixSize, oldMiddleSize);
+    const QString newMiddle = newText.mid(prefixSize, newMiddleSize);
+    const QString leftAnchor = oldText.left(prefixSize).right(24);
+    const QString rightAnchor = oldText.right(suffixSize).left(16);
+    const int leftWeight = leftAnchor.trimmed().size();
+    const int rightWeight = rightAnchor.trimmed().size();
+    if (leftWeight < 4 || rightWeight < 4 ||
+        (leftWeight < 8 && rightWeight < 8) || leftWeight + rightWeight < 12) {
+        return matches;
+    }
+
+    const int maxActualSize = qMin(1024, qMax(128, oldMiddleSize * 2 + 64));
+    const int minActualSize = qMax(1, oldMiddleSize / 2 - 64);
+    QSet<QString> seenSpans;
+    int leftOffset = 0;
+    while (leftOffset < before.size()) {
+        const int leftPos = before.indexOf(leftAnchor, leftOffset);
+        if (leftPos < 0) break;
+        const int middleStart = leftPos + leftAnchor.size();
+        int rightOffset = middleStart + minActualSize;
+        while (rightOffset <= middleStart + maxActualSize) {
+            const int rightPos = before.indexOf(rightAnchor, rightOffset);
+            if (rightPos < 0 || rightPos > middleStart + maxActualSize) break;
+            const int actualSize = rightPos - middleStart;
+            const QString actualMiddle = before.mid(middleStart, actualSize);
+            const double score = editSimilarity(oldMiddle, actualMiddle);
+            if (actualSize >= minActualSize && actualSize <= maxActualSize && score >= 0.72) {
+                const QString spanKey = QStringLiteral("%1:%2").arg(middleStart).arg(actualSize);
+                if (!seenSpans.contains(spanKey)) {
+                    seenSpans.insert(spanKey);
+                    matches.append({
+                        middleStart,
+                        actualSize,
+                        lineNumberForOffset(spans, middleStart),
+                        lineNumberForOffset(spans, qMax(middleStart, rightPos - 1))
+                    });
+                }
+            }
+            rightOffset = rightPos + 1;
+            if (matches.size() >= 64) break;
+        }
+        leftOffset = leftPos + 1;
+        if (matches.size() >= 64) break;
+    }
+
+    if (!matches.isEmpty() && outReplacement) *outReplacement = newMiddle;
+    return matches;
+}
+
 int pickCandidateByStartLineHint(const QVector<PatchMatchCandidate>& matches, int hintStartLine) {
     if (matches.size() == 1) return 0;
     if (matches.size() < 2 || hintStartLine <= 0) return -1;
@@ -513,6 +613,36 @@ int pickCandidateByStartLineHint(const QVector<PatchMatchCandidate>& matches, in
 
     if (bestIdx >= 0 && bestDist <= 25 &&
         (secondDist - bestDist >= 15 || (bestDist <= 5 && secondDist >= 15) || secondDist > bestDist * 3)) {
+        return bestIdx;
+    }
+    return -1;
+}
+
+int pickCandidateByLocationHint(const QVector<PatchMatchCandidate>& matches,
+                                int hintStartLine,
+                                int hintStartColumn,
+                                const QVector<TextLineSpan>& spans) {
+    if (matches.size() == 1) return 0;
+    if (hintStartColumn <= 0) return pickCandidateByStartLineHint(matches, hintStartLine);
+    if (hintStartLine <= 0 || hintStartLine > spans.size()) return -1;
+
+    int bestIdx = -1;
+    int bestDist = INT_MAX;
+    int secondDist = INT_MAX;
+    for (int i = 0; i < matches.size(); ++i) {
+        if (matches[i].startLine != hintStartLine) continue;
+        const int candidateColumn = matches[i].charStart - spans[hintStartLine - 1].startOffset + 1;
+        const int dist = qAbs(candidateColumn - hintStartColumn);
+        if (dist < bestDist) {
+            secondDist = bestDist;
+            bestDist = dist;
+            bestIdx = i;
+        } else if (dist < secondDist) {
+            secondDist = dist;
+        }
+    }
+    if (bestIdx >= 0 && bestDist <= 80 &&
+        (secondDist - bestDist >= 80 || (bestDist <= 10 && secondDist >= 40) || secondDist > bestDist * 3)) {
         return bestIdx;
     }
     return -1;
@@ -967,6 +1097,70 @@ WorkspaceToolResult failure(const QString& message, bool cancelled = false) {
     result.content = QStringLiteral("ERROR: ") + message;
     return result;
 }
+
+struct CurrentBufferSnapshot {
+    QString text;
+    int startLine = 0;
+    int endLine = 0;
+};
+
+CurrentBufferSnapshot currentBufferSnapshot(const QString& text, int focusStartLine, int focusEndLine) {
+    const QVector<TextLineSpan> spans = splitLinesWithOffsets(text);
+    CurrentBufferSnapshot snapshot;
+    if (spans.isEmpty()) return snapshot;
+
+    const int focusStart = qBound(0, focusStartLine - 1, static_cast<int>(spans.size()) - 1);
+    const int focusEnd = qBound(focusStart, focusEndLine - 1, static_cast<int>(spans.size()) - 1);
+    int start = qMax(0, focusStart - 2);
+    int end = qMin(static_cast<int>(spans.size()) - 1, focusEnd + 2);
+    constexpr int kMaxSnapshotLines = 22;
+    if (end - start + 1 > kMaxSnapshotLines) {
+        start = qBound(0, focusStart - 6, qMax(0, static_cast<int>(spans.size()) - kMaxSnapshotLines));
+        end = qMin(static_cast<int>(spans.size()) - 1, start + kMaxSnapshotLines - 1);
+    }
+
+    QStringList lines;
+    int chars = 0;
+    constexpr int kMaxSnapshotChars = 2200;
+    snapshot.startLine = start + 1;
+    for (int i = start; i <= end; ++i) {
+        const QString& row = spans[i].text;
+        if (!lines.isEmpty() && chars + row.size() + 1 > kMaxSnapshotChars) break;
+        lines.append(row.size() > kMaxSnapshotChars ? row.left(kMaxSnapshotChars) : row);
+        chars += row.size() + 1;
+        snapshot.endLine = i + 1;
+    }
+    snapshot.text = lines.join(QLatin1Char('\n'));
+    return snapshot;
+}
+
+WorkspaceToolResult alreadyAppliedResult(const QString& relativePath,
+                                         const QString& currentText,
+                                         const QString& currentSha,
+                                         int resultLine,
+                                         bool unsaved) {
+    const CurrentBufferSnapshot snapshot = currentBufferSnapshot(currentText, resultLine, resultLine);
+    WorkspaceToolResult result;
+    result.success = true;
+    result.content = QStringLiteral(
+                         "PATCH ALREADY APPLIED (NO-OP): %1\n"
+                         "SHA256 BEFORE: %2\n"
+                         "SHA256 AFTER: %2\n"
+                         "The requested resulting text is already present in the current buffer.\n"
+                         "CURRENT BUFFER TEXT (lines %3-%4):\n%5\n"
+                         "Do not retry this patch fragment. Continue with remaining references or other task steps.")
+                         .arg(relativePath, currentSha)
+                         .arg(snapshot.startLine)
+                         .arg(snapshot.endLine)
+                         .arg(snapshot.text);
+    result.data["path"] = relativePath;
+    result.data["sha256_before"] = currentSha;
+    result.data["sha256_after"] = currentSha;
+    result.data["actual_sha256"] = currentSha;
+    result.data["no_op"] = true;
+    result.data["unsaved"] = unsaved;
+    return result;
+}
 } // namespace
 
 WorkspaceTools::WorkspaceTools(ProjectManager* projectManager, EditorTabWidget* tabs, QObject* parent)
@@ -1016,16 +1210,17 @@ bool WorkspaceTools::isPathInScope(const QString& relativePath) const {
     if (m_accessPolicy.scope.isEmpty()) return true;
     if (!m_projectManager) return false;
     const QString rel = QDir::cleanPath(relativePath).replace('\\', '/');
-    if (rel.compare(m_accessPolicy.scope, Qt::CaseInsensitive) == 0) return true;
+    const Qt::CaseSensitivity pathCase = PathUtils::caseSensitivity();
+    if (rel.compare(m_accessPolicy.scope, pathCase) == 0) return true;
     const QString absoluteScope = QDir::cleanPath(m_projectManager->toAbsolutePath(m_accessPolicy.scope));
     if (QFileInfo(absoluteScope).isFile()) return false;
-    return rel.startsWith(m_accessPolicy.scope + '/', Qt::CaseInsensitive);
+    return rel.startsWith(m_accessPolicy.scope + '/', pathCase);
 }
 
 bool WorkspaceTools::isTargetFile(const QString& relativePath) const {
     if (m_accessPolicy.targetFile.isEmpty()) return false;
     const QString rel = QDir::cleanPath(relativePath).replace('\\', '/');
-    return rel.compare(m_accessPolicy.targetFile, Qt::CaseInsensitive) == 0;
+    return PathUtils::equal(rel, m_accessPolicy.targetFile);
 }
 
 bool WorkspaceTools::isPathAllowedForRead(const QString& relativePath) const {
@@ -1057,8 +1252,8 @@ QString WorkspaceTools::searchScope(const QJsonObject& arguments, QString* error
 QStringList WorkspaceTools::names() {
     return {QStringLiteral("search_files"), QStringLiteral("search_text"),
             QStringLiteral("outline_file"), QStringLiteral("read_file"),
-            QStringLiteral("apply_patch"), QStringLiteral("create_file"),
-            QStringLiteral("final")};
+            QStringLiteral("read_summary"), QStringLiteral("apply_patch"),
+            QStringLiteral("create_file"), QStringLiteral("final")};
 }
 
 QString WorkspaceTools::resolveExistingFile(const QString& path, QString* error) const {
@@ -1192,6 +1387,27 @@ QString WorkspaceTools::currentText(const QString& absolutePath, QString* error)
     return text;
 }
 
+QString WorkspaceTools::currentSummarySha256(const QString& absolutePath, QString* error) const {
+    if (m_tabs) {
+        if (auto* editor = m_tabs->findEditorByPath(absolutePath)) {
+            if (editor->document()->isModified()) {
+                return ProjectManager::computeSha256(editor->toPlainText().toUtf8());
+            }
+        }
+    }
+    QFile file(absolutePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error) *error = QStringLiteral("Cannot open source file to verify summary freshness: %1").arg(file.errorString());
+        return {};
+    }
+    const QByteArray content = file.readAll();
+    if (file.error() != QFileDevice::NoError) {
+        if (error) *error = QStringLiteral("Cannot read source file to verify summary freshness: %1").arg(file.errorString());
+        return {};
+    }
+    return ProjectManager::computeSha256(content);
+}
+
 WorkspaceToolResult WorkspaceTools::searchFiles(const QJsonObject& arguments) const {
     WorkspaceToolResult result;
     if (!m_projectManager || !m_projectManager->hasOpenProject()) return failure(QStringLiteral("No project is open."));
@@ -1227,13 +1443,13 @@ WorkspaceToolResult WorkspaceTools::searchFiles(const QJsonObject& arguments) co
 
         for (const QString& rel : m_projectManager->allProjectFileRelPaths()) {
             if (!scope.isEmpty() && scope != QStringLiteral(".") &&
-                !rel.startsWith(scopePrefix, Qt::CaseInsensitive) &&
-                rel.compare(scope, Qt::CaseInsensitive) != 0) {
+                !PathUtils::startsWith(rel, scopePrefix) &&
+                !PathUtils::equal(rel, scope)) {
                 continue;
             }
             const QString relToScope = scope.isEmpty()
                                            ? rel
-                                           : (rel.startsWith(scopePrefix, Qt::CaseInsensitive)
+                                           : (PathUtils::startsWith(rel, scopePrefix)
                                                   ? rel.mid(scopePrefix.size())
                                                   : QString());
             const int slashIdx = relToScope.lastIndexOf(QLatin1Char('/'));
@@ -1294,8 +1510,8 @@ WorkspaceToolResult WorkspaceTools::searchFiles(const QJsonObject& arguments) co
     bool truncated = false;
     for (const QString& rel : m_projectManager->allProjectFileRelPaths()) {
         if (!scope.isEmpty() && scope != QStringLiteral(".") &&
-            !rel.startsWith(scope + '/', Qt::CaseInsensitive) &&
-            rel.compare(scope, Qt::CaseInsensitive) != 0) {
+            !PathUtils::startsWith(rel, scope + '/') &&
+            !PathUtils::equal(rel, scope)) {
             continue;
         }
         if (!query.isEmpty()) {
@@ -1338,6 +1554,59 @@ WorkspaceToolResult WorkspaceTools::readFile(const QJsonObject& arguments) {
                                  : (start + 239);
     const int cappedEnd = qMin(static_cast<int>(lines.size()), start + kMaxReadLines - 1);
     const int end = qBound(start, requestedEnd, cappedEnd);
+    const QString rel = m_projectManager->toRelativePath(absolute);
+    const QString sha = ProjectManager::computeSha256(text.toUtf8());
+
+    const bool hasColumnRange = arguments.contains(QStringLiteral("start_column")) ||
+                                arguments.contains(QStringLiteral("end_column"));
+    if (hasColumnRange) {
+        if (start != end) {
+            return failure(QStringLiteral("Column ranges require start_line and end_line to identify the same line."));
+        }
+        const QString& sourceLine = lines[start - 1];
+        const int startColumn = qMax(1, arguments.value(QStringLiteral("start_column")).toInt(1));
+        const int requestedEndColumn = arguments.value(QStringLiteral("end_column")).toInt(startColumn + 399);
+        if (sourceLine.isEmpty()) {
+            return failure(QStringLiteral("Cannot read a column range from an empty line."));
+        }
+        if (startColumn > sourceLine.size() || requestedEndColumn < startColumn) {
+            return failure(QStringLiteral("Invalid column range for line %1 with %2 characters.")
+                               .arg(start)
+                               .arg(sourceLine.size()));
+        }
+        const int endColumn = qMin(sourceLine.size(), qMin(requestedEndColumn, startColumn + 3999));
+        const QString fragment = sourceLine.mid(startColumn - 1, endColumn - startColumn + 1);
+        const bool rangeLimited = startColumn > 1 || endColumn < sourceLine.size();
+
+        WorkspaceToolResult result;
+        result.success = true;
+        result.content = QStringLiteral(
+                             "FILE: %1\n"
+                             "SHA256 (entire current file/buffer): %2\n"
+                             "LINE: %3 OF %4\n"
+                             "COLUMNS: %5-%6 OF %7%8\n"
+                             "PARTIAL LINE CONTENT (exact source fragment, no display prefixes):\n"
+                             "%9")
+                             .arg(rel, sha)
+                             .arg(start)
+                             .arg(lines.size())
+                             .arg(startColumn)
+                             .arg(endColumn)
+                             .arg(sourceLine.size())
+                             .arg(rangeLimited ? QStringLiteral(" (partial; request another column range if needed)") : QString())
+                             .arg(fragment);
+        result.data["path"] = rel;
+        result.data["sha256"] = sha;
+        result.data["start_line"] = start;
+        result.data["end_line"] = start;
+        result.data["total_lines"] = lines.size();
+        result.data["start_column"] = startColumn;
+        result.data["end_column"] = endColumn;
+        result.data["line_length"] = sourceLine.size();
+        result.data["partial_line"] = true;
+        result.data["range_limited"] = rangeLimited;
+        return result;
+    }
 
     QStringList numbered;
     int chars = 0;
@@ -1360,9 +1629,6 @@ WorkspaceToolResult WorkspaceTools::readFile(const QJsonObject& arguments) {
                             ((requestedEnd > cappedEnd) || !hasExplicitEnd);
     const bool rangeLimited = charTruncated || lineCapHit;
 
-    const QString rel = m_projectManager->toRelativePath(absolute);
-    const QString sha = ProjectManager::computeSha256(text.toUtf8());
-
     WorkspaceToolResult result;
     result.success = true;
     result.content = QString("FILE: %1\nSHA256 (entire current file/buffer): %2\nLINES: %3-%4 OF %5%6\nCONTENT (the 'N: ' prefixes are display labels, not source text):\n%7")
@@ -1380,6 +1646,211 @@ WorkspaceToolResult WorkspaceTools::readFile(const QJsonObject& arguments) {
     result.data["end_line"] = actualEnd;
     result.data["total_lines"] = lines.size();
     result.data["range_limited"] = rangeLimited;
+    return result;
+}
+
+WorkspaceToolResult WorkspaceTools::readSummary(const QJsonObject& arguments) const {
+    QString requestedPath = arguments.value(QStringLiteral("path")).toString().trimmed();
+    if (requestedPath.isEmpty()) requestedPath = QStringLiteral("README.md");
+    QString pagePath = QDir::cleanPath(requestedPath).replace('\\', '/');
+    while (pagePath.startsWith(QStringLiteral("./"))) pagePath.remove(0, 2);
+    if (pagePath == QStringLiteral(".")) pagePath = QStringLiteral("README.md");
+    if (QDir::isAbsolutePath(requestedPath) || pagePath == QStringLiteral("..") ||
+        pagePath.startsWith(QStringLiteral("../")) || pagePath.startsWith(QLatin1Char('/'))) {
+        return failure(QStringLiteral("Summary wiki path must be project-relative and stay inside the project."));
+    }
+
+    auto finishPage = [&](QString markdown, const QString& kind) {
+        WorkspaceToolResult result;
+        result.success = true;
+        const bool truncated = markdown.size() > kMaxReadSummaryChars;
+        if (truncated) {
+            markdown = markdown.left(kMaxReadSummaryChars) +
+                       QStringLiteral("\n\n[Virtual wiki page truncated at 50000 characters.]");
+        }
+        result.content = QStringLiteral(
+                             "VIRTUAL PROJECT WIKI PAGE: %1\n"
+                             "Generated in memory from current project summaries; no Markdown file was exported.\n"
+                             "Summaries are navigation hints: verify implementation details in current source files.\n\n%2")
+                             .arg(pagePath, markdown);
+        result.data["path"] = pagePath;
+        result.data["kind"] = kind;
+        result.data["truncated"] = truncated;
+        return result;
+    };
+
+    auto wikiPathForSource = [](const QString& sourceRel) {
+        const QFileInfo info(sourceRel);
+        const QString fileName = info.fileName().compare(QStringLiteral("README.md"), Qt::CaseInsensitive) == 0
+                                     ? info.fileName() + QStringLiteral(".summary.md")
+                                     : info.fileName() + QStringLiteral(".md");
+        const QString dir = (info.path() == QStringLiteral(".") || info.path().isEmpty()) ? QString() : info.path();
+        return dir.isEmpty() ? fileName : dir + QLatin1Char('/') + fileName;
+    };
+    auto relativePageLink = [&](const QString& fromDir, const QString& targetPage) {
+        const QString root = m_projectManager->projectRootPath();
+        const QString fromAbs = fromDir.isEmpty() ? root : QDir(root).filePath(fromDir);
+        return QDir(fromAbs).relativeFilePath(QDir(root).filePath(targetPage)).replace('\\', '/');
+    };
+    auto hasSummary = [&](const QString& sourceRel) {
+        const FileContextData context = m_projectManager->fileContext(sourceRel);
+        return context.summaryCreated || !context.aiSummary.trimmed().isEmpty();
+    };
+
+    const QFileInfo pageInfo(pagePath);
+    if (pageInfo.fileName().compare(QStringLiteral("README.md"), Qt::CaseInsensitive) == 0) {
+        const QString scope = (pageInfo.path() == QStringLiteral(".") || pageInfo.path().isEmpty())
+                                  ? QString()
+                                  : pageInfo.path();
+        if (!scope.isEmpty() && !m_projectManager->isSubprojectDir(scope)) {
+            return failure(QStringLiteral("No project or indexed subproject summary exists at wiki page: %1").arg(pagePath));
+        }
+
+        QString markdown;
+        if (scope.isEmpty()) {
+            QString title = QDir(m_projectManager->projectRootPath()).dirName();
+            if (title.isEmpty()) title = m_projectManager->projectRootPath();
+            markdown = QStringLiteral("# Project Wiki: %1\n\n").arg(title);
+        } else {
+            markdown = QStringLiteral("# Subproject: `%1`\n\n").arg(scope);
+            markdown += QStringLiteral("[← Project Wiki Home](%1)").arg(relativePageLink(scope, QStringLiteral("README.md")));
+            const QStringList parts = scope.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+            if (parts.size() > 1) {
+                const QString parent = parts.mid(0, parts.size() - 1).join(QLatin1Char('/'));
+                markdown += QStringLiteral(" | [↑ Parent Subproject `%1`](%2)")
+                                .arg(parent, relativePageLink(scope, parent + QStringLiteral("/README.md")));
+            }
+            markdown += QStringLiteral("\n\n");
+        }
+
+        const bool dirty = m_projectManager->isProjectSummaryDirty(scope);
+        markdown += QStringLiteral("- **Scope:** `%1`\n").arg(scope.isEmpty() ? QStringLiteral("Root") : scope);
+        markdown += QStringLiteral("- **Summary status:** %1\n\n")
+                        .arg(dirty ? QStringLiteral("Possibly outdated (marked dirty); broad architecture hints only")
+                                   : QStringLiteral("Current broad architecture summary"));
+        const QString instructions = m_projectManager->projectSystemPrompt(scope).trimmed();
+        if (!instructions.isEmpty()) {
+            markdown += QStringLiteral("## System Prompt / Instructions\n\n%1\n\n").arg(instructions);
+        }
+        markdown += QStringLiteral("## Architecture Summary\n\n");
+        const QString summary = m_projectManager->projectSummary(scope).trimmed();
+        markdown += summary.isEmpty()
+                        ? QStringLiteral("*(No synthesized architecture summary for this scope yet.)*\n\n")
+                        : summary + QStringLiteral("\n\n");
+
+        const QStringList children = m_projectManager->directChildSubprojects(scope);
+        QStringList childLinks;
+        for (const QString& child : children) {
+            if (!m_projectManager->isSubprojectDir(child)) continue;
+            childLinks.append(QStringLiteral("- [`%1`](%2)")
+                                  .arg(child, relativePageLink(scope, child + QStringLiteral("/README.md"))));
+        }
+        if (!childLinks.isEmpty()) {
+            markdown += QStringLiteral("## Subprojects\n\n%1\n\n").arg(childLinks.join(QLatin1Char('\n')));
+        }
+
+        QStringList directFiles;
+        QStringList completeIndex;
+        QJsonArray directFilePages;
+        const QStringList allFiles = m_projectManager->allProjectFileRelPaths();
+        for (const QString& sourceRel : allFiles) {
+            if (!hasSummary(sourceRel) || !isPathAllowedForRead(sourceRel)) continue;
+            const QString summaryPage = wikiPathForSource(sourceRel);
+            const QString link = QStringLiteral("- [`%1`](%2)")
+                                     .arg(sourceRel, relativePageLink(scope, summaryPage));
+            if (m_projectManager->owningProjectRelPathForFile(sourceRel).compare(scope, PathUtils::caseSensitivity()) == 0) {
+                directFiles.append(link);
+                directFilePages.append(summaryPage);
+            }
+            if (scope.isEmpty()) completeIndex.append(link);
+        }
+        if (!directFiles.isEmpty()) {
+            markdown += QStringLiteral("## Indexed File Summaries in this Scope\n\n"
+                                       "Freshness is verified against the current source whenever a page is opened.\n\n%1\n\n")
+                            .arg(directFiles.join(QLatin1Char('\n')));
+        }
+        if (scope.isEmpty() && !completeIndex.isEmpty()) {
+            markdown += QStringLiteral("## Complete Index of Summarized Project Files\n\n%1\n\n")
+                            .arg(completeIndex.join(QLatin1Char('\n')));
+        }
+
+        WorkspaceToolResult result = finishPage(markdown, scope.isEmpty() ? QStringLiteral("project") : QStringLiteral("subproject"));
+        result.data["scope"] = scope;
+        result.data["dirty"] = dirty;
+        result.data["file_pages"] = directFilePages;
+        return result;
+    }
+
+    QString sourceRel;
+    if (pageInfo.fileName().compare(QStringLiteral("README.md.summary.md"), Qt::CaseInsensitive) == 0) {
+        sourceRel = pagePath.left(pagePath.size() - QStringLiteral(".summary.md").size());
+    } else if (pagePath.endsWith(QStringLiteral(".md"), Qt::CaseInsensitive)) {
+        sourceRel = pagePath.left(pagePath.size() - 3);
+    }
+    if (sourceRel.isEmpty()) {
+        return failure(QStringLiteral("Invalid summary wiki page. Use README.md, <subproject>/README.md, or <source-path>.md."));
+    }
+
+    QString error;
+    const QString sourceAbs = resolveExistingFile(sourceRel, &error);
+    if (sourceAbs.isEmpty()) return failure(error);
+    sourceRel = m_projectManager->toRelativePath(sourceAbs);
+    const FileContextData context = m_projectManager->fileContext(sourceRel);
+    if (!context.summaryCreated && context.aiSummary.trimmed().isEmpty()) {
+        return failure(QStringLiteral("No summary has been created for source file: %1").arg(sourceRel));
+    }
+
+    const QString currentSha = currentSummarySha256(sourceAbs, &error);
+    if (!error.isEmpty()) return failure(error);
+    if (context.sha256.isEmpty() || currentSha.compare(context.sha256, Qt::CaseInsensitive) != 0) {
+        WorkspaceToolResult result = failure(
+            QStringLiteral("OUTDATED SUMMARY HIDDEN: the saved summary for %1 does not match the current source file or open buffer.\n"
+                           "Summary SHA-256: %2\nCurrent source SHA-256: %3\n"
+                           "Read the current source with read_file or rebuild the file summary before using this wiki page.")
+                .arg(sourceRel, context.sha256.isEmpty() ? QStringLiteral("(missing)") : context.sha256, currentSha));
+        result.data["error_code"] = QStringLiteral("summary_outdated");
+        result.data["path"] = pagePath;
+        result.data["source_path"] = sourceRel;
+        result.data["summary_sha256"] = context.sha256;
+        result.data["actual_sha256"] = currentSha;
+        return result;
+    }
+
+    const QFileInfo sourceInfo(sourceRel);
+    const QString sourceDir = (sourceInfo.path() == QStringLiteral(".") || sourceInfo.path().isEmpty())
+                                  ? QString()
+                                  : sourceInfo.path();
+    QString markdown = QStringLiteral("# `%1`\n\n").arg(sourceInfo.fileName());
+    const QString scopeReadme = context.subprojectRelPath.isEmpty()
+                                    ? QStringLiteral("README.md")
+                                    : context.subprojectRelPath + QStringLiteral("/README.md");
+    markdown += QStringLiteral("[← Project Wiki Home](%1) | [↑ Scope `%2`](%3)\n\n")
+                    .arg(relativePageLink(sourceDir, QStringLiteral("README.md")),
+                         context.subprojectRelPath.isEmpty() ? QStringLiteral("Root") : context.subprojectRelPath,
+                         relativePageLink(sourceDir, scopeReadme));
+    markdown += QStringLiteral("---\n\n- **Source Path:** `%1`\n").arg(sourceRel);
+    markdown += QStringLiteral("- **Subproject Scope:** `%1`\n")
+                    .arg(context.subprojectRelPath.isEmpty() ? QStringLiteral("Root") : context.subprojectRelPath);
+    markdown += QStringLiteral("- **Freshness:** SHA-256 verified against the current source file or open buffer\n");
+    markdown += QStringLiteral("- **SHA-256:** `%1`\n").arg(currentSha);
+    if (!context.llmModel.isEmpty()) markdown += QStringLiteral("- **LLM Model:** `%1`\n").arg(context.llmModel);
+    if (context.updatedAt.isValid()) {
+        markdown += QStringLiteral("- **Updated:** %1 UTC\n")
+                        .arg(context.updatedAt.toUTC().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")));
+    }
+    if (!context.userPrompt.trimmed().isEmpty()) {
+        markdown += QStringLiteral("\n## Document Instructions\n\n%1\n").arg(context.userPrompt.trimmed());
+    }
+    markdown += QStringLiteral("\n## AI Summary\n\n");
+    markdown += context.aiSummary.trimmed().isEmpty()
+                    ? QStringLiteral("*(Summary marked as intentionally empty / cleared.)*\n")
+                    : context.aiSummary.trimmed() + QLatin1Char('\n');
+
+    WorkspaceToolResult result = finishPage(markdown, QStringLiteral("file"));
+    result.data["source_path"] = sourceRel;
+    result.data["scope"] = context.subprojectRelPath;
+    result.data["sha256"] = currentSha;
+    result.data["fresh"] = true;
     return result;
 }
 
@@ -1553,6 +2024,7 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
         }
     } else {
         int hintStartLine = qMax(0, arguments.value(QStringLiteral("start_line")).toInt(0));
+        const int hintStartColumn = qMax(0, arguments.value(QStringLiteral("start_column")).toInt(0));
         if (hintStartLine == 0) {
             if (insertPos == PatchInsertPosition::Start) {
                 hintStartLine = 1;
@@ -1627,12 +2099,20 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
             }
         }
 
+        // Level 7: merge one changed fragment between unique anchors, preserving the current surrounding text
+        if (matches.isEmpty()) {
+            matches = findAnchoredMergeCandidates(workingBefore, spans, oldText, newText, &replacementText);
+            if (!matches.isEmpty()) {
+                matchMode = QStringLiteral("anchored_merge");
+            }
+        }
+
         // Resolve unique match (or disambiguate via optional start_line)
         int chosenIdx = -1;
         if (matches.size() == 1) {
             chosenIdx = 0;
         } else if (matches.size() > 1) {
-            chosenIdx = pickCandidateByStartLineHint(matches, hintStartLine);
+            chosenIdx = pickCandidateByLocationHint(matches, hintStartLine, hintStartColumn, spans);
         }
 
         if (matches.size() > 1 && chosenIdx < 0) {
@@ -1659,7 +2139,7 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
                 QStringLiteral("PATCH NOT APPLIED: old_text occurs more than once (%1 places in %2).\n"
                                "Matches:\n%3\n"
                                "Current SHA256: %4\n"
-                               "Next step: Do NOT call read_file unless needed. Add 2-3 surrounding lines from the intended match (or pass \"start_line\") and retry apply_patch.")
+                               "Next step: Do NOT call read_file unless needed. Add unique surrounding context, pass \"start_line\", or pass \"start_line\" with \"start_column\" for a long single line, then retry apply_patch.")
                     .arg(matches.size())
                     .arg(rel, matchList.join(QLatin1Char('\n')), actualSha));
             res.data["error_code"] = QStringLiteral("multiple_matches");
@@ -1670,6 +2150,15 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
         }
 
         if (matches.isEmpty()) {
+            if (oldText != newText && !newText.isEmpty()) {
+                const QVector<PatchMatchCandidate> resultingMatches =
+                    findExactCandidates(workingBefore, spans, newText);
+                if (resultingMatches.size() == 1) {
+                    return alreadyAppliedResult(rel, workingBefore, actualSha,
+                                                resultingMatches.first().startLine,
+                                                m_changedPaths.contains(patchKey));
+                }
+            }
             if (oldText == newText) {
                 return failure(QStringLiteral("old_text and new_text are identical."));
             }
@@ -1711,12 +2200,12 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
                                                : QString();
 
                 WorkspaceToolResult res = failure(
-                    QStringLiteral("PATCH NOT APPLIED: old_text was not found verbatim in %1.\n"
+                    QStringLiteral("PATCH NOT APPLIED: old_text was not found verbatim and no safe anchored merge was possible in %1.\n"
                                    "%2\n"
                                    "Closest match in file: lines %3-%4. Current SHA256: %5\n"
                                    "ACTUAL FILE TEXT (lines %3-%4, copy verbatim into old_text):\n"
                                    "%6\n"
-                                   "Next step: Do NOT call read_file for these lines. %7Copy the exact 3-6 lines you need from ACTUAL FILE TEXT above into old_text, keep your edit minimal, and call apply_patch again.")
+                                   "Next step: Do NOT call read_file for these lines. %7Copy a short unique snippet (3-6 lines, or a substring for minified/one-line files) from ACTUAL FILE TEXT above into old_text, keep one logical change per patch, and call apply_patch again.")
                         .arg(rel, closest.mismatchReason)
                         .arg(ctxStart + 1)
                         .arg(actualSnippetEnd + 1)
@@ -1733,7 +2222,7 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
             WorkspaceToolResult res = failure(
                 QStringLiteral("PATCH NOT APPLIED: old_text was not found in %1 (no close match found).\n"
                                "Current SHA256: %2\n"
-                               "Next step: Verify the file and line location with search_text or read_file, then retry apply_patch with a short 3-6 line verbatim old_text without 'N: ' display prefixes.")
+                               "Next step: Verify the location with search_text or read_file (use start_column/end_column for a long single line), then retry apply_patch with a short unique old_text substring or 3-6 line fragment and one logical change.")
                     .arg(rel, actualSha));
             res.data["error_code"] = QStringLiteral("old_text_not_found");
             res.data["path"] = rel;
@@ -1752,7 +2241,9 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
         const bool needsIndentAdjust = (matchMode == QStringLiteral("indent_adjusted") ||
                                         matchMode == QStringLiteral("whitespace_normalized"));
 
-        if (isLineBasedMode) {
+        if (matchMode == QStringLiteral("anchored_merge")) {
+            // replacementText already contains only the changed middle fragment
+        } else if (isLineBasedMode) {
             if (newText.isEmpty()) {
                 replacementText.clear();
             } else {
@@ -1801,7 +2292,8 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
         }
 
         if (matchedOriginalSlice == replacementText) {
-            return failure(QStringLiteral("old_text and new_text are identical."));
+            return alreadyAppliedResult(rel, workingBefore, actualSha, chosen.startLine,
+                                        m_changedPaths.contains(patchKey));
         }
 
         workingAfter = workingBefore;
@@ -1878,6 +2370,13 @@ WorkspaceToolResult WorkspaceTools::applyPatch(const QJsonObject& arguments) {
     }
     result.content = QString("PATCH APPLIED TO UNSAVED EDITOR BUFFER: %1\nSHA256 BEFORE: %2\nSHA256 AFTER: %3\nThe user must review and save the tab; AIDE did not write the file to disk.%4")
                          .arg(rel, actualSha, shaAfter, modeNote);
+    const CurrentBufferSnapshot snapshot = currentBufferSnapshot(appliedContent, resultStartLine, resultEndLine);
+    result.content += QStringLiteral(
+                          "\nCURRENT BUFFER TEXT AFTER PATCH (lines %1-%2):\n%3\n"
+                          "This buffer version supersedes all earlier read_file results for %4 before this patch.")
+                          .arg(snapshot.startLine)
+                          .arg(snapshot.endLine)
+                          .arg(snapshot.text, rel);
     result.data["path"] = rel;
     result.data["sha256_before"] = actualSha;
     result.data["sha256_after"] = shaAfter;
@@ -2145,6 +2644,7 @@ void WorkspaceTools::execute(const QString& requestId, const QString& name, cons
     WorkspaceToolResult result;
     if (name == QStringLiteral("search_files")) result = searchFiles(arguments);
     else if (name == QStringLiteral("read_file")) result = readFile(arguments);
+    else if (name == QStringLiteral("read_summary")) result = readSummary(arguments);
     else if (name == QStringLiteral("outline_file")) result = outlineFile(arguments);
     else if (name == QStringLiteral("apply_patch")) result = applyPatch(arguments);
     else if (name == QStringLiteral("create_file")) result = createFile(arguments);

@@ -21,6 +21,7 @@ struct FakeHttpResponse {
     QByteArray contentType = "application/json";
     QByteArray body;
     QList<QByteArray> chunks;
+    QList<QPair<QByteArray, QByteArray>> additionalHeaders;
     int delayMs = 0;
     int chunkIntervalMs = 0;
 };

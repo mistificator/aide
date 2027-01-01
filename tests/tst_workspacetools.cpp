@@ -4,6 +4,7 @@
 #include <QPlainTextEdit>
 #include <QTemporaryDir>
 #include <QTextCursor>
+#include <QPushButton>
 #include <QTimer>
 #include "agent/WorkspaceTools.h"
 #include "core/ProjectManager.h"
@@ -20,9 +21,11 @@ private slots:
     void noProjectAndToolRegistry();
     void searchFilesScopeAndLimits();
     void readFileRangesHashesAndBinaryRejection();
+    void summaryWikiVerifiesFreshnessAndSupportsSubprojects();
     void outlinesAndAsynchronousTextSearch();
     void readOnlyAndPatchValidation();
     void approvedPatchChangesOnlyUnsavedBuffer();
+    void patchReportsCurrentBufferAndAlreadyAppliedNoOps();
     void editedDiffContentIsAppliedToUnsavedBuffer();
     void createFileUsesEmptyDiffAndSupportsFollowupPatch();
     void numberedPatchFragmentIsNormalizedSafely();
@@ -30,6 +33,9 @@ private slots:
     void patchHandlesTabsAndInternalWhitespaceDifferences();
     void patchInsertsAtFileBoundariesEmptyFileAndPreservesBom();
     void patchDisambiguatesDuplicatesWithStartLineAndReportsDiagnostics();
+    void readFileAndSearchSupportLongLineColumnRanges();
+    void patchAnchoredMergeHandlesSvgJsonAndHtml();
+    void patchAnchoredMergeUsesColumnHintsAndRejectsUnsafeCases();
     void targetFilePolicyAllowsReadingTargetOutsideScopeAndBlocksOtherWrites();
     void searchSupportsDirsOnlyFilesOnlyPerFileCapGlobAndIgnores();
 
@@ -68,8 +74,8 @@ void TestWorkspaceTools::noProjectAndToolRegistry() {
     WorkspaceTools tools(&project, nullptr);
     QCOMPARE(WorkspaceTools::names(), (QStringList{QStringLiteral("search_files"), QStringLiteral("search_text"),
                                                    QStringLiteral("outline_file"), QStringLiteral("read_file"),
-                                                   QStringLiteral("apply_patch"), QStringLiteral("create_file"),
-                                                   QStringLiteral("final")}));
+                                                   QStringLiteral("read_summary"), QStringLiteral("apply_patch"),
+                                                   QStringLiteral("create_file"), QStringLiteral("final")}));
     const WorkspaceToolResult noProject = execute(tools, QStringLiteral("read_file"), {{QStringLiteral("path"), QStringLiteral("a.cpp")}});
     QVERIFY(!noProject.success);
     QVERIFY(noProject.content.contains(QStringLiteral("No project")));
@@ -141,6 +147,107 @@ void TestWorkspaceTools::readFileRangesHashesAndBinaryRejection() {
         result = execute(tools, QStringLiteral("read_file"), {{QStringLiteral("path"), path}});
         QVERIFY(!result.success);
     }
+}
+
+void TestWorkspaceTools::summaryWikiVerifiesFreshnessAndSupportsSubprojects() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString mainPath = temp.filePath("src/main.cpp");
+    const QByteArray mainContent("int main() { return 1; }\n");
+    const QByteArray libContent("int item() { return 2; }\n");
+    const QByteArray readmeContent("# Fixture\n");
+    QVERIFY(TestUtils::writeFile(mainPath, mainContent));
+    QVERIFY(TestUtils::writeFile(temp.filePath("lib/item.cpp"), libContent));
+    QVERIFY(TestUtils::writeFile(temp.filePath("outside/secret.cpp"), "int secret() {}\n"));
+    QVERIFY(TestUtils::writeFile(temp.filePath("README.md"), readmeContent));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    QVERIFY(project.createSubproject(QStringLiteral("lib")));
+    QVERIFY(project.createSubproject(QStringLiteral("outside")));
+    project.setProjectSummary(QStringLiteral("Root architecture"), QStringLiteral("model"));
+    project.setProjectSummary(QStringLiteral("Library architecture"), QStringLiteral("model"), QStringLiteral("lib"));
+    project.setProjectSummary(QStringLiteral("Outside architecture"), QStringLiteral("model"), QStringLiteral("outside"));
+    project.updateFileSummary(QStringLiteral("src/main.cpp"), ProjectManager::computeSha256(mainContent),
+                              QStringLiteral("model"), QStringLiteral("Fresh main summary"));
+    project.updateFileSummary(QStringLiteral("lib/item.cpp"), ProjectManager::computeSha256(libContent),
+                              QStringLiteral("model"), QStringLiteral("Fresh library summary"));
+    project.updateFileSummary(QStringLiteral("README.md"), ProjectManager::computeSha256(readmeContent),
+                              QStringLiteral("model"), QStringLiteral("Readme summary"));
+    WorkspaceTools tools(&project, nullptr);
+
+    WorkspaceToolResult result = execute(tools, QStringLiteral("read_summary"),
+                                         {{QStringLiteral("path"), QStringLiteral("README.md")}});
+    QVERIFY2(result.success, qPrintable(result.content));
+    QCOMPARE(result.data.value(QStringLiteral("kind")).toString(), QStringLiteral("project"));
+    QVERIFY(result.content.contains(QStringLiteral("Root architecture")));
+    QVERIFY(result.content.contains(QStringLiteral("lib/README.md")));
+    QVERIFY(result.content.contains(QStringLiteral("src/main.cpp.md")));
+    QVERIFY(result.content.contains(QStringLiteral("README.md.summary.md")));
+    QVERIFY(result.content.contains(QStringLiteral("Possibly outdated")));
+
+    result = execute(tools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("lib/README.md")}});
+    QVERIFY2(result.success, qPrintable(result.content));
+    QCOMPARE(result.data.value(QStringLiteral("kind")).toString(), QStringLiteral("subproject"));
+    QCOMPARE(result.data.value(QStringLiteral("scope")).toString(), QStringLiteral("lib"));
+    QVERIFY(result.content.contains(QStringLiteral("Library architecture")));
+    QVERIFY(result.content.contains(QStringLiteral("Freshness is verified")));
+
+    result = execute(tools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("src/main.cpp.md")}});
+    QVERIFY2(result.success, qPrintable(result.content));
+    QVERIFY(result.data.value(QStringLiteral("fresh")).toBool());
+    QCOMPARE(result.data.value(QStringLiteral("sha256")).toString(), ProjectManager::computeSha256(mainContent));
+    QVERIFY(result.content.contains(QStringLiteral("Fresh main summary")));
+    QVERIFY(!QFileInfo::exists(temp.filePath("src/main.cpp.md")));
+
+    result = execute(tools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("README.md.summary.md")}});
+    QVERIFY2(result.success, qPrintable(result.content));
+    QCOMPARE(result.data.value(QStringLiteral("source_path")).toString(), QStringLiteral("README.md"));
+    QVERIFY(result.content.contains(QStringLiteral("Readme summary")));
+    QVERIFY(!QFileInfo::exists(temp.filePath("README.md.summary.md")));
+
+    const QByteArray changedContent("int main() { return 99; }\n");
+    QVERIFY(TestUtils::writeFile(mainPath, changedContent));
+    result = execute(tools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("src/main.cpp.md")}});
+    QVERIFY(!result.success);
+    QCOMPARE(result.data.value(QStringLiteral("error_code")).toString(), QStringLiteral("summary_outdated"));
+    QCOMPARE(result.data.value(QStringLiteral("actual_sha256")).toString(), ProjectManager::computeSha256(changedContent));
+    QVERIFY(result.content.contains(QStringLiteral("OUTDATED SUMMARY HIDDEN")));
+    QVERIFY(!result.content.contains(QStringLiteral("Fresh main summary")));
+
+    EditorTabWidget tabs;
+    CodeEditor* editor = tabs.openFile(mainPath);
+    QVERIFY(editor);
+    editor->replaceContentUnsaved(QStringLiteral("int main() { return UNSAVED; }\n"));
+    WorkspaceTools bufferTools(&project, &tabs);
+    result = execute(bufferTools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("src/main.cpp.md")}});
+    QVERIFY(!result.success);
+    QVERIFY(!result.content.contains(QStringLiteral("Fresh main summary")));
+    const QByteArray bufferContent = editor->toPlainText().toUtf8();
+    project.updateFileSummary(QStringLiteral("src/main.cpp"), ProjectManager::computeSha256(bufferContent),
+                              QStringLiteral("model"), QStringLiteral("Fresh buffer summary"));
+    result = execute(bufferTools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("src/main.cpp.md")}});
+    QVERIFY2(result.success, qPrintable(result.content));
+    QVERIFY(result.content.contains(QStringLiteral("Fresh buffer summary")));
+    QCOMPARE(TestUtils::readFile(mainPath), changedContent);
+
+    bufferTools.setAccessPolicy({QStringLiteral("src"), {}, true, 0});
+    result = execute(bufferTools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("outside/README.md")}});
+    QVERIFY2(result.success, qPrintable(result.content));
+    QVERIFY(result.content.contains(QStringLiteral("Outside architecture")));
+    result = execute(bufferTools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("lib/item.cpp.md")}});
+    QVERIFY(!result.success);
+    QVERIFY(result.content.contains(QStringLiteral("outside the task-authorized")));
+    result = execute(bufferTools, QStringLiteral("read_summary"),
+                     {{QStringLiteral("path"), QStringLiteral("../README.md")}});
+    QVERIFY(!result.success);
 }
 
 void TestWorkspaceTools::outlinesAndAsynchronousTextSearch() {
@@ -234,8 +341,9 @@ void TestWorkspaceTools::readOnlyAndPatchValidation() {
     patch.insert(QStringLiteral("old_text"), QStringLiteral("unique"));
     patch.insert(QStringLiteral("new_text"), QStringLiteral("unique"));
     result = execute(tools, QStringLiteral("apply_patch"), patch);
-    QVERIFY(!result.success);
-    QVERIFY(result.content.contains(QStringLiteral("identical")));
+    QVERIFY(result.success);
+    QVERIFY(result.data.value(QStringLiteral("no_op")).toBool());
+    QVERIFY(result.content.contains(QStringLiteral("PATCH ALREADY APPLIED (NO-OP)")));
 
     patch.insert(QStringLiteral("old_text"), QString(200001, QChar('x')));
     patch.insert(QStringLiteral("new_text"), QStringLiteral("replacement"));
@@ -279,6 +387,59 @@ void TestWorkspaceTools::approvedPatchChangesOnlyUnsavedBuffer() {
     QVERIFY(limited.content.contains(QStringLiteral("limit")));
 }
 
+void TestWorkspaceTools::patchReportsCurrentBufferAndAlreadyAppliedNoOps() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/a.cpp");
+    const QByteArray before("int value = 1;\nint other = 0;\n");
+    const QByteArray after("int value = 42;\nint other = 0;\n");
+    QVERIFY(TestUtils::writeFile(path, before));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setAccessPolicy({QStringLiteral("src"), {}, false, 1});
+    tools.setDiffApprovalRequired(false);
+
+    QJsonObject patch{{QStringLiteral("path"), QStringLiteral("src/a.cpp")},
+                      {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before)},
+                      {QStringLiteral("old_text"), QStringLiteral("value = 1")},
+                      {QStringLiteral("new_text"), QStringLiteral("value = 42")}};
+    const WorkspaceToolResult applied = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY2(applied.success, qPrintable(applied.content));
+    QVERIFY(applied.content.contains(QStringLiteral("CURRENT BUFFER TEXT AFTER PATCH")));
+    QVERIFY(applied.content.contains(QStringLiteral("int value = 42;")));
+    QVERIFY(applied.content.contains(QStringLiteral("supersedes all earlier read_file results")));
+
+    patch.insert(QStringLiteral("expected_sha256"), applied.data.value(QStringLiteral("sha256_after")));
+    const WorkspaceToolResult repeated = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY2(repeated.success, qPrintable(repeated.content));
+    QVERIFY(repeated.data.value(QStringLiteral("no_op")).toBool());
+    QVERIFY(repeated.data.value(QStringLiteral("unsaved")).toBool());
+    QCOMPARE(repeated.data.value(QStringLiteral("sha256_after")).toString(),
+             ProjectManager::computeSha256(after));
+    QVERIFY(repeated.content.contains(QStringLiteral("Do not retry this patch fragment")));
+
+    patch.insert(QStringLiteral("old_text"), QStringLiteral("value = 42"));
+    patch.insert(QStringLiteral("new_text"), QStringLiteral("value = 42"));
+    const WorkspaceToolResult identical = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY(identical.success);
+    QVERIFY(identical.data.value(QStringLiteral("no_op")).toBool());
+
+    patch.insert(QStringLiteral("old_text"), QStringLiteral("missing = true;"));
+    patch.insert(QStringLiteral("new_text"), QString());
+    const WorkspaceToolResult ambiguousDeletion = execute(tools, QStringLiteral("apply_patch"), patch);
+    QVERIFY(!ambiguousDeletion.success);
+    QVERIFY(!ambiguousDeletion.data.value(QStringLiteral("no_op")).toBool());
+    QCOMPARE(ambiguousDeletion.data.value(QStringLiteral("error_code")).toString(),
+             QStringLiteral("old_text_not_found"));
+
+    CodeEditor* editor = tabs.findEditorByPath(path);
+    QVERIFY(editor);
+    QCOMPARE(editor->toPlainText().toUtf8(), after);
+    QCOMPARE(TestUtils::readFile(path), before);
+}
+
 void TestWorkspaceTools::editedDiffContentIsAppliedToUnsavedBuffer() {
     QTemporaryDir temp;
     QVERIFY(temp.isValid());
@@ -305,7 +466,9 @@ void TestWorkspaceTools::editedDiffContentIsAppliedToUnsavedBuffer() {
         QTextCursor cursor(rightPane->document());
         cursor.select(QTextCursor::Document);
         cursor.insertText(QStringLiteral("int value = 7;\n"));
-        dialog->accept();
+        auto* applyButton = dialog->findChild<QPushButton*>(QStringLiteral("diffApplyButton"));
+        QVERIFY(applyButton);
+        applyButton->click();
     });
     dialogTimer.start();
     const WorkspaceToolResult accepted = execute(tools, QStringLiteral("apply_patch"), patch);
@@ -749,6 +912,224 @@ void TestWorkspaceTools::patchDisambiguatesDuplicatesWithStartLineAndReportsDiag
     QVERIFY(editor);
     QCOMPARE(editor->toPlainText().count(QStringLiteral("logMissing();")), 1);
     QVERIFY(editor->toPlainText().contains(QStringLiteral("void secondHandler() {\n    if (!view()) {\n        logMissing();\n        return;\n    }")));
+}
+
+void TestWorkspaceTools::readFileAndSearchSupportLongLineColumnRanges() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/data.min.json");
+    const QString source = QString(6000, QLatin1Char('x')) + QStringLiteral("\"enabled\":false") +
+                           QString(6000, QLatin1Char('y'));
+    const QString document = source + QStringLiteral("\n{}");
+    QVERIFY(TestUtils::writeFile(path, document.toUtf8()));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    WorkspaceTools tools(&project, nullptr);
+    tools.setAccessPolicy({QStringLiteral("src"), {}, true, 0});
+
+    const WorkspaceToolResult partial = execute(
+        tools, QStringLiteral("read_file"),
+        {{QStringLiteral("path"), QStringLiteral("src/data.min.json")},
+         {QStringLiteral("start_line"), 1},
+         {QStringLiteral("end_line"), 1},
+         {QStringLiteral("start_column"), 5990},
+         {QStringLiteral("end_column"), 6030}});
+    QVERIFY2(partial.success, qPrintable(partial.content));
+    QVERIFY(partial.data.value(QStringLiteral("partial_line")).toBool());
+    QCOMPARE(partial.data.value(QStringLiteral("start_column")).toInt(), 5990);
+    QCOMPARE(partial.data.value(QStringLiteral("end_column")).toInt(), 6030);
+    QCOMPARE(partial.data.value(QStringLiteral("line_length")).toInt(), source.size());
+    QCOMPARE(partial.data.value(QStringLiteral("sha256")).toString(),
+             ProjectManager::computeSha256(document.toUtf8()));
+    QVERIFY(partial.content.contains(QStringLiteral("PARTIAL LINE CONTENT")));
+    QVERIFY(partial.content.endsWith(source.mid(5989, 41)));
+    QVERIFY(!partial.content.contains(QStringLiteral("LINES:")));
+
+    const WorkspaceToolResult invalid = execute(
+        tools, QStringLiteral("read_file"),
+        {{QStringLiteral("path"), QStringLiteral("src/data.min.json")},
+         {QStringLiteral("start_line"), 1},
+         {QStringLiteral("end_line"), 2},
+         {QStringLiteral("start_column"), 1}});
+    QVERIFY(!invalid.success);
+    QVERIFY(invalid.content.contains(QStringLiteral("same line")));
+
+    const WorkspaceToolResult search = execute(
+        tools, QStringLiteral("search_text"),
+        {{QStringLiteral("query"), QStringLiteral("\"enabled\":false")},
+         {QStringLiteral("path"), QStringLiteral("src/data.min.json")},
+         {QStringLiteral("limit"), 5}});
+    QVERIFY2(search.success, qPrintable(search.content));
+    QVERIFY(search.content.contains(QStringLiteral("[col 6001]")));
+    QVERIFY(search.content.contains(QStringLiteral("\"enabled\":false")));
+}
+
+void TestWorkspaceTools::patchAnchoredMergeHandlesSvgJsonAndHtml() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString svgPath = temp.filePath("src/livia.svg");
+    const QString jsonPath = temp.filePath("src/data.min.json");
+    const QString htmlPath = temp.filePath("src/index.min.html");
+
+    const QString actualSvg = QStringLiteral(
+        "<svg><circle cx=\"175\" cy=\"245\" r=\"7\" fill=\"#1a1a1a\" stroke=\"#5d4037\" stroke-width=\"1.5\" /> <!-- Deep, piercing iris --></svg>");
+    const QString oldSvg = QStringLiteral(
+        "<svg><circle cx=\"175\" cy=\"245\" r=\"7\" fill=\"#2a1a10\" stroke=\"#5d4037\" stroke-width=\"1.5\" /> <!-- Deep, piercing iris --></svg>");
+    const QString newSvg = QStringLiteral(
+        "<svg><circle cx=\"175\" cy=\"245\" r=\"7\" fill=\"#2a1a10\" stroke=\"#5d4037\" stroke-width=\"2.5\" /> <!-- Deep, piercing iris --></svg>");
+    const QString actualJson = QStringLiteral(
+        "{\"name\":\"demo\",\"description\":\"a much longer prefix field\",\"enabled\":false,\"value\":42}");
+    const QString oldJson = QStringLiteral(
+        "{\"name\":\"old\",\"description\":\"a much longer prefix field\",\"enabled\":false,\"value\":42}");
+    const QString newJson = QStringLiteral(
+        "{\"name\":\"old\",\"description\":\"a much longer prefix field\",\"enabled\":true,\"value\":42}");
+    const QString actualHtml = QStringLiteral(
+        "<div class=\"actual\" data-description=\"a long common attribute\" enabled=\"false\" title=\"Current\">Text</div>");
+    const QString oldHtml = QStringLiteral(
+        "<div class=\"old\" data-description=\"a long common attribute\" enabled=\"false\" title=\"Current\">Text</div>");
+    const QString newHtml = QStringLiteral(
+        "<div class=\"old\" data-description=\"a long common attribute\" enabled=\"true\" title=\"Current\">Text</div>");
+
+    QVERIFY(TestUtils::writeFile(svgPath, actualSvg.toUtf8()));
+    QVERIFY(TestUtils::writeFile(jsonPath, actualJson.toUtf8()));
+    QVERIFY(TestUtils::writeFile(htmlPath, actualHtml.toUtf8()));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setAccessPolicy({QStringLiteral("src"), {}, false, 3});
+
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult svgResult = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/livia.svg")},
+         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(actualSvg.toUtf8())},
+         {QStringLiteral("old_text"), oldSvg},
+         {QStringLiteral("new_text"), newSvg}});
+    QVERIFY2(svgResult.success, qPrintable(svgResult.content));
+    QCOMPARE(svgResult.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("anchored_merge"));
+    const QString mergedSvg = tabs.findEditorByPath(svgPath)->toPlainText();
+    QVERIFY(mergedSvg.contains(QStringLiteral("fill=\"#1a1a1a\"")));
+    QVERIFY(mergedSvg.contains(QStringLiteral("stroke-width=\"2.5\"")));
+    QVERIFY(!mergedSvg.contains(QStringLiteral("#2a1a10")));
+
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult jsonResult = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/data.min.json")},
+         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(actualJson.toUtf8())},
+         {QStringLiteral("old_text"), oldJson},
+         {QStringLiteral("new_text"), newJson}});
+    QVERIFY2(jsonResult.success, qPrintable(jsonResult.content));
+    QCOMPARE(jsonResult.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("anchored_merge"));
+    const QString mergedJson = tabs.findEditorByPath(jsonPath)->toPlainText();
+    QVERIFY(mergedJson.contains(QStringLiteral("\"name\":\"demo\"")));
+    QVERIFY(mergedJson.contains(QStringLiteral("\"enabled\":true")));
+
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult htmlResult = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/index.min.html")},
+         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(actualHtml.toUtf8())},
+         {QStringLiteral("old_text"), oldHtml},
+         {QStringLiteral("new_text"), newHtml}});
+    QVERIFY2(htmlResult.success, qPrintable(htmlResult.content));
+    QCOMPARE(htmlResult.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("anchored_merge"));
+    const QString mergedHtml = tabs.findEditorByPath(htmlPath)->toPlainText();
+    QVERIFY(mergedHtml.contains(QStringLiteral("class=\"actual\"")));
+    QVERIFY(mergedHtml.contains(QStringLiteral("enabled=\"true\"")));
+}
+
+void TestWorkspaceTools::patchAnchoredMergeUsesColumnHintsAndRejectsUnsafeCases() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString jsonPath = temp.filePath("src/duplicates.min.json");
+    const QString svgPath = temp.filePath("src/reject.svg");
+
+    const QString actualJson = QStringLiteral(
+        "[{\"item\":\"first\",\"padding\":\"long common value\",\"enabled\":false,\"next\":0},{\"item\":\"second\",\"padding\":\"long common value\",\"enabled\":false,\"next\":0}]");
+    const QString oldJson = QStringLiteral(
+        "\"item\":\"old\",\"padding\":\"long common value\",\"enabled\":false,\"next\":0");
+    const QString newJson = QStringLiteral(
+        "\"item\":\"old\",\"padding\":\"long common value\",\"enabled\":true,\"next\":0");
+    const QString actualSvg = QStringLiteral(
+        "<svg>\n"
+        "  <circle cx=\"175\" cy=\"245\" r=\"7\" fill=\"#3e2723\" /> <!-- Dark, piercing iris -->\n"
+        "  <circle cx=\"175\" cy=\"245\" r=\"2\" fill=\"#ffffff\" /> <!-- Catchlight -->\n"
+        "  <path d=\"M155 240 Q175 230 195 240\" fill=\"none\" opacity=\"0.7\" />\n"
+        "  <circle cx=\"225\" cy=\"245\" r=\"7\" fill=\"#3e2723\" />\n"
+        "  <path d=\"M185 310 Q200 300 215 310\" fill=\"none\" /> <!-- Cupid's bow -->\n"
+        "</svg>");
+    const QString nonContiguousOld = QStringLiteral(
+        "  <circle cx=\"175\" cy=\"245\" r=\"7\" fill=\"#3e2723\" /> <!-- Dark, piercing iris -->\n"
+        "  <circle cx=\"225\" cy=\"245\" r=\"7\" fill=\"#3e2723\" />\n"
+        "  <path d=\"M185 310 Q200 300 215 310\" fill=\"none\" /> <!-- Cupid's bow");
+    const QString nonContiguousNew = QStringLiteral(
+        "  <circle cx=\"175\" cy=\"245\" r=\"7\" fill=\"#1a1a1a\" /> <!-- Dark, piercing iris -->\n"
+        "  <circle cx=\"225\" cy=\"245\" r=\"7\" fill=\"#1a1a1a\" />\n"
+        "  <path d=\"M185 310 Q200 300 215 310\" fill=\"none\" /> <!-- Cupid's bow");
+
+    QVERIFY(TestUtils::writeFile(jsonPath, actualJson.toUtf8()));
+    QVERIFY(TestUtils::writeFile(svgPath, actualSvg.toUtf8()));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setAccessPolicy({QStringLiteral("src"), {}, false, 2});
+
+    const QString shaJson = ProjectManager::computeSha256(actualJson.toUtf8());
+    const WorkspaceToolResult duplicates = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/duplicates.min.json")},
+         {QStringLiteral("expected_sha256"), shaJson},
+         {QStringLiteral("old_text"), oldJson},
+         {QStringLiteral("new_text"), newJson}});
+    QVERIFY(!duplicates.success);
+    QCOMPARE(duplicates.data.value(QStringLiteral("error_code")).toString(), QStringLiteral("multiple_matches"));
+
+    const int firstEnabled = actualJson.indexOf(QStringLiteral("\"enabled\":false"));
+    const int secondEnabled = actualJson.indexOf(QStringLiteral("\"enabled\":false"), firstEnabled + 1);
+    QVERIFY(firstEnabled > 0 && secondEnabled > firstEnabled);
+    const int secondValueColumn = secondEnabled + static_cast<int>(QStringLiteral("\"enabled\":").size()) + 1;
+    acceptNextDiffDialog(tools);
+    const WorkspaceToolResult hinted = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/duplicates.min.json")},
+         {QStringLiteral("expected_sha256"), shaJson},
+         {QStringLiteral("start_line"), 1},
+         {QStringLiteral("start_column"), secondValueColumn},
+         {QStringLiteral("old_text"), oldJson},
+         {QStringLiteral("new_text"), newJson}});
+    QVERIFY2(hinted.success, qPrintable(hinted.content));
+    QCOMPARE(hinted.data.value(QStringLiteral("match_mode")).toString(), QStringLiteral("anchored_merge"));
+    const QString mergedJson = tabs.findEditorByPath(jsonPath)->toPlainText();
+    const int mergedFirst = mergedJson.indexOf(QStringLiteral("\"enabled\":"));
+    const int mergedSecond = mergedJson.indexOf(QStringLiteral("\"enabled\":"), mergedFirst + 1);
+    QCOMPARE(mergedJson.mid(mergedFirst, 15), QStringLiteral("\"enabled\":false"));
+    QCOMPARE(mergedJson.mid(mergedSecond, 14), QStringLiteral("\"enabled\":true"));
+    QVERIFY(mergedJson.contains(QStringLiteral("\"item\":\"second\"")));
+
+    const WorkspaceToolResult nonContiguous = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/reject.svg")},
+         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(actualSvg.toUtf8())},
+         {QStringLiteral("old_text"), nonContiguousOld},
+         {QStringLiteral("new_text"), nonContiguousNew}});
+    QVERIFY(!nonContiguous.success);
+    QCOMPARE(nonContiguous.data.value(QStringLiteral("error_code")).toString(), QStringLiteral("old_text_not_found"));
+    QCOMPARE(TestUtils::readFile(svgPath), actualSvg.toUtf8());
+
+    const QString conflictOld = QStringLiteral("  <path d=\"M1 2 L3 4\" fill=\"none\" opacity=\"0.7\" />");
+    const QString conflictNew = QStringLiteral("  <path d=\"M100 10 L200 400\" fill=\"red\" opacity=\"0.7\" />");
+    const WorkspaceToolResult conflict = execute(
+        tools, QStringLiteral("apply_patch"),
+        {{QStringLiteral("path"), QStringLiteral("src/reject.svg")},
+         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(actualSvg.toUtf8())},
+         {QStringLiteral("old_text"), conflictOld},
+         {QStringLiteral("new_text"), conflictNew}});
+    QVERIFY(!conflict.success);
+    QCOMPARE(conflict.data.value(QStringLiteral("error_code")).toString(), QStringLiteral("old_text_not_found"));
+    QCOMPARE(TestUtils::readFile(svgPath), actualSvg.toUtf8());
 }
 
 void TestWorkspaceTools::targetFilePolicyAllowsReadingTargetOutsideScopeAndBlocksOtherWrites() {

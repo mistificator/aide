@@ -1,5 +1,6 @@
 // src/core/GitRepository.cpp
 #include "GitRepository.h"
+#include "PathUtils.h"
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -8,6 +9,7 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QStandardPaths>
+#include <QSet>
 #include <algorithm>
 
 namespace {
@@ -25,11 +27,7 @@ bool isCommitHash(const QString& value) {
 }
 
 bool isPathInsideRoot(const QString& path, const QString& root) {
-    if (path.isEmpty() || root.isEmpty()) return false;
-    const QString cleanPath = QDir::cleanPath(path).replace('\\', '/');
-    const QString cleanRoot = QDir::cleanPath(root).replace('\\', '/');
-    return cleanPath.compare(cleanRoot, Qt::CaseInsensitive) == 0 ||
-           cleanPath.startsWith(cleanRoot + '/', Qt::CaseInsensitive);
+    return PathUtils::isInside(path, root);
 }
 
 constexpr int kMaxScannedDirectories = 20000;
@@ -48,7 +46,14 @@ void scanForRepositories(const QString& dirPath, int depth, int maxDepth, int& v
     for (const QFileInfo& subdir : subdirs) {
         if (visited >= kMaxScannedDirectories) return;
         if (subdir.isSymLink()) continue;
-        if (subdir.fileName() == QLatin1String(".git")) continue;
+        const QString name = subdir.fileName().toLower();
+        static const QSet<QString> skippedDirectories = {
+            QStringLiteral(".git"), QStringLiteral("build"), QStringLiteral("node_modules"),
+            QStringLiteral("dist"), QStringLiteral("out"), QStringLiteral("target"),
+            QStringLiteral(".cache"), QStringLiteral(".next"), QStringLiteral(".venv"),
+            QStringLiteral("venv"), QStringLiteral("__pycache__")
+        };
+        if (skippedDirectories.contains(name)) continue;
         scanForRepositories(subdir.absoluteFilePath(), depth + 1, maxDepth, visited, out);
     }
 }

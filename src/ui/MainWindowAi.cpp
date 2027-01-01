@@ -1,5 +1,6 @@
 // src/ui/MainWindowAi.cpp
 #include "MainWindow.h"
+#include "../syntax/ColorScheme.h"
 #include "ContextInspectorDock.h"
 #include "AiPreferencesDialog.h"
 #include "RecursiveSummaryDialog.h"
@@ -8,6 +9,7 @@
 #include "AgentTaskWizard.h"
 #include "GitReviewDialog.h"
 #include "ProjectPromptResultDialog.h"
+#include "PromptEnhancer.h"
 #include "SkillSelectionComboBox.h"
 #include "../core/ConfigManager.h"
 #include "../core/ModelPresets.h"
@@ -21,6 +23,9 @@
 #include "../ai/ContextBroker.h"
 #include "../agent/AgentSession.h"
 #include "../agent/WorkspaceTools.h"
+#include "../web/WebSearchManager.h"
+#include "../web/WebPageFetcher.h"
+#include "../web/WebPromptCoordinator.h"
 
 #include <QApplication>
 #include <QCheckBox>
@@ -44,7 +49,9 @@
 #include <QSplitter>
 #include <QStatusBar>
 #include <QTimer>
+#include <QToolButton>
 #include <QTreeView>
+#include <QThreadPool>
 #include <QVBoxLayout>
 
 namespace {
@@ -126,14 +133,17 @@ void MainWindow::setLlmConnectionState(LlmConnectionState state,
     m_llmConnState = state;
     if (!m_llmConnStatusBtn) return;
 
-    static const QIcon grayLamp   = createStatusLampIcon(QColor("#7c7f93"), QColor("#6272a4"));
-    static const QIcon yellowLamp = createStatusLampIcon(QColor("#f1fa8c"), QColor("#ffb86c"));
-    static const QIcon greenLamp  = createStatusLampIcon(QColor("#50fa7b"), QColor("#50fa7b"));
+    const QIcon grayLamp = createStatusLampIcon(ColorScheme::semanticColor(SemanticColor::Muted),
+                                                ColorScheme::semanticColor(SemanticColor::Muted));
+    const QIcon yellowLamp = createStatusLampIcon(ColorScheme::semanticColor(SemanticColor::Warning),
+                                                  ColorScheme::semanticColor(SemanticColor::Warning));
+    const QIcon greenLamp = createStatusLampIcon(ColorScheme::semanticColor(SemanticColor::Success),
+                                                 ColorScheme::semanticColor(SemanticColor::Success));
 
     const auto& cfg = ConfigManager::instance().aiConfig();
     if (state == LlmConnectionState::Connected) {
         m_llmConnStatusBtn->setIcon(greenLamp);
-        m_llmConnStatusBtn->setStyleSheet("QPushButton { color: #50fa7b; font-weight: bold; }");
+        m_llmConnStatusBtn->setStyleSheet("QPushButton { color: palette(link); font-weight: bold; }");
         m_llmConnStatusBtn->setText(statusText.isEmpty() ? "LLM: Connected" : statusText);
         m_llmConnStatusBtn->setToolTip(
             toolTipText.isEmpty()
@@ -142,7 +152,7 @@ void MainWindow::setLlmConnectionState(LlmConnectionState state,
                 : toolTipText);
     } else if (state == LlmConnectionState::Connecting) {
         m_llmConnStatusBtn->setIcon(yellowLamp);
-        m_llmConnStatusBtn->setStyleSheet("QPushButton { color: #f1fa8c; font-weight: bold; }");
+        m_llmConnStatusBtn->setStyleSheet("QPushButton { color: palette(link-visited); font-weight: bold; }");
         m_llmConnStatusBtn->setText(statusText.isEmpty() ? "LLM: Connecting..." : statusText);
         m_llmConnStatusBtn->setToolTip(
             toolTipText.isEmpty()
@@ -152,7 +162,7 @@ void MainWindow::setLlmConnectionState(LlmConnectionState state,
                 : toolTipText);
     } else {
         m_llmConnStatusBtn->setIcon(grayLamp);
-        m_llmConnStatusBtn->setStyleSheet("QPushButton { color: #888899; }");
+        m_llmConnStatusBtn->setStyleSheet("QPushButton { color: palette(placeholder-text); }");
         m_llmConnStatusBtn->setText(statusText.isEmpty() ? "LLM: Disconnected" : statusText);
         m_llmConnStatusBtn->setToolTip(
             toolTipText.isEmpty()
@@ -649,9 +659,11 @@ bool MainWindow::verifyAndAdjustContextLimits(const QString& taskTitle,
             .arg(promptChars)
             .arg(minOutNeeded)
             .arg(neededCtxWithSuggestedOut)
-            .arg(contextTooSmall ? "#ff5555" : "#50fa7b")
+            .arg(contextTooSmall ? ColorScheme::semanticColor(SemanticColor::Error).name()
+                                  : ColorScheme::semanticColor(SemanticColor::Success).name())
             .arg(inOutContextWindow)
-            .arg(outputLimitTooSmall ? "#ff5555" : "#50fa7b")
+            .arg(outputLimitTooSmall ? ColorScheme::semanticColor(SemanticColor::Error).name()
+                                  : ColorScheme::semanticColor(SemanticColor::Success).name())
             .arg(inOutMaxOutputTokens),
         &dlg);
     infoLbl->setWordWrap(true);
@@ -684,9 +696,7 @@ bool MainWindow::verifyAndAdjustContextLimits(const QString& taskTitle,
     auto* btnRow = new QHBoxLayout();
     auto* increaseBtn = new QPushButton("Increase && Run", &dlg);
     increaseBtn->setDefault(true);
-    increaseBtn->setStyleSheet(
-        "QPushButton { background-color: #50fa7b; color: #191a24; font-weight: bold; border-radius: 4px; padding: 6px 12px; }"
-        "QPushButton:hover { background-color: #69ff94; }");
+    ColorScheme::applyActionButtonStyle(increaseBtn, SemanticColor::Success, 6, 12);
 
     auto* continueAsIsBtn = new QPushButton("Continue Without Changes", &dlg);
     continueAsIsBtn->setToolTip("Run the prompt immediately using the current context window and token limits");
@@ -960,10 +970,18 @@ void MainWindow::onAgentBrowseSessions() {
         return;
     }
 
-    AgentSessionBrowserDialog dlg(m_agentSession, this);
-    connect(&dlg, &AgentSessionBrowserDialog::openResultRequested,
+    if (auto* existing = findChild<AgentSessionBrowserDialog*>(
+            QStringLiteral("AgentSessionBrowserDialog"), Qt::FindDirectChildrenOnly)) {
+        existing->refresh();
+        existing->showModeless();
+        return;
+    }
+
+    auto* dlg = new AgentSessionBrowserDialog(m_agentSession, this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    connect(dlg, &AgentSessionBrowserDialog::openResultRequested,
             this, &MainWindow::showAgentResultWindowForFile);
-    connect(&dlg, &AgentSessionBrowserDialog::newTaskFromResultRequested,
+    connect(dlg, &AgentSessionBrowserDialog::newTaskFromResultRequested,
             this, [this](const QString& sessionFilePath) {
                 AgentSessionDetails details;
                 if (!m_agentSession->readSessionDetails(sessionFilePath, &details) ||
@@ -976,7 +994,7 @@ void MainWindow::onAgentBrowseSessions() {
                     onAgentStart(answer, {}, {}, scope, {});
                 });
             });
-    connect(&dlg, &AgentSessionBrowserDialog::loadInDockRequested,
+    connect(dlg, &AgentSessionBrowserDialog::loadInDockRequested,
             this, [this](const QString& sessionFilePath) {
                 if (m_agentSession->isRunning()) return;
                 if (m_agentSession->loadSessionForInspection(sessionFilePath)) {
@@ -990,15 +1008,17 @@ void MainWindow::onAgentBrowseSessions() {
                         4000);
                 }
             });
-    connect(&dlg, &AgentSessionBrowserDialog::resumeSessionRequested,
+    connect(dlg, &AgentSessionBrowserDialog::resumeSessionRequested,
             this, [this](const QString& sessionFilePath) {
                 QTimer::singleShot(0, this, [this, sessionFilePath]() {
                     resumeAgentSessionFile(sessionFilePath);
                 });
             });
+    connect(dlg, &QDialog::finished, this, [this](int) {
+        refreshAgentSessionUi();
+    });
 
-    dlg.exec();
-    refreshAgentSessionUi();
+    dlg->showModeless();
 }
 
 void MainWindow::onAgentFinished(bool success, const QString& message) {
@@ -1051,6 +1071,7 @@ void MainWindow::onAgentStart(const QString& goal,
 
     AgentTaskWizard wizard(goal, activeFileRel, selectedSkills, m_skillRegistry->skills(), this);
     wizard.setProjectRootPath(m_projectMgr->projectRootPath());
+    wizard.setPromptEnhancer(m_promptEnhancer);
     wizard.setProjectFiles(m_projectMgr->allProjectFileRelPaths());
 
     AgentTaskRequest initialReq;
@@ -1140,35 +1161,53 @@ void MainWindow::onAgentResume() {
 }
 
 void MainWindow::refreshGitAvailability() {
+    const quint64 generation = ++m_gitAvailabilityGeneration;
     m_gitRepositoryAvailable = false;
+    updateAiActionsState();
     if (!m_projectMgr || !m_projectMgr->hasOpenProject()) return;
     const QString rootPath = m_projectMgr->projectRootPath();
-    GitRepository repository(rootPath,
-                             ConfigManager::instance().aiBehavior().gitExecutablePath);
-    QString error;
-    m_gitRepositoryAvailable = repository.discover(&error);
-    int nestedCount = 0;
-    if (!m_gitRepositoryAvailable) {
-        nestedCount = static_cast<int>(GitRepository::findNestedRepositories(rootPath).size());
-        m_gitRepositoryAvailable = nestedCount > 0;
-    }
-    if (m_actGitReview) {
-        QString tooltip;
-        if (repository.isRepository()) {
-            tooltip = QStringLiteral("Read-only AI review | Repository: %1 | Git: %2")
-                          .arg(QDir::toNativeSeparators(repository.repositoryRootPath()),
-                               QDir::toNativeSeparators(repository.gitExecutablePath()));
-        } else if (m_gitRepositoryAvailable) {
-            tooltip = QStringLiteral(
-                "Read-only AI review | %1 Git repositories found in project subfolders (including submodules)")
-                .arg(nestedCount);
-        } else {
-            tooltip = QStringLiteral(
-                "Available only for code projects inside a Git repository or containing Git repositories in subfolders. %1")
-                .arg(error);
-        }
-        m_actGitReview->setToolTip(tooltip);
-    }
+    const QString gitPath = ConfigManager::instance().aiBehavior().gitExecutablePath;
+    if (m_actGitReview) m_actGitReview->setToolTip(QStringLiteral("Checking Git repositories in the background..."));
+
+    QPointer<MainWindow> self(this);
+    QThreadPool::globalInstance()->start([self, generation, rootPath, gitPath]() {
+        GitRepository repository(rootPath, gitPath);
+        QString error;
+        const bool rootAvailable = repository.discover(&error);
+        int nestedCount = 0;
+        if (!rootAvailable) nestedCount = static_cast<int>(GitRepository::findNestedRepositories(rootPath).size());
+        const bool available = rootAvailable || nestedCount > 0;
+        const QString repositoryRoot = repository.repositoryRootPath();
+        const QString executable = repository.gitExecutablePath();
+        if (!self) return;
+        QMetaObject::invokeMethod(self, [self, generation, rootPath, available, nestedCount,
+                                         repositoryRoot, executable, error]() {
+            if (!self || generation != self->m_gitAvailabilityGeneration
+                || !self->m_projectMgr->hasOpenProject()
+                || self->m_projectMgr->projectRootPath() != rootPath) {
+                return;
+            }
+            self->m_gitRepositoryAvailable = available;
+            if (self->m_actGitReview) {
+                QString tooltip;
+                if (!repositoryRoot.isEmpty()) {
+                    tooltip = QStringLiteral("Read-only AI review | Repository: %1 | Git: %2")
+                                  .arg(QDir::toNativeSeparators(repositoryRoot),
+                                       QDir::toNativeSeparators(executable));
+                } else if (available) {
+                    tooltip = QStringLiteral(
+                        "Read-only AI review | %1 Git repositories found in project subfolders (including submodules)")
+                        .arg(nestedCount);
+                } else {
+                    tooltip = QStringLiteral(
+                        "Available only for code projects inside a Git repository or containing Git repositories in subfolders. %1")
+                        .arg(error);
+                }
+                self->m_actGitReview->setToolTip(tooltip);
+            }
+            self->updateAiActionsState();
+        }, Qt::QueuedConnection);
+    });
 }
 
 void MainWindow::onGitReview() {
@@ -1265,7 +1304,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
     bool hasSummary = !m_projectMgr->projectSummary().trimmed().isEmpty() || (indexedCount > 0);
     auto* statusLbl = new QLabel(
         QString("<b>Project:</b> %1<br>"
-                "<span style='color:#888899;'>Project Summary Ready: <b>%2</b> | Indexed Project Files: <b>%3</b> | Indexed Subprojects: <b>%4</b></span>")
+                "<span>Project Summary Ready: <b>%2</b> | Indexed Project Files: <b>%3</b> | Indexed Subprojects: <b>%4</b></span>")
             .arg(QDir::toNativeSeparators(m_projectMgr->projectRootPath()),
                  hasSummary ? "Yes" : "No (Empty)",
                  QString::number(indexedCount),
@@ -1291,6 +1330,15 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
     ctxRow->addWidget(ctxCombo, 1);
     lay->addLayout(ctxRow);
 
+    auto* webEnrichCheck = new QCheckBox(QStringLiteral("Search the web and add compact sources to this request"), &dlg);
+    webEnrichCheck->setObjectName(QStringLiteral("projectPromptWebEnrichCheckBox"));
+    webEnrichCheck->setEnabled(m_webSearchManager->isConfigured());
+    webEnrichCheck->setChecked(webEnrichCheck->isEnabled() && m_webSearchManager->config().enrichProjectPrompts);
+    webEnrichCheck->setToolTip(webEnrichCheck->isEnabled()
+                                   ? QStringLiteral("Only the instruction text is sent to the selected search provider; project source files are not included in the search query.")
+                                   : QStringLiteral("Enable and configure Web Search in AI Preferences first."));
+    lay->addWidget(webEnrichCheck);
+
     auto* skillsRow = new QHBoxLayout();
     skillsRow->addWidget(new QLabel("Skills (optional):", &dlg));
     auto* skillCombo = new SkillSelectionComboBox(&dlg);
@@ -1308,8 +1356,8 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
         warningLabel->setObjectName(QStringLiteral("missingSkillsWarningLabel"));
         warningLabel->setWordWrap(true);
         warningLabel->setStyleSheet(
-            QStringLiteral("QLabel { color: #ffb86c; background-color: rgba(255, 184, 108, 28); "
-                           "border: 1px solid #ffb86c; border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
+            QStringLiteral("QLabel { color: palette(link-visited); background-color: rgba(255, 184, 108, 28); "
+                           "border: 1px solid palette(link-visited); border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
         lay->addWidget(warningLabel);
     }
 
@@ -1328,7 +1376,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
         FileSelectorPreset::IndexedFilesDefault,
         filesBox);
     auto* selectedCountLbl = new QLabel(filesBox);
-    selectedCountLbl->setStyleSheet("font-weight: bold; color: #bd93f9;");
+    selectedCountLbl->setStyleSheet("font-weight: bold; color: palette(link);");
     filesLay->addWidget(fileSelector, 1);
     filesLay->addWidget(selectedCountLbl);
 
@@ -1359,10 +1407,29 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
     lay->addWidget(estimateLbl);
 
     auto* btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
-    if (auto* okBtn = btns->button(QDialogButtonBox::Ok)) {
-        okBtn->setText("Run Project Prompt");
+    auto* runPromptBtn = btns->button(QDialogButtonBox::Ok);
+    if (runPromptBtn) {
+        runPromptBtn->setText("Run Project Prompt");
     }
-    lay->addWidget(btns);
+    auto* enhanceButton = m_promptEnhancer->createButton(
+        &dlg, promptEdit, runPromptBtn,
+        [this, ctxCombo, fileSelector, skillCombo]() {
+            PromptEnhancementRequest request;
+            if (m_tabWidget && m_tabWidget->currentEditor()) {
+                request.activeFilePath = m_tabWidget->currentEditor()->filePath();
+            }
+            if (static_cast<ProjectCustomPromptContextMode>(ctxCombo->currentData().toInt()) !=
+                ProjectCustomPromptContextMode::ProjectSummaryOnly) {
+                request.selectedFiles = fileSelector->selectedFilePaths();
+            }
+            request.selectedSkills = skillCombo->selectedSkillNames();
+            return request;
+        });
+    auto* promptButtonRow = new QHBoxLayout();
+    promptButtonRow->addWidget(enhanceButton);
+    promptButtonRow->addStretch();
+    promptButtonRow->addWidget(btns);
+    lay->addLayout(promptButtonRow);
 
     const auto openBuffers = collectOpenEditorBuffers();
     const QString baseSysPrompt = m_projectMgr->buildInheritedInstructionContext();
@@ -1418,7 +1485,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
         bool exceedsOut = (recOutTok > aiCfg.maxOutputCodeTokens);
 
         if (exceedsCtx || exceedsOut) {
-            estimateLbl->setStyleSheet("color: #ffb86c; font-weight: bold;");
+            estimateLbl->setStyleSheet("color: palette(link-visited); font-weight: bold;");
             estimateLbl->setText(
                 QString("Estimated Context: ~%1 tok (Prompt: ~%2 tok + Output reserve: ~%3 tok) | "
                         "Configured Context Window: %4 tok, Max Output: %5 tok — Adjust limits on run if needed.")
@@ -1428,7 +1495,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
                     .arg(aiCfg.contextWindow)
                     .arg(aiCfg.maxOutputCodeTokens));
         } else {
-            estimateLbl->setStyleSheet("color: #50fa7b;");
+            estimateLbl->setStyleSheet("color: palette(link);");
             estimateLbl->setText(
                 QString("Estimated Context: ~%1 tok (Prompt: ~%2 tok + Output reserve: ~%3 tok) | "
                         "Fits within Context Window (%4 tok)")
@@ -1453,6 +1520,7 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
     QStringList finalSelectedSkills;
     int finalMaxOutputTokens = ConfigManager::instance().aiConfig().maxOutputCodeTokens;
     int finalContextWindow = ConfigManager::instance().aiConfig().contextWindow;
+    bool finalUseWeb = false;
 
     connect(btns, &QDialogButtonBox::accepted, &dlg, [&]() {
         QString customInst = promptEdit->toPlainText().trimmed();
@@ -1528,6 +1596,14 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
             ConfigManager::instance().setAiBehavior(beh);
         }
 
+        finalUseWeb = webEnrichCheck->isEnabled() && webEnrichCheck->isChecked();
+        if (webEnrichCheck->isEnabled()) {
+            WebSearchConfig webConfig = m_webSearchManager->config();
+            webConfig.enrichProjectPrompts = webEnrichCheck->isChecked();
+            m_webSearchManager->setConfig(webConfig);
+            ConfigManager::instance().setWebSearchConfig(webConfig);
+        }
+
         finalCustomInst = customInst;
         finalFullUserPrompt = fullUserPrompt;
         finalSelectedSkills = skillCombo->selectedSkillNames();
@@ -1558,10 +1634,56 @@ void MainWindow::onProjectCustomPrompt(const QString& initialPromptText,
     task.userPrompt = finalFullUserPrompt;
     task.stream = true;
 
+    if (finalUseWeb) {
+        const QString requestId = m_webPromptCoordinator->enrich(task, finalCustomInst);
+        m_pendingWebPrompts.insert(requestId, qMakePair(finalCustomInst, documentMode));
+        statusBar()->showMessage(QStringLiteral("Searching the web before sending the custom prompt..."), 10000);
+        return;
+    }
+
     QString taskId = m_taskQueue->enqueueTask(task);
 
     auto* resWin = presentProjectPromptResult(finalCustomInst, taskId, sysPrompt, finalFullUserPrompt, true);
     if (documentMode) resWin->setWindowTitle("AI Document Collection Custom Prompt Result");
+}
+
+void MainWindow::onWebPromptEnriched(const QString& requestId, const AiTask& task, const QString& webContext) {
+    if (!m_pendingWebPrompts.contains(requestId)) return;
+    const auto metadata = m_pendingWebPrompts.take(requestId);
+
+    AiTask enrichedTask = task;
+    int maxTokens = enrichedTask.maxOutputTokens;
+    int contextWindow = enrichedTask.contextWindow;
+    const int promptTokens = ContextBroker::estimateMessagesTokens(
+        enrichedTask.systemPrompt, enrichedTask.conversationHistory, enrichedTask.userPrompt);
+    const int minRecommendedOutput = qMax(2048, qMin(16384, promptTokens / 3));
+    if (!verifyAndAdjustContextLimits(QStringLiteral("Custom Prompt for Project with Web Context"),
+                                      enrichedTask.systemPrompt,
+                                      enrichedTask.userPrompt,
+                                      minRecommendedOutput,
+                                      false,
+                                      maxTokens,
+                                      contextWindow)) {
+        statusBar()->showMessage(QStringLiteral("Web-enriched prompt was not sent."), 7000);
+        return;
+    }
+    enrichedTask.maxOutputTokens = maxTokens;
+    enrichedTask.contextWindow = contextWindow;
+
+    const QString taskId = m_taskQueue->enqueueTask(enrichedTask);
+    auto* resultWindow = presentProjectPromptResult(metadata.first, taskId, enrichedTask.systemPrompt,
+                                                    enrichedTask.userPrompt, true);
+    resultWindow->setWebSourcesMarkdown(QStringLiteral("## Web search context\n\n") + webContext);
+    if (metadata.second) resultWindow->setWindowTitle(QStringLiteral("AI Document Collection Custom Prompt Result"));
+    statusBar()->showMessage(QStringLiteral("Web sources added to the custom prompt."), 7000);
+}
+
+void MainWindow::onWebPromptEnrichmentFailed(const QString& requestId, const QString& error) {
+    if (!m_pendingWebPrompts.contains(requestId)) return;
+    m_pendingWebPrompts.remove(requestId);
+    statusBar()->showMessage(QStringLiteral("Web search failed; custom prompt was not sent."), 7000);
+    QMessageBox::warning(this, QStringLiteral("Web Search"),
+                         QStringLiteral("The custom prompt was not sent because web search failed:\n%1").arg(error));
 }
 
 ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString& promptTitle,
@@ -1574,7 +1696,8 @@ ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString&
                                                                   const QString& agentScope,
                                                                   const QString& continueTaskLabel) {
     auto* resWin = new ProjectPromptResultDialog(
-        promptTitle, m_projectMgr->projectRootPath(), taskId, systemPrompt, userPrompt, this, allowFollowUp);
+        promptTitle, m_projectMgr->projectRootPath(), taskId, systemPrompt, userPrompt, this, allowFollowUp,
+        m_promptEnhancer);
     resWin->setAgentFollowUpEnabled(allowAgentFollowUp && m_projectMgr && m_projectMgr->hasOpenProject());
     if (allowFollowUp) m_projectPromptWindows.insert(taskId, resWin);
 
@@ -1667,8 +1790,13 @@ ProjectPromptResultDialog* MainWindow::presentProjectPromptResult(const QString&
                         5000);
                 }
             });
+    connect(resWin, &ProjectPromptResultDialog::filesAboutToBeSaved,
+            m_tabWidget, &EditorTabWidget::confirmExternalSave);
     connect(resWin, &ProjectPromptResultDialog::fileSavedToDisk, this, [this](const QString& savedPath) {
-        if (auto* ed = m_tabWidget->findEditorByPath(savedPath)) ed->loadFile(savedPath);
+        if (auto* ed = m_tabWidget->findEditorByPath(savedPath);
+            ed && !ed->document()->isModified()) {
+            ed->loadFile(savedPath);
+        }
         if (m_projectMgr && m_projectMgr->hasOpenProject()) {
             m_projectMgr->reconcileProjectStructure();
         }
@@ -1794,6 +1922,11 @@ void MainWindow::onEditorAiAction(CodeEditor* editor,
                           ? TaskTargetType::ExplainToDialog
                           : TaskTargetType::ModifyEditorCode;
     task.targetEditor = editor;
+    QTextCursor targetCursor = editor->textCursor();
+    if (!targetCursor.hasSelection()) targetCursor.select(QTextCursor::Document);
+    task.editorSelectionStart = targetCursor.selectionStart();
+    task.editorSelectionEnd = targetCursor.selectionEnd();
+    task.editorDocumentRevision = editor->document()->revision();
     task.filePath = editor->filePath();
     task.llmModel = cfg.llmIdentifier();
     task.maxOutputTokens = maxTokens;
@@ -1836,6 +1969,11 @@ void MainWindow::onEditorAiContinue(CodeEditor* editor, const QString& followUpI
                           ? TaskTargetType::ExplainToDialog
                           : TaskTargetType::ModifyEditorCode;
     task.targetEditor = editor;
+    QTextCursor targetCursor = editor->textCursor();
+    if (!targetCursor.hasSelection()) targetCursor.select(QTextCursor::Document);
+    task.editorSelectionStart = targetCursor.selectionStart();
+    task.editorSelectionEnd = targetCursor.selectionEnd();
+    task.editorDocumentRevision = editor->document()->revision();
     task.filePath = editor->filePath();
     task.llmModel = cfg.llmIdentifier();
     task.maxOutputTokens = cfg.maxOutputCodeTokens;
@@ -1859,6 +1997,15 @@ void MainWindow::onTaskStreamChunk(const AiTask& task, const QString& chunk) {
     }
 }
 
+void MainWindow::onAutoReviewStarted(const AiTask& task) {
+    if (task.targetType == TaskTargetType::ProjectCustomPrompt) {
+        if (auto win = m_projectPromptWindows.value(task.taskId)) {
+            win->showAutoReviewProgress();
+        }
+    }
+    statusBar()->showMessage(QStringLiteral("Auto-reviewing the buffered draft response..."), 5000);
+}
+
 void MainWindow::onTaskCompleted(const AiTask& task, const QString& resultText) {
     if (task.targetEditor) {
         QVector<AiChatMessage> updatedHistory = task.conversationHistory;
@@ -1873,7 +2020,7 @@ void MainWindow::onTaskCompleted(const AiTask& task, const QString& resultText) 
 
     if (task.targetType == TaskTargetType::ProjectCustomPrompt) {
         if (auto win = m_projectPromptWindows.take(task.taskId)) {
-            win->finalizeResponse(resultText);
+            win->finalizeResponse(resultText, task.wasAutoReviewed);
         }
         return;
     }
@@ -1888,9 +2035,11 @@ void MainWindow::onTaskCompleted(const AiTask& task, const QString& resultText) 
         task.taskId,
         task.systemPrompt,
         task.userPrompt,
-        this);
+        this,
+        true,
+        m_promptEnhancer);
     resWin->setWindowTitle(documentMode ? "AI Text Explanation" : "AI Code Explanation");
-    resWin->finalizeResponse(resultText);
+    resWin->finalizeResponse(resultText, task.wasAutoReviewed);
 
     connect(resWin, &ProjectPromptResultDialog::cancelTaskRequested, m_taskQueue, &AiTaskQueue::cancelTaskById);
     connect(resWin, &ProjectPromptResultDialog::continueRequestTriggered, this,
@@ -1927,6 +2076,10 @@ void MainWindow::onTaskCompleted(const AiTask& task, const QString& resultText) 
 }
 
 void MainWindow::onTaskFailed(const AiTask& task, const QString& errorText) {
+    if (task.targetType == TaskTargetType::PromptEnhancement) {
+        statusBar()->showMessage("Prompt enhancement failed: " + errorText, 6000);
+        return;
+    }
     if (task.targetType == TaskTargetType::ProjectCustomPrompt) {
         if (auto win = m_projectPromptWindows.take(task.taskId)) {
             win->markFailedOrCancelled("AI Request Error: " + errorText);
@@ -1947,13 +2100,20 @@ void MainWindow::onTaskCancelled(const AiTask& task) {
 
 void MainWindow::onAiPreferences() {
     const AiConnectionConfig prevCfg = ConfigManager::instance().aiConfig();
-    AiPreferencesDialog dlg(m_aiProvider, this);
+    AiPreferencesDialog dlg(m_aiProvider, this, m_webSearchManager);
     if (dlg.exec() == QDialog::Accepted) {
         auto& cfgMgr = ConfigManager::instance();
         cfgMgr.setAiProfiles(dlg.resultProfiles(), dlg.resultActiveProfileName());
         cfgMgr.setAiConfig(dlg.resultConfig());
         cfgMgr.setAiBehavior(dlg.resultBehavior());
         cfgMgr.setPromptTemplates(dlg.resultPrompts());
+        QString webSecretError;
+        if (!m_webSearchManager->persistConfig(dlg.resultWebSearchConfig(), &webSecretError)) {
+            QMessageBox::warning(this, QStringLiteral("Web Search API Key"), webSecretError);
+        }
+        cfgMgr.setWebSearchConfig(m_webSearchManager->config());
+        m_webPageFetcher->setConfig(m_webSearchManager->config().timeoutSec,
+                                    m_webSearchManager->config().maxPageChars);
 
         refreshProfileSelectors();
         refreshGitAvailability();

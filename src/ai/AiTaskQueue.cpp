@@ -2,6 +2,7 @@
 #include "AiTaskQueue.h"
 #include "AiProvider.h"
 #include "ContextBroker.h"
+#include "../core/PathUtils.h"
 #include <QUuid>
 #include <QTimer>
 #include <QHash>
@@ -49,6 +50,9 @@ int AiTaskQueue::estimateExpectedTokens(const AiTask& task) {
     case TaskTargetType::ExplainToDialog:
     case TaskTargetType::ProjectCustomPrompt:
         est = 1024;
+        break;
+    case TaskTargetType::PromptEnhancement:
+        est = qBound(256, promptTok / 2, 2048);
         break;
     case TaskTargetType::AgentStep:
         est = 2048;
@@ -133,18 +137,29 @@ void AiTaskQueue::emitStatus() {
     emit queueChanged();
 }
 
+bool AiTaskQueue::shouldAutoReview(const AiTask& task) const {
+    if (!ConfigManager::instance().aiBehavior().autoReviewResponses ||
+        task.isContinuation || task.appendToPreviousOutput) {
+        return false;
+    }
+    return task.targetType == TaskTargetType::ModifyEditorCode ||
+           task.targetType == TaskTargetType::ExplainToDialog ||
+           task.targetType == TaskTargetType::ProjectCustomPrompt ||
+           task.targetType == TaskTargetType::AgentStep;
+}
+
 bool AiTaskQueue::hasPendingOrActiveTask(TaskTargetType targetType, const QString& filePath) const {
     if (m_isProcessing && m_currentTask.targetType == targetType &&
-        m_currentTask.filePath.compare(filePath, Qt::CaseInsensitive) == 0) {
+        PathUtils::equal(m_currentTask.filePath, filePath)) {
         return true;
     }
     for (const auto& t : m_highQueue) {
-        if (t.targetType == targetType && t.filePath.compare(filePath, Qt::CaseInsensitive) == 0) {
+        if (t.targetType == targetType && PathUtils::equal(t.filePath, filePath)) {
             return true;
         }
     }
     for (const auto& t : m_lowQueue) {
-        if (t.targetType == targetType && t.filePath.compare(filePath, Qt::CaseInsensitive) == 0) {
+        if (t.targetType == targetType && PathUtils::equal(t.filePath, filePath)) {
             return true;
         }
     }
@@ -152,6 +167,14 @@ bool AiTaskQueue::hasPendingOrActiveTask(TaskTargetType targetType, const QStrin
 }
 
 QString AiTaskQueue::enqueueTask(const AiTask& inputTask) {
+    return enqueueTaskInternal(inputTask, false);
+}
+
+QString AiTaskQueue::enqueueTaskNext(const AiTask& inputTask) {
+    return enqueueTaskInternal(inputTask, true);
+}
+
+QString AiTaskQueue::enqueueTaskInternal(const AiTask& inputTask, bool placeNext) {
     AiTask task = inputTask;
     prepareTaskDefaults(task);
     if (m_isLlmConnected) {
@@ -165,11 +188,16 @@ QString AiTaskQueue::enqueueTask(const AiTask& inputTask) {
                                   : ((m_isProcessing || !m_highQueue.isEmpty()) ? "Queued..." : "Generating...");
             task.targetEditor->setAiBusy(true, waitMsg);
         }
-        insertForegroundTask(task);
+        if (placeNext) {
+            m_highQueue.prepend(task);
+        } else {
+            insertForegroundTask(task);
+        }
     } else {
-        for (auto& existing : m_lowQueue) {
+        for (int i = 0; i < m_lowQueue.size(); ++i) {
+            AiTask& existing = m_lowQueue[i];
             if (existing.targetType == task.targetType &&
-                existing.filePath.compare(task.filePath, Qt::CaseInsensitive) == 0) {
+                PathUtils::equal(existing.filePath, task.filePath)) {
                 existing.fileSha256 = task.fileSha256;
                 existing.llmModel = task.llmModel;
                 existing.maxOutputTokens = task.maxOutputTokens;
@@ -178,11 +206,19 @@ QString AiTaskQueue::enqueueTask(const AiTask& inputTask) {
                 existing.systemPrompt = task.systemPrompt;
                 existing.userPrompt = task.userPrompt;
                 existing.expectedTokens = task.expectedTokens;
+                const QString existingTaskId = existing.taskId;
+                if (placeNext) {
+                    m_lowQueue.prepend(m_lowQueue.takeAt(i));
+                }
                 emitStatus();
-                return existing.taskId;
+                return existingTaskId;
             }
         }
-        m_lowQueue.enqueue(task);
+        if (placeNext) {
+            m_lowQueue.prepend(task);
+        } else {
+            m_lowQueue.enqueue(task);
+        }
     }
 
     emitStatus();
@@ -202,7 +238,7 @@ void AiTaskQueue::enqueueTasksBatch(const QVector<AiTask>& inputTasks) {
     lowQueueIndexByKey.reserve(m_lowQueue.size() + inputTasks.size());
     for (int i = 0; i < m_lowQueue.size(); ++i) {
         const QString key = QString::number(static_cast<int>(m_lowQueue[i].targetType))
-        + QLatin1Char(':') + m_lowQueue[i].filePath.toLower();
+        + QLatin1Char(':') + PathUtils::normalizedKey(m_lowQueue[i].filePath);
         lowQueueIndexByKey.insert(key, i);
     }
 
@@ -218,7 +254,7 @@ void AiTaskQueue::enqueueTasksBatch(const QVector<AiTask>& inputTasks) {
             insertForegroundTask(task);
         } else {
             const QString key = QString::number(static_cast<int>(task.targetType))
-            + QLatin1Char(':') + task.filePath.toLower();
+            + QLatin1Char(':') + PathUtils::normalizedKey(task.filePath);
             auto it = lowQueueIndexByKey.find(key);
             if (it != lowQueueIndexByKey.end()) {
                 AiTask& existing = m_lowQueue[it.value()];
@@ -369,7 +405,8 @@ void AiTaskQueue::cancelAllProjectTasks() {
     auto isProjectTask = [](const AiTask& task) {
         return task.targetType == TaskTargetType::FileSummary ||
                task.targetType == TaskTargetType::ProjectSummary ||
-               task.targetType == TaskTargetType::ProjectCustomPrompt;
+               task.targetType == TaskTargetType::ProjectCustomPrompt ||
+               task.targetType == TaskTargetType::PromptEnhancement;
     };
 
     QVector<AiTask> cancelled;
@@ -464,6 +501,13 @@ void AiTaskQueue::processNext() {
     startBatchTimerIfNeeded();
     m_isProcessing = true;
     m_currentTask.isThinking = false;
+    m_currentTask.isReviewing = false;
+    m_currentTask.isPromptEvaluating = true;
+    m_currentTask.wasAutoReviewed = false;
+    m_reviewStage = shouldAutoReview(m_currentTask) ? ReviewStage::InitialResponse : ReviewStage::Disabled;
+    m_reviewRawResponse.clear();
+    m_reviewRawTruncated = false;
+    m_reviewRawFinishReason.clear();
     m_currentTask.generatedTokens = 0;
     m_currentTask.thinkingTokens = 0;
     m_currentTask.elapsedMs = 0;
@@ -500,19 +544,34 @@ void AiTaskQueue::processNext() {
     if (m_currentTask.targetEditor) {
         m_currentTask.targetEditor->setAiBusy(true, "Generating...");
         if (m_currentTask.targetType == TaskTargetType::ModifyEditorCode) {
+            bool streamReady = true;
             if (m_currentTask.appendToPreviousOutput) {
                 m_currentTask.targetEditor->beginAiStreamContinueEdit();
             } else {
-                m_currentTask.targetEditor->beginAiStreamEdit();
+                streamReady = m_currentTask.targetEditor->beginAiStreamEdit(
+                    m_currentTask.editorSelectionStart,
+                    m_currentTask.editorSelectionEnd,
+                    m_currentTask.editorDocumentRevision);
+            }
+            if (!streamReady) {
+                AiTask failed = m_currentTask;
+                const QString error = failed.targetEditor->lastError();
+                m_isProcessing = false;
+                failed.targetEditor->setAiBusy(false);
+                emit taskFailed(failed, error);
+                finalizeBatchTimerIfIdle();
+                emitStatus();
+                QTimer::singleShot(0, this, &AiTaskQueue::processNext);
+                return;
             }
         }
     }
 
     emit taskStarted(m_currentTask);
 
-    AiConnectionConfig cfg = ConfigManager::instance().aiConfig();
+    m_activeAiConfig = ConfigManager::instance().aiConfig();
     if (m_currentTask.contextWindow > 0) {
-        cfg.contextWindow = m_currentTask.contextWindow;
+        m_activeAiConfig.contextWindow = m_currentTask.contextWindow;
     }
 
     AiRequestOptions options;
@@ -528,14 +587,17 @@ void AiTaskQueue::processNext() {
                             m_currentTask.systemPrompt,
                             m_currentTask.userPrompt,
                             m_currentTask.stream,
-                            cfg,
+                            m_activeAiConfig,
                             m_currentTask.maxOutputTokens,
                             m_currentTask.conversationHistory,
                             options);
 }
 
 void AiTaskQueue::onProviderChunk(const QString& taskId, const QString& chunk) {
-    if (!m_isProcessing || m_currentTask.taskId != taskId) return;
+    if (!m_isProcessing || m_currentTask.taskId != taskId || m_reviewStage != ReviewStage::Disabled) return;
+    if (m_currentTask.targetEditor && m_currentTask.targetType == TaskTargetType::ModifyEditorCode) {
+        m_currentTask.targetEditor->appendAiStreamChunk(chunk);
+    }
     emit taskStreamChunk(m_currentTask, chunk);
 }
 
@@ -543,18 +605,24 @@ void AiTaskQueue::onProviderProgress(const QString& taskId,
                                      int outputChunks,
                                      int thinkingChunks,
                                      qint64 elapsedMs,
-                                     double tokPerSec) {
+                                     double tokPerSec,
+                                     int promptTokens,
+                                     double promptTokensPerSec) {
     if (!m_isProcessing || m_currentTask.taskId != taskId) return;
     m_currentTask.generatedTokens = outputChunks;
     m_currentTask.thinkingTokens = thinkingChunks;
     m_currentTask.elapsedMs = elapsedMs;
     m_currentTask.tokensPerSec = tokPerSec;
+    m_currentTask.promptTokens = promptTokens;
+    m_currentTask.promptTokensPerSec = promptTokensPerSec;
+    m_currentTask.isPromptEvaluating = outputChunks == 0 && thinkingChunks == 0;
     emit taskProgressChanged(m_currentTask);
 }
 
 void AiTaskQueue::onProviderThinkingState(const QString& taskId, bool isThinking) {
     if (!m_isProcessing || m_currentTask.taskId != taskId) return;
     m_currentTask.isThinking = isThinking;
+    if (isThinking) m_currentTask.isPromptEvaluating = false;
     emit taskProgressChanged(m_currentTask);
 }
 
@@ -565,10 +633,108 @@ void AiTaskQueue::onProviderTimedOut(const QString& taskId) {
 void AiTaskQueue::onProviderFinished(const QString& taskId, const QString& fullText,
                                      bool responseTruncated, const QString& finishReason) {
     if (!m_isProcessing || m_currentTask.taskId != taskId) return;
+    if (m_reviewStage == ReviewStage::InitialResponse && !fullText.trimmed().isEmpty()) {
+        m_reviewRawResponse = fullText;
+        m_reviewRawTruncated = responseTruncated;
+        m_reviewRawFinishReason = finishReason;
+        startAutoReview();
+        return;
+    }
+    if (m_reviewStage == ReviewStage::ReviewResponse && fullText.trimmed().isEmpty()) {
+        finishWithOriginalAfterReviewError(QStringLiteral("Auto-review returned an empty response."));
+        return;
+    }
+    finishCurrentTask(fullText, responseTruncated, finishReason,
+                      m_reviewStage == ReviewStage::ReviewResponse);
+}
+
+void AiTaskQueue::startAutoReview() {
+    m_reviewStage = ReviewStage::ReviewResponse;
+    m_currentTask.isReviewing = true;
+    m_currentTask.isPromptEvaluating = true;
+    m_currentTask.isThinking = false;
+    m_currentTask.generatedTokens = 0;
+    m_currentTask.thinkingTokens = 0;
+    m_currentTask.expectedTokens = 64;
+    m_currentTask.promptTokens = 0;
+    m_currentTask.elapsedMs = 0;
+    m_currentTask.tokensPerSec = 0.0;
+    m_currentTask.promptTokensPerSec = 0.0;
+    if (m_currentTask.targetEditor) {
+        m_currentTask.targetEditor->setAiBusy(true, QStringLiteral("Reviewing..."));
+    }
+    emit taskProgressChanged(m_currentTask);
+    emit autoReviewStarted(m_currentTask);
+
+    QString reviewSystemPrompt = m_currentTask.systemPrompt;
+    if (!reviewSystemPrompt.trimmed().isEmpty()) reviewSystemPrompt += QStringLiteral("\n\n");
+    reviewSystemPrompt += QStringLiteral(
+        "AUTO-REVIEW: Review the draft response against the original user request and all instructions above. "
+        "Check factual and code correctness, completeness, formatting, and whether essential clarification is needed. "
+        "Correct genuine issues while preserving correct content and the required output format. "
+        "If the draft is already correct, reproduce it exactly. Do not invent missing information. "
+        "Return only the complete final response without review notes or commentary.");
+    if (m_currentTask.targetType == TaskTargetType::AgentStep) {
+        reviewSystemPrompt += QStringLiteral(
+            " The response is an agent protocol action: return exactly one valid JSON action that follows the schemas above. "
+            "Check the action, arguments and patch carefully before it is parsed or executed.");
+    }
+    const QString reviewUserPrompt = QStringLiteral(
+        "ORIGINAL USER REQUEST:\n%1\n\nDRAFT RESPONSE TO REVIEW:\n%2")
+        .arg(m_currentTask.userPrompt, m_reviewRawResponse);
+
+    const int rawTokens = ContextBroker::estimateTextTokens(m_reviewRawResponse);
+    const int requestedOutputTokens = qMin(
+        m_currentTask.maxOutputTokens,
+        rawTokens + qBound(64, rawTokens / 4, 512));
+    auto prepared = ContextBroker::prepare(reviewSystemPrompt,
+                                           m_currentTask.conversationHistory,
+                                           reviewUserPrompt,
+                                           m_currentTask.contextWindow,
+                                           requestedOutputTokens,
+                                           64,
+                                           true);
+    if (!prepared.fits) {
+        finishWithOriginalAfterReviewError(QStringLiteral("Auto-review context does not fit: ") + prepared.error);
+        return;
+    }
+
+    AiRequestOptions options;
+    options.expectJsonObject = m_currentTask.expectJsonObject;
+    m_currentTask.expectedTokens = qMax(64, rawTokens);
+    m_provider->sendRequest(m_currentTask.taskId,
+                            prepared.systemPrompt,
+                            prepared.userPrompt,
+                            m_currentTask.stream,
+                            m_activeAiConfig,
+                            prepared.maxOutputTokens,
+                            prepared.history,
+                            options);
+}
+
+void AiTaskQueue::finishWithOriginalAfterReviewError(const QString& error) {
+    const QString rawResponse = m_reviewRawResponse;
+    const bool rawTruncated = m_reviewRawTruncated;
+    const QString rawFinishReason = m_reviewRawFinishReason;
+    emit autoReviewFailed(m_currentTask, error);
+    finishCurrentTask(rawResponse, rawTruncated, rawFinishReason);
+}
+
+void AiTaskQueue::finishCurrentTask(const QString& fullText,
+                                    bool responseTruncated,
+                                    const QString& finishReason,
+                                    bool autoReviewed) {
     AiTask finished = m_currentTask;
+    finished.isReviewing = false;
+    finished.isPromptEvaluating = false;
+    finished.wasAutoReviewed = autoReviewed;
     finished.responseTruncated = responseTruncated;
     finished.finishReason = finishReason;
     m_isProcessing = false;
+    m_reviewStage = ReviewStage::Disabled;
+    m_reviewRawResponse.clear();
+    m_reviewRawTruncated = false;
+    m_reviewRawFinishReason.clear();
     ++m_batchCompletedCount;
 
     if (finished.targetEditor) {
@@ -590,6 +756,10 @@ void AiTaskQueue::onProviderFinished(const QString& taskId, const QString& fullT
 
 void AiTaskQueue::onProviderError(const QString& taskId, const QString& error) {
     if (!m_isProcessing || m_currentTask.taskId != taskId) return;
+    if (m_reviewStage == ReviewStage::ReviewResponse) {
+        finishWithOriginalAfterReviewError(error);
+        return;
+    }
     AiTask failed = m_currentTask;
     m_isProcessing = false;
 

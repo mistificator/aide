@@ -221,16 +221,17 @@ void SummaryWorker::startChunkedSummary(const QString& key,
                                         ? promptTemplate(QStringLiteral("ProjectSummary"))
                                         : fileSummaryPromptTemplate(key);
     const int promptOverhead = ContextBroker::estimateMessagesTokens(systemPrompt, {}, summaryTemplate) + 160;
+    const int boundedMaxOutputTokens = qMin(maxOutputTokens, qMax(64, (contextWindow - promptOverhead) / 4));
 
     SummaryJob job;
     job.key = key;
     job.ownerSubRel = ownerSubRel;
     job.sha256 = sha256;
     job.llmModel = ConfigManager::instance().aiConfig().llmIdentifier();
-    job.chunks = SummaryChunker::plan(content, contextWindow, maxOutputTokens, promptOverhead,
+    job.chunks = SummaryChunker::plan(content, contextWindow, boundedMaxOutputTokens, promptOverhead,
                                       projectSummary ? 0 : 12);
     if (job.chunks.isEmpty()) return;
-    job.maxOutputTokens = maxOutputTokens;
+    job.maxOutputTokens = boundedMaxOutputTokens;
     job.contextWindow = contextWindow;
     job.projectSummary = projectSummary;
     job.priority = priority;
@@ -289,7 +290,9 @@ void SummaryWorker::enqueueNextSummaryChunk(const QString& key) {
     task.systemPrompt = buildSystemPromptForNode(job.ownerSubRel);
     task.userPrompt = prompt;
     task.stream = true;
-    job.currentTaskId = m_taskQueue->enqueueTask(task);
+    job.currentTaskId = job.nextChunk > 0
+                            ? m_taskQueue->enqueueTaskNext(task)
+                            : m_taskQueue->enqueueTask(task);
     m_summaryTaskJobs.insert(job.currentTaskId, key);
 }
 
@@ -313,7 +316,6 @@ void SummaryWorker::enqueueSummaryContinuation(const QString& key,
     task.contextWindow = job.contextWindow;
     task.systemPrompt = previousTask.systemPrompt;
     task.conversationHistory = previousTask.conversationHistory;
-    task.conversationHistory.append({QStringLiteral("user"), previousTask.userPrompt});
     task.conversationHistory.append({QStringLiteral("assistant"), partialSummary});
     task.userPrompt = textLike
                           ? QStringLiteral("The summary above stopped at the output limit. Continue from the exact stopping point and complete it. Output only the missing remainder; do not repeat or rewrite earlier text.")
@@ -322,7 +324,7 @@ void SummaryWorker::enqueueSummaryContinuation(const QString& key,
     task.appendToPreviousOutput = true;
     task.previousOutput = partialSummary;
     task.stream = true;
-    job.currentTaskId = m_taskQueue->enqueueTask(task);
+    job.currentTaskId = m_taskQueue->enqueueTaskNext(task);
     m_summaryTaskJobs.insert(job.currentTaskId, key);
 }
 
@@ -660,6 +662,13 @@ void SummaryWorker::onTaskCompleted(const AiTask& task, const QString& resultTex
         ++it->nextChunk;
         it->continuationCount = 0;
         if (it->nextChunk < it->chunks.size()) {
+            if (it->projectSummary) {
+                m_projectMgr->setProjectSummary(it->rollingSummary, it->llmModel, it->ownerSubRel);
+                m_projectMgr->markProjectSummaryDirty(it->ownerSubRel, true);
+            } else {
+                m_projectMgr->updateFileSummary(jobKey, it->sha256, it->llmModel, it->rollingSummary);
+                m_projectMgr->setFileSummaryPending(jobKey, true, it->sha256, it->llmModel);
+            }
             enqueueNextSummaryChunk(jobKey);
             return;
         }
@@ -687,14 +696,26 @@ void SummaryWorker::onTaskCompleted(const AiTask& task, const QString& resultTex
 
 void SummaryWorker::onTaskFailed(const AiTask& task, const QString&) {
     const QString jobKey = m_summaryTaskJobs.take(task.taskId);
-    if (!jobKey.isEmpty()) m_summaryJobs.remove(jobKey);
+    bool recovered = false;
+    if (!jobKey.isEmpty()) {
+        auto it = m_summaryJobs.find(jobKey);
+        if (it != m_summaryJobs.end() && !it->rollingSummary.trimmed().isEmpty()) {
+            const QString recoveredSummary = it->rollingSummary;
+            finishSummaryJob(jobKey, recoveredSummary);
+            recovered = true;
+        } else {
+            m_summaryJobs.remove(jobKey);
+        }
+    }
     if (task.targetType == TaskTargetType::FileSummary) {
-        m_projectMgr->setFileSummaryPending(task.filePath, false);
-        emit summaryStreamingReset(task.filePath, false);
+        if (!recovered) {
+            m_projectMgr->setFileSummaryPending(task.filePath, false);
+            emit summaryStreamingReset(task.filePath, false);
+        }
     } else if (task.targetType == TaskTargetType::ProjectSummary) {
         const QString subRel = extractSubprojectRelFromTaskKey(task.filePath);
         m_projectMgr->markProjectSummaryDirty(subRel, true);
-        emit summaryStreamingReset(subRel, true);
+        if (!recovered) emit summaryStreamingReset(subRel, true);
     }
     scheduleReadyDeferredProjectSummaries();
 }

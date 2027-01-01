@@ -1,5 +1,6 @@
 // src/ai/AiProvider.cpp
 #include "AiProvider.h"
+#include "../core/ModelPresets.h"
 #include <QNetworkRequest>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -60,6 +61,13 @@ bool startsWithJsonOrFence(const QString& text) {
            text.mid(i, 3) == QStringLiteral("```");
 }
 
+bool reasoningEffortDisablesThinking(const QString& effort) {
+    const QString clean = effort.trimmed();
+    return clean.compare(QStringLiteral("none"), Qt::CaseInsensitive) == 0 ||
+           clean.compare(QStringLiteral("false"), Qt::CaseInsensitive) == 0 ||
+           clean.compare(QStringLiteral("disabled"), Qt::CaseInsensitive) == 0;
+}
+
 QString applyNoThinkDirective(const QString& systemPrompt, bool enabled) {
     if (!enabled) return systemPrompt;
     static const QRegularExpression noThinkRx(
@@ -74,11 +82,50 @@ QString applyNoThinkDirective(const QString& systemPrompt, bool enabled) {
     }
     return trimmed + QStringLiteral("\n/no_think");
 }
+
+bool supportsBooleanThinking(const QJsonObject& capabilities, bool expected) {
+    for (const auto& value : capabilities.value(QStringLiteral("values")).toArray()) {
+        if (value.isBool() && value.toBool() == expected) return true;
+    }
+    return false;
+}
+
+QJsonValue ollamaThinkingValue(const QJsonObject& capabilities, const QString& reasoningEffort, bool noThink) {
+    const QStringList levels = ModelPresets::thinkingLevels(capabilities);
+    if (noThink) {
+        if (supportsBooleanThinking(capabilities, false)) return false;
+        if (!levels.isEmpty()) return QStringLiteral("none");
+        return QJsonValue::Undefined;
+    }
+    if (!levels.isEmpty()) return ModelPresets::normalizeReasoningEffort(capabilities, reasoningEffort);
+    if (supportsBooleanThinking(capabilities, true)) return true;
+    return QJsonValue::Undefined;
+}
+
+void applyOpenAiThinking(QJsonObject& payload,
+                         const QJsonObject& capabilities,
+                         const QString& reasoningEffort,
+                         bool noThink) {
+    const QStringList levels = ModelPresets::thinkingLevels(capabilities);
+    if (!levels.isEmpty()) {
+        payload.insert(QStringLiteral("reasoning_effort"),
+                       noThink ? QStringLiteral("none")
+                               : ModelPresets::normalizeReasoningEffort(capabilities, reasoningEffort));
+        return;
+    }
+    if (supportsBooleanThinking(capabilities, true)) {
+        QJsonObject templateArgs = payload.value(QStringLiteral("chat_template_kwargs")).toObject();
+        templateArgs.insert(QStringLiteral("enable_thinking"), !noThink);
+        payload.insert(QStringLiteral("chat_template_kwargs"), templateArgs);
+    }
+}
 } // namespace
 
 AiProvider::AiProvider(QObject* parent) : QObject(parent) {
     m_timeoutTimer.setSingleShot(true);
     connect(&m_timeoutTimer, &QTimer::timeout, this, &AiProvider::onTimeoutTriggered);
+    m_liveProgressTimer.setInterval(200);
+    connect(&m_liveProgressTimer, &QTimer::timeout, this, &AiProvider::emitLiveProgress);
 }
 
 QString AiProvider::buildOpenAiEndpoint(QString base, const QString& subPathAfterV1) {
@@ -91,6 +138,7 @@ QString AiProvider::buildOpenAiEndpoint(QString base, const QString& subPathAfte
 
 void AiProvider::cleanupActiveReply() {
     m_timeoutTimer.stop();
+    m_liveProgressTimer.stop();
     if (m_currentReply) {
         m_currentReply->disconnect(this);
         if (m_currentReply->isRunning()) {
@@ -107,6 +155,7 @@ void AiProvider::resetActiveRequestState() {
     m_activeUserPrompt.clear();
     m_activeHistory.clear();
     m_streamBuffer.clear();
+    m_protocolError.clear();
     m_thinkParseBuffer.clear();
     m_inThinkTag = false;
     m_inlineThinkEnabled = true;
@@ -131,7 +180,9 @@ void AiProvider::emitLiveProgress() {
                            ? m_apiTokensPerSec
                            : ((genWindowMs > 50 && totalGenTok > 0) ? (totalGenTok * 1000.0 / genWindowMs) : 0.0);
 
-    emit progressUpdated(m_activeTaskId, m_outputChunks, m_thinkingChunks, elapsedMs, tokPerSec);
+    const int promptTokens = m_apiPromptTokens > 0 ? m_apiPromptTokens : m_estimatedPromptTokens;
+    emit progressUpdated(m_activeTaskId, m_outputChunks, m_thinkingChunks, elapsedMs, tokPerSec,
+                         promptTokens, m_apiPromptTokensPerSec);
 }
 
 void AiProvider::extractApiUsageAndTimings(const QJsonObject& obj) {
@@ -141,6 +192,12 @@ void AiProvider::extractApiUsageAndTimings(const QJsonObject& obj) {
     }
     if (obj.contains("eval_count")) {
         m_apiCompletionTokens = obj["eval_count"].toInt(m_apiCompletionTokens);
+    }
+    if (obj.contains("prompt_eval_duration") && m_apiPromptTokens > 0) {
+        const qint64 promptEvalNs = obj["prompt_eval_duration"].toVariant().toLongLong();
+        if (promptEvalNs > 0) {
+            m_apiPromptTokensPerSec = (m_apiPromptTokens * 1e9) / static_cast<double>(promptEvalNs);
+        }
     }
     if (obj.contains("eval_duration")) {
         qint64 evalNs = obj["eval_duration"].toVariant().toLongLong();
@@ -161,6 +218,7 @@ void AiProvider::extractApiUsageAndTimings(const QJsonObject& obj) {
         auto t = obj["timings"].toObject();
         if (t.contains("prompt_n")) m_apiPromptTokens = t["prompt_n"].toInt(m_apiPromptTokens);
         if (t.contains("predicted_n")) m_apiCompletionTokens = t["predicted_n"].toInt(m_apiCompletionTokens);
+        if (t.contains("prompt_per_second")) m_apiPromptTokensPerSec = t["prompt_per_second"].toDouble(m_apiPromptTokensPerSec);
         if (t.contains("predicted_per_second")) m_apiTokensPerSec = t["predicted_per_second"].toDouble(m_apiTokensPerSec);
     }
 }
@@ -578,9 +636,11 @@ quint64 AiProvider::fetchAvailableModels(const AiConnectionConfig& cfg) {
             activeModel = models.value(0);
         }
         emit modelsFetched(requestId, models);
-        if (detectedContexts.contains(activeModel)) {
+        const bool contextAlreadyDetected = detectedContexts.contains(activeModel);
+        if (contextAlreadyDetected) {
             emit modelContextDetected(requestId, activeModel, detectedContexts.value(activeModel));
-        } else if (cfg.backend == AiBackendType::Ollama && !activeModel.isEmpty() && !models.isEmpty()) {
+        }
+        if (cfg.backend == AiBackendType::Ollama && !activeModel.isEmpty() && !models.isEmpty()) {
             QNetworkRequest showReq(QUrl(base + QStringLiteral("/api/show")));
             showReq.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
             showReq.setTransferTimeout(10000);
@@ -590,13 +650,19 @@ quint64 AiProvider::fetchAvailableModels(const AiConnectionConfig& cfg) {
             const QByteArray body = QJsonDocument(QJsonObject{{QStringLiteral("model"), activeModel}})
                                         .toJson(QJsonDocument::Compact);
             QNetworkReply* showReply = m_netManager.post(showReq, body);
-            connect(showReply, &QNetworkReply::finished, this, [this, showReply, requestId, activeModel]() {
+            connect(showReply, &QNetworkReply::finished, this,
+                    [this, showReply, requestId, activeModel, contextAlreadyDetected]() {
                 const QByteArray response = showReply->readAll();
                 if (showReply->error() == QNetworkReply::NoError) {
-                    const int context = contextLengthFromObject(QJsonDocument::fromJson(response).object());
-                    if (context > 0) emit modelContextDetected(requestId, activeModel, context);
+                    const QJsonObject responseObject = QJsonDocument::fromJson(response).object();
+                    const int context = contextLengthFromObject(responseObject);
+                    if (!contextAlreadyDetected && context > 0) {
+                        emit modelContextDetected(requestId, activeModel, context);
+                    }
+                    emit modelThinkingDetected(requestId, activeModel,
+                                               responseObject.value(QStringLiteral("thinking")).toObject());
                 } else {
-                    emit debugLog("CONTEXT", "Model context metadata is unavailable; keeping preset/manual value",
+                    emit debugLog("CONTEXT", "Model context/thinking metadata is unavailable; keeping preset/manual values",
                                   showReply->errorString());
                 }
                 showReply->deleteLater();
@@ -670,9 +736,9 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
                                      ? m_activeOptions.temperatureOverride
                                      : m_activeCfg.temperature;
 
-    const QString effectiveSystemPrompt = applyNoThinkDirective(
-        m_activeSystemPrompt,
-        ConfigManager::instance().aiBehavior().forceNoThinkInSystemPrompt);
+    const bool forceNoThink = ConfigManager::instance().aiBehavior().forceNoThinkInSystemPrompt ||
+                              reasoningEffortDisablesThinking(m_activeCfg.reasoningEffort);
+    const QString effectiveSystemPrompt = applyNoThinkDirective(m_activeSystemPrompt, forceNoThink);
 
     qint64 promptBytes = effectiveSystemPrompt.toUtf8().size() + m_activeUserPrompt.toUtf8().size();
     int historyChars = 0;
@@ -689,6 +755,7 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
     m_apiPromptTokens = 0;
     m_apiCompletionTokens = 0;
     m_apiTokensPerSec = 0.0;
+    m_apiPromptTokensPerSec = 0.0;
     m_requestTimer.start();
 
     QString base = m_activeCfg.endpointUrl.trimmed();
@@ -709,7 +776,7 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
                                 {"temperature", effectiveTemp},
                                 {"top_p", m_activeCfg.topP},
                                 {"num_predict", maxTokens},
-                                {"num_ctx", m_activeCfg.contextWindow}
+                                {"num_ctx", m_activeCfg.contextWindow},
                             }}
             };
         } else {
@@ -734,7 +801,7 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
                                 {"temperature", effectiveTemp},
                                 {"top_p", m_activeCfg.topP},
                                 {"num_predict", maxTokens},
-                                {"num_ctx", m_activeCfg.contextWindow}
+                                {"num_ctx", m_activeCfg.contextWindow},
                             }}
             };
         }
@@ -760,7 +827,7 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
             {"temperature", effectiveTemp},
             {"top_p", m_activeCfg.topP},
             {"max_length", maxTokens},
-            {"max_context_length", m_activeCfg.contextWindow}
+            {"max_context_length", m_activeCfg.contextWindow},
         };
     } else {
         url = QUrl(buildOpenAiEndpoint(base, "/chat/completions"));
@@ -782,13 +849,23 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
             {"stream", m_isStreaming},
             {"temperature", effectiveTemp},
             {"top_p", m_activeCfg.topP},
-            {"max_tokens", maxTokens}
+            {"max_tokens", maxTokens},
         };
         if (enableJsonFormat) {
             payload.insert(QStringLiteral("response_format"),
                            QJsonObject{{QStringLiteral("type"), QStringLiteral("json_object")}});
             m_jsonFormatUsedInCurrentAttempt = true;
         }
+    }
+
+    const QJsonObject thinkingCapabilities = ModelPresets::thinkingCapabilities(
+        m_activeCfg.modelName, m_activeCfg.thinkingCapabilities);
+    if (m_activeCfg.backend == AiBackendType::Ollama) {
+        const QJsonValue thinkValue = ollamaThinkingValue(
+            thinkingCapabilities, m_activeCfg.reasoningEffort, forceNoThink);
+        if (!thinkValue.isUndefined()) payload.insert(QStringLiteral("think"), thinkValue);
+    } else {
+        applyOpenAiThinking(payload, thinkingCapabilities, m_activeCfg.reasoningEffort, forceNoThink);
     }
 
     QNetworkRequest req(url);
@@ -808,7 +885,9 @@ void AiProvider::dispatchCurrentRequest(bool enableJsonFormat) {
                       .arg(effectiveTemp, 0, 'f', 2),
                   QString::fromUtf8(jsonBytes));
 
+    emitLiveProgress();
     m_currentReply = m_netManager.post(req, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    m_liveProgressTimer.start();
     connect(m_currentReply, &QNetworkReply::readyRead, this, &AiProvider::onReadyRead);
     connect(m_currentReply, &QNetworkReply::finished, this, &AiProvider::onReplyFinished);
     m_timeoutTimer.start(m_activeTimeoutMs);
@@ -842,7 +921,21 @@ void AiProvider::parseOllamaStreamChunk(const QByteArray& rawData) {
         m_streamBuffer.remove(0, nl + 1);
         if (line.isEmpty()) continue;
 
-        auto obj = QJsonDocument::fromJson(line).object();
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(line, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+            if (m_protocolError.isEmpty()) {
+                m_protocolError = QStringLiteral("Invalid JSON in Ollama stream: %1")
+                                      .arg(parseError.errorString());
+            }
+            continue;
+        }
+        const auto obj = document.object();
+        const QString apiError = responseErrorText(line);
+        if (!apiError.isEmpty()) {
+            if (m_protocolError.isEmpty()) m_protocolError = QStringLiteral("LLM API error: %1").arg(apiError);
+            continue;
+        }
         extractApiUsageAndTimings(obj);
         extractFinishState(obj);
 
@@ -873,7 +966,21 @@ void AiProvider::parseSseStreamChunk(const QByteArray& rawData) {
         QByteArray payload = line.mid(5).trimmed();
         if (payload == "[DONE]") continue;
 
-        auto obj = QJsonDocument::fromJson(payload).object();
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(payload, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+            if (m_protocolError.isEmpty()) {
+                m_protocolError = QStringLiteral("Invalid JSON in SSE stream: %1")
+                                      .arg(parseError.errorString());
+            }
+            continue;
+        }
+        const auto obj = document.object();
+        const QString apiError = responseErrorText(payload);
+        if (!apiError.isEmpty()) {
+            if (m_protocolError.isEmpty()) m_protocolError = QStringLiteral("LLM API error: %1").arg(apiError);
+            continue;
+        }
         extractApiUsageAndTimings(obj);
         extractFinishState(obj);
 
@@ -931,6 +1038,7 @@ QString AiProvider::extractNonStreamText(AiBackendType backend,
 
 void AiProvider::onReplyFinished() {
     m_timeoutTimer.stop();
+    m_liveProgressTimer.stop();
     if (!m_currentReply) return;
 
     QNetworkReply* reply = m_currentReply;
@@ -983,24 +1091,43 @@ void AiProvider::onReplyFinished() {
     if (!m_isStreaming) {
         recordFirstTokenIfNeeded();
         m_streamBuffer.append(remaining);
-        auto obj = QJsonDocument::fromJson(m_streamBuffer).object();
-        extractApiUsageAndTimings(obj);
-        extractFinishState(obj);
-        if (m_activeBackend == AiBackendType::Ollama && obj.contains("message")) {
-            const QString thinkStr = obj["message"].toObject()["thinking"].toString();
-            if (!thinkStr.isEmpty()) m_thinkingChars += thinkStr.length();
-        } else if (obj.contains("choices") && obj["choices"].isArray()) {
-            const auto arr = obj["choices"].toArray();
-            if (!arr.isEmpty()) {
-                const auto msg = arr[0].toObject()["message"].toObject();
-                const QString thinkStr = !msg["reasoning_content"].toString().isEmpty()
-                                             ? msg["reasoning_content"].toString()
-                                             : msg["reasoning"].toString();
-                if (!thinkStr.isEmpty()) m_thinkingChars += thinkStr.length();
-            }
+        QJsonParseError parseError;
+        const QJsonDocument document = QJsonDocument::fromJson(m_streamBuffer, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+            m_protocolError = QStringLiteral("Invalid JSON response: %1").arg(parseError.errorString());
         }
-        m_accumulatedResponse = extractNonStreamText(m_activeBackend, obj, m_activeOptions);
-        m_outputChunks = qMax(1, estimateUtf8Tokens(m_accumulatedResponse.toUtf8().size()));
+        const auto obj = document.object();
+        const QString apiError = responseErrorText(m_streamBuffer);
+        if (m_protocolError.isEmpty() && !apiError.isEmpty()) {
+            m_protocolError = QStringLiteral("LLM API error: %1").arg(apiError);
+        }
+        const bool hasSupportedPayload = m_activeBackend == AiBackendType::Ollama
+                                             ? (obj.contains(QStringLiteral("message"))
+                                                || obj.contains(QStringLiteral("response")))
+                                             : (obj.contains(QStringLiteral("results"))
+                                                || obj.contains(QStringLiteral("choices")));
+        if (m_protocolError.isEmpty() && !hasSupportedPayload) {
+            m_protocolError = QStringLiteral("The LLM response does not contain a supported content field.");
+        }
+        if (m_protocolError.isEmpty()) {
+            extractApiUsageAndTimings(obj);
+            extractFinishState(obj);
+            if (m_activeBackend == AiBackendType::Ollama && obj.contains("message")) {
+                const QString thinkStr = obj["message"].toObject()["thinking"].toString();
+                if (!thinkStr.isEmpty()) m_thinkingChars += thinkStr.length();
+            } else if (obj.contains("choices") && obj["choices"].isArray()) {
+                const auto arr = obj["choices"].toArray();
+                if (!arr.isEmpty()) {
+                    const auto msg = arr[0].toObject()["message"].toObject();
+                    const QString thinkStr = !msg["reasoning_content"].toString().isEmpty()
+                                                 ? msg["reasoning_content"].toString()
+                                                 : msg["reasoning"].toString();
+                    if (!thinkStr.isEmpty()) m_thinkingChars += thinkStr.length();
+                }
+            }
+            m_accumulatedResponse = extractNonStreamText(m_activeBackend, obj, m_activeOptions);
+            m_outputChunks = qMax(1, estimateUtf8Tokens(m_accumulatedResponse.toUtf8().size()));
+        }
         emit debugLog("RESPONSE",
                       QString("Task %1 completed (%2 bytes)").arg(taskId).arg(m_streamBuffer.size()),
                       QString::fromUtf8(m_streamBuffer));
@@ -1021,12 +1148,23 @@ void AiProvider::onReplyFinished() {
                       m_accumulatedResponse);
     }
 
+    if (!m_protocolError.isEmpty()) {
+        const QString protocolError = m_protocolError;
+        emit debugLog("ERROR", protocolError, QString::fromUtf8(m_streamBuffer));
+        setThinkingState(false);
+        resetActiveRequestState();
+        reply->deleteLater();
+        emit requestError(taskId, protocolError);
+        return;
+    }
+
     // Если модель потратила весь лимит на размышления и не выдала ни одного символа ответа
     if (m_responseTruncated && m_accumulatedResponse.trimmed().isEmpty() &&
         (endedInsideThinking || m_thinkingChars > 0)) {
         m_finishReason = QStringLiteral("thinking_length");
     }
 
+    emitLiveProgress();
     emit debugLog("STATS", formatRequestStatsSummary("completed"), formatRequestStatsDetails());
 
     const QString resultText = m_accumulatedResponse;

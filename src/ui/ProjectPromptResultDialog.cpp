@@ -2,6 +2,7 @@
 #include "ProjectPromptResultDialog.h"
 #include "DiffViewerDialog.h"
 #include "MarkdownRenderer.h"
+#include "PromptEnhancer.h"
 #include "../syntax/LexicalHighlighter.h"
 #include "../syntax/ColorScheme.h"
 #include "../core/ConfigManager.h"
@@ -9,7 +10,9 @@
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QSplitter>
+#include <QTextBrowser>
 #include <QTextEdit>
+#include <QToolButton>
 #include "../editor/SafeTextEdit.h"
 #include <QTreeWidget>
 #include <QHeaderView>
@@ -29,6 +32,9 @@
 #include <QScrollBar>
 #include <QFontDatabase>
 #include <QRegularExpression>
+#include <QResizeEvent>
+#include <QSizePolicy>
+#include <QPalette>
 
 ProjectPromptResultDialog::ProjectPromptResultDialog(const QString& promptTitle,
                                                      const QString& projectRootPath,
@@ -36,7 +42,8 @@ ProjectPromptResultDialog::ProjectPromptResultDialog(const QString& promptTitle,
                                                      const QString& systemPrompt,
                                                      const QString& initialUserPrompt,
                                                      QWidget* parent,
-                                                     bool allowFollowUp)
+                                                     bool allowFollowUp,
+                                                     PromptEnhancer* promptEnhancer)
     : QWidget(parent, Qt::Window | Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint),
     m_viewerMode(MarkdownViewerMode::ProjectPromptResult),
     m_subMode(MarkdownDisplaySubMode::ExtendedCodeView),
@@ -45,6 +52,7 @@ ProjectPromptResultDialog::ProjectPromptResultDialog(const QString& promptTitle,
     m_systemPrompt(systemPrompt),
     m_currentTurnUserPrompt(initialUserPrompt),
     m_allowFollowUp(allowFollowUp),
+    m_promptEnhancer(promptEnhancer),
     m_isStreaming(true) {
     setAttribute(Qt::WA_DeleteOnClose);
     refreshProjectFilesIndex();
@@ -62,6 +70,26 @@ ProjectPromptResultDialog::ProjectPromptResultDialog(const QString& projectRootP
     buildUi({});
     if (m_topBarWidget) m_topBarWidget->hide();
     if (m_followUpBox) m_followUpBox->hide();
+}
+
+void ProjectPromptResultDialog::resizeEvent(QResizeEvent* event) {
+    QWidget::resizeEvent(event);
+    updateStatusElision();
+}
+
+void ProjectPromptResultDialog::setStatusText(const QString& text) {
+    m_statusText = text;
+    if (!m_statusLabel) return;
+    m_statusLabel->setToolTip(text);
+    m_statusLabel->setAccessibleName(text);
+    updateStatusElision();
+}
+
+void ProjectPromptResultDialog::updateStatusElision() {
+    if (!m_statusLabel) return;
+    const int availableWidth = m_statusLabel->width() > 20 ? m_statusLabel->width() : 360;
+    m_statusLabel->setText(m_statusLabel->fontMetrics().elidedText(
+        m_statusText, Qt::ElideMiddle, availableWidth));
 }
 
 void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
@@ -89,79 +117,83 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
     mainLay->setSpacing(6);
 
     m_topBarWidget = new QWidget(this);
-    auto* topBar = new QHBoxLayout(m_topBarWidget);
+    auto* topBar = new QVBoxLayout(m_topBarWidget);
     topBar->setContentsMargins(0, 0, 0, 0);
-    topBar->setSpacing(6);
+    topBar->setSpacing(4);
+    auto* statusRow = new QHBoxLayout();
+    auto* actionRow = new QHBoxLayout();
+    statusRow->setSpacing(6);
+    actionRow->setSpacing(6);
 
     m_statusLabel = new QLabel("AI: Generating Markdown response...", m_topBarWidget);
-    m_statusLabel->setStyleSheet("color: #8be9fd; font-weight: bold;");
+    m_statusLabel->setObjectName(QStringLiteral("resultStatusLabel"));
+    m_statusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_statusLabel->setMinimumWidth(0);
+    m_statusLabel->setStyleSheet("color: palette(link); font-weight: bold;");
+    setStatusText(m_statusLabel->text());
 
     m_cancelBtn = new QPushButton("Cancel Generation", m_topBarWidget);
-    m_cancelBtn->setStyleSheet(
-        "QPushButton { background-color: #ff5555; color: #ffffff; border: none; border-radius: 4px; padding: 4px 10px; font-weight: bold; }"
-        "QPushButton:hover { background-color: #ff6e6e; }");
+    ColorScheme::applyActionButtonStyle(m_cancelBtn, SemanticColor::Error);
 
     m_continueGenBtn = new QPushButton("Continue Generation", m_topBarWidget);
     m_continueGenBtn->setToolTip("Continue generating from where the response stopped, preserving previous context");
-    m_continueGenBtn->setStyleSheet(
-        "QPushButton { background-color: #50fa7b; color: #191a24; border: none; border-radius: 4px; padding: 4px 10px; font-weight: bold; }"
-        "QPushButton:hover { background-color: #69ff94; }");
+    ColorScheme::applyActionButtonStyle(m_continueGenBtn, SemanticColor::Success);
     m_continueGenBtn->hide();
 
     m_newAgentTaskBtn = new QPushButton("New Agent Task...", m_topBarWidget);
     m_newAgentTaskBtn->setObjectName(QStringLiteral("newAgentTaskButton"));
     m_newAgentTaskBtn->setToolTip("Open Agent Task Wizard with this result prefilled as the agent's goal");
-    m_newAgentTaskBtn->setStyleSheet(
-        "QPushButton { background-color: #50fa7b; color: #191a24; border: none; border-radius: 4px; padding: 4px 10px; font-weight: bold; }"
-        "QPushButton:hover { background-color: #69ff94; }"
-        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_newAgentTaskBtn, SemanticColor::Success);
     m_newAgentTaskBtn->hide();
 
     const QString modeBtnStyle =
-        "QPushButton { background-color: #282a36; color: #f8f8f2; border: 1px solid #44475a; "
+        "QPushButton { background-color: palette(button); color: palette(button-text); border: 1px solid palette(mid); "
         "border-radius: 4px; padding: 4px 8px; font-size: 11px; font-weight: bold; }"
-        "QPushButton:hover { background-color: #343746; }"
-        "QPushButton:checked { background-color: #bd93f9; color: #191a24; border-color: #bd93f9; }";
+        "QPushButton:hover { background-color: palette(midlight); }"
+        "QPushButton:checked { background-color: palette(highlight); color: palette(highlighted-text); border-color: palette(highlight); }";
 
-    m_rawModeBtn = new QPushButton("View Raw Markdown", m_topBarWidget);
+    m_rawModeBtn = new QPushButton("Raw Markdown", m_topBarWidget);
+    m_rawModeBtn->setToolTip("View and edit raw Markdown source");
     m_rawModeBtn->setCheckable(true);
     m_rawModeBtn->setStyleSheet(modeBtnStyle);
 
-    m_renderedModeBtn = new QPushButton("View Rendered Markdown", m_topBarWidget);
+    m_renderedModeBtn = new QPushButton("Rendered", m_topBarWidget);
+    m_renderedModeBtn->setToolTip("View rendered Markdown");
     m_renderedModeBtn->setCheckable(true);
     m_renderedModeBtn->setStyleSheet(modeBtnStyle);
 
-    m_extendedModeBtn = new QPushButton("Extended Markdown Code View", m_topBarWidget);
+    m_extendedModeBtn = new QPushButton("Files & Code", m_topBarWidget);
+    m_extendedModeBtn->setToolTip("Inspect extracted files and code fragments");
     m_extendedModeBtn->setCheckable(true);
     m_extendedModeBtn->setChecked(true);
     m_extendedModeBtn->setStyleSheet(modeBtnStyle);
 
-    m_copyMdBtn = new QPushButton("Copy Full Markdown", m_topBarWidget);
-    m_saveMdBtn = new QPushButton("Save Markdown (.md)...", m_topBarWidget);
-    m_saveMdBtn->setStyleSheet(
-        "QPushButton { background-color: #bd93f9; color: #191a24; font-weight: bold; border-radius: 4px; padding: 4px 10px; }"
-        "QPushButton:hover { background-color: #caa6ff; }");
-    m_openMdInTabBtn = new QPushButton("Open .md in Editor Tab", m_topBarWidget);
+    m_copyMdBtn = new QPushButton("Copy Markdown", m_topBarWidget);
+    m_saveMdBtn = new QPushButton("Save .md...", m_topBarWidget);
+    ColorScheme::applyActionButtonStyle(m_saveMdBtn, SemanticColor::Accent);
+    m_openMdInTabBtn = new QPushButton("Open in Editor", m_topBarWidget);
 
-    topBar->addWidget(m_statusLabel);
-    topBar->addWidget(m_cancelBtn);
-    topBar->addWidget(m_continueGenBtn);
-    topBar->addWidget(m_newAgentTaskBtn);
-    topBar->addStretch();
-    topBar->addWidget(m_rawModeBtn);
-    topBar->addWidget(m_renderedModeBtn);
-    topBar->addWidget(m_extendedModeBtn);
-    topBar->addWidget(m_copyMdBtn);
-    topBar->addWidget(m_openMdInTabBtn);
-    topBar->addWidget(m_saveMdBtn);
+    statusRow->addWidget(m_statusLabel, 1);
+    statusRow->addWidget(m_cancelBtn);
+    statusRow->addWidget(m_continueGenBtn);
+    statusRow->addWidget(m_newAgentTaskBtn);
+    actionRow->addWidget(m_rawModeBtn);
+    actionRow->addWidget(m_renderedModeBtn);
+    actionRow->addWidget(m_extendedModeBtn);
+    actionRow->addStretch();
+    actionRow->addWidget(m_copyMdBtn);
+    actionRow->addWidget(m_openMdInTabBtn);
+    actionRow->addWidget(m_saveMdBtn);
+    topBar->addLayout(statusRow);
+    topBar->addLayout(actionRow);
     mainLay->addWidget(m_topBarWidget);
 
     auto* mainSplitter = new QSplitter(Qt::Horizontal, this);
-    mainSplitter->setChildrenCollapsible(false);
+    mainSplitter->setChildrenCollapsible(true);
 
     // Левая панель: Markdown-документ (Rendered / Raw)
     m_leftStack = new QStackedWidget(mainSplitter);
-    m_renderedView = new SafeTextEdit(m_leftStack);
+    m_renderedView = new QTextBrowser(m_leftStack);
     m_renderedView->setReadOnly(true);
     MarkdownRenderer::configureViewer(m_renderedView);
 
@@ -175,6 +207,17 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
     QString edStyle = QString("QPlainTextEdit { background-color: %1; color: %2; selection-background-color: %3; }")
                           .arg(scheme.editorBg.name(), scheme.editorFg.name(), scheme.selectionBg.name());
     m_rawView->setStyleSheet(edStyle);
+
+    connect(&ConfigManager::instance(), &ConfigManager::themeChanged, this, [this](const QString& themeName) {
+        const ColorScheme updatedScheme = ColorScheme::loadByName(themeName);
+        const QString updatedStyle = QString("QPlainTextEdit { background-color: %1; color: %2; selection-background-color: %3; }")
+                                         .arg(updatedScheme.editorBg.name(), updatedScheme.editorFg.name(),
+                                              updatedScheme.selectionBg.name());
+        m_rawView->setStyleSheet(updatedStyle);
+        m_snippetCodeEdit->setStyleSheet(updatedStyle);
+        m_snippetHighlighter->setColorScheme(updatedScheme);
+        renderMarkdownView(false);
+    });
 
     m_leftStack->addWidget(m_renderedView);
     m_leftStack->addWidget(m_rawView);
@@ -213,7 +256,7 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
     previewLay->setSpacing(4);
 
     m_snippetHeaderLabel = new QLabel("Select a file or code fragment above to preview, diff, or open.", previewBox);
-    m_snippetHeaderLabel->setStyleSheet("color: #888899; font-size: 11px; font-weight: bold;");
+    m_snippetHeaderLabel->setStyleSheet("color: palette(placeholder-text); font-size: 11px; font-weight: bold;");
     m_snippetHeaderLabel->setWordWrap(true);
 
     m_snippetCodeEdit = new SafePlainTextEdit(previewBox);
@@ -230,17 +273,11 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
     m_replaceInEditorBtn = new QPushButton("Open && Replace in Editor (Unsaved)", previewBox);
     m_replaceInEditorBtn->setToolTip(
         "Open the matching project file in the editor and replace its content with this code without saving to disk");
-    m_replaceInEditorBtn->setStyleSheet(
-        "QPushButton { background-color: #ffb86c; color: #191a24; font-weight: bold; border-radius: 4px; padding: 4px 10px; }"
-        "QPushButton:hover { background-color: #ffc98a; }"
-        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_replaceInEditorBtn, SemanticColor::Warning);
 
     m_diffWithProjectBtn = new QPushButton("View Diff...", previewBox);
     m_diffWithProjectBtn->setToolTip("Compare existing project file on disk with this generated code");
-    m_diffWithProjectBtn->setStyleSheet(
-        "QPushButton { background-color: #8be9fd; color: #191a24; font-weight: bold; border-radius: 4px; padding: 4px 10px; }"
-        "QPushButton:hover { background-color: #a4f0ff; }"
-        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_diffWithProjectBtn, SemanticColor::Info);
 
     m_openSnippetTabBtn = new QPushButton("Open as New Tab", previewBox);
     m_openSnippetTabBtn->setToolTip("Open this code fragment in a new untitled editor tab");
@@ -255,10 +292,7 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
     m_copySnippetBtn = new QPushButton("Copy Block", previewBox);
     m_copySelectedSnippetBtn = new QPushButton("Copy Selected", previewBox);
     m_saveSnippetBtn = new QPushButton("Save File / Fragment As...", previewBox);
-    m_saveSnippetBtn->setStyleSheet(
-        "QPushButton { background-color: #50fa7b; color: #191a24; font-weight: bold; border-radius: 4px; padding: 4px 10px; }"
-        "QPushButton:hover { background-color: #69ff94; }"
-        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_saveSnippetBtn, SemanticColor::Success);
 
     snippetActionRow2->addWidget(m_copySnippetBtn);
     snippetActionRow2->addWidget(m_copySelectedSnippetBtn);
@@ -298,13 +332,23 @@ void ProjectPromptResultDialog::buildUi(const QString& promptTitle) {
 
     m_sendFollowUpBtn = new QPushButton("Continue / Send\nFollow-up", m_followUpBox);
     m_sendFollowUpBtn->setMinimumHeight(56);
-    m_sendFollowUpBtn->setStyleSheet(
-        "QPushButton { background-color: #bd93f9; color: #191a24; font-weight: bold; border-radius: 4px; padding: 6px 14px; }"
-        "QPushButton:hover { background-color: #caa6ff; }"
-        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_sendFollowUpBtn, SemanticColor::Accent, 6, 14);
     m_sendFollowUpBtn->setEnabled(false);
 
     followUpLay->addWidget(m_followUpEdit, 1);
+    if (m_promptEnhancer) {
+        m_enhanceFollowUpBtn = m_promptEnhancer->createButton(
+            m_followUpBox, m_followUpEdit, m_sendFollowUpBtn,
+            [this]() {
+                PromptEnhancementRequest request;
+                request.conversationHistory = m_conversationHistory;
+                return request;
+            });
+        m_enhanceFollowUpBtn->setObjectName(QStringLiteral("followUpEnhanceButton"));
+        m_enhanceFollowUpBtn->setEnabled(false);
+        m_enhanceFollowUpBtn->setMinimumHeight(56);
+        followUpLay->addWidget(m_enhanceFollowUpBtn);
+    }
     followUpLay->addWidget(m_sendFollowUpBtn);
     m_followUpBox->setVisible(m_allowFollowUp);
     mainLay->addWidget(m_followUpBox);
@@ -433,6 +477,12 @@ void ProjectPromptResultDialog::setDocumentContent(const QString& markdownText, 
     updateAgentFollowUpButtonState();
 }
 
+void ProjectPromptResultDialog::setWebSourcesMarkdown(const QString& markdownText) {
+    if (m_webSourcesMarkdown == markdownText) return;
+    m_webSourcesMarkdown = markdownText;
+    renderMarkdownView(false);
+}
+
 void ProjectPromptResultDialog::refreshProjectFilesIndex() {
     m_projectFiles.clear();
     if (m_projectRootPath.isEmpty() || !QDir(m_projectRootPath).exists()) return;
@@ -502,6 +552,7 @@ void ProjectPromptResultDialog::beginFollowUpStream(const QString& newTaskId,
                                                     const QString& displayFollowUp,
                                                     bool seamlessAppend) {
     if (!m_allowFollowUp) return;
+    if (m_promptEnhancer) m_promptEnhancer->cancelEnhancement(m_followUpEdit);
     m_taskId = newTaskId;
     m_isStreaming = true;
     m_followStreamScroll = true;
@@ -517,8 +568,9 @@ void ProjectPromptResultDialog::beginFollowUpStream(const QString& newTaskId,
     m_continueGenBtn->hide();
     m_followUpEdit->setEnabled(false);
     m_sendFollowUpBtn->setEnabled(false);
-    m_statusLabel->setStyleSheet("color: #8be9fd; font-weight: bold;");
-    m_statusLabel->setText("AI: Continuing Markdown response...");
+    if (m_enhanceFollowUpBtn) m_enhanceFollowUpBtn->setEnabled(false);
+    m_statusLabel->setStyleSheet("color: palette(link); font-weight: bold;");
+    setStatusText("AI: Continuing Markdown response...");
     updateAgentFollowUpButtonState();
     renderMarkdownView(true);
 }
@@ -527,7 +579,7 @@ void ProjectPromptResultDialog::appendStreamChunk(const QString& chunk) {
     if (chunk.isEmpty()) return;
     m_currentTurnAssistantText += chunk;
     m_markdownText += chunk;
-    m_statusLabel->setText(QString("AI: Streaming Markdown response (%1 chars)...").arg(m_markdownText.length()));
+    setStatusText(QString("AI: Streaming Markdown response (%1 chars)...").arg(m_markdownText.length()));
 
     if (!m_streamRenderTimer.isActive()) {
         int delayMs = qBound(120, m_markdownText.length() / 120, 420);
@@ -535,7 +587,12 @@ void ProjectPromptResultDialog::appendStreamChunk(const QString& chunk) {
     }
 }
 
-void ProjectPromptResultDialog::finalizeResponse(const QString& fullMarkdownText) {
+void ProjectPromptResultDialog::showAutoReviewProgress() {
+    if (!m_isStreaming) return;
+    setStatusText(QStringLiteral("AI: Auto-reviewing the buffered draft response..."));
+}
+
+void ProjectPromptResultDialog::finalizeResponse(const QString& fullMarkdownText, bool autoReviewed) {
     m_isStreaming = false;
     m_streamRenderTimer.stop();
 
@@ -556,15 +613,17 @@ void ProjectPromptResultDialog::finalizeResponse(const QString& fullMarkdownText
     m_continueGenBtn->setVisible(m_allowFollowUp);
     m_followUpEdit->setEnabled(m_allowFollowUp);
     m_sendFollowUpBtn->setEnabled(m_allowFollowUp);
+    if (m_enhanceFollowUpBtn) m_enhanceFollowUpBtn->setEnabled(m_allowFollowUp);
     m_followUpBox->setVisible(m_allowFollowUp);
     renderMarkdownView(false);
     parseCodeSnippetsFromMarkdown();
     updateAgentFollowUpButtonState();
 
-    m_statusLabel->setStyleSheet("color: #50fa7b; font-weight: bold;");
-    m_statusLabel->setText(QString("Completed: %1 chars | Extracted %2 code block(s)")
-                               .arg(m_markdownText.length())
-                               .arg(m_snippets.size()));
+    m_statusLabel->setStyleSheet("color: palette(link); font-weight: bold;");
+    setStatusText(QString(autoReviewed ? "Completed after auto-review: %1 chars | Extracted %2 code block(s)"
+                                       : "Completed: %1 chars | Extracted %2 code block(s)")
+                      .arg(m_markdownText.length())
+                      .arg(m_snippets.size()));
 }
 
 void ProjectPromptResultDialog::markFailedOrCancelled(const QString& message) {
@@ -583,29 +642,35 @@ void ProjectPromptResultDialog::markFailedOrCancelled(const QString& message) {
     m_continueGenBtn->setVisible(m_allowFollowUp && !m_markdownText.trimmed().isEmpty());
     m_followUpEdit->setEnabled(m_allowFollowUp);
     m_sendFollowUpBtn->setEnabled(m_allowFollowUp);
+    if (m_enhanceFollowUpBtn) m_enhanceFollowUpBtn->setEnabled(m_allowFollowUp);
     m_followUpBox->setVisible(m_allowFollowUp);
-    m_statusLabel->setStyleSheet("color: #ff5555; font-weight: bold;");
-    m_statusLabel->setText(message);
+    m_statusLabel->setStyleSheet("color: palette(bright-text); font-weight: bold;");
+    setStatusText(message);
     renderMarkdownView(false);
     parseCodeSnippetsFromMarkdown();
     updateAgentFollowUpButtonState();
 }
 
 void ProjectPromptResultDialog::renderMarkdownView(bool scrollToBottom) {
+    QString displayMarkdown = m_webSourcesMarkdown;
+    if (!m_markdownText.isEmpty()) {
+        if (!displayMarkdown.isEmpty()) displayMarkdown += QStringLiteral("\n\n---\n\n");
+        displayMarkdown += m_markdownText;
+    }
     m_updatingRenderedView = true;
     if (m_leftStack->currentWidget() == m_rawView) {
         QScrollBar* rawBar = m_rawView->verticalScrollBar();
         int oldRawPos = rawBar->value();
         bool rawAtBottom = (rawBar->maximum() == 0) || (oldRawPos >= rawBar->maximum() - 20);
         m_rawView->setUpdatesEnabled(false);
-        m_rawView->setPlainText(m_markdownText);
+        m_rawView->setPlainText(displayMarkdown);
         rawBar->setValue((scrollToBottom && rawAtBottom) ? rawBar->maximum() : oldRawPos);
         m_rawView->setUpdatesEnabled(true);
     } else {
         QScrollBar* vbar = m_renderedView->verticalScrollBar();
         int oldScroll = vbar->value();
         m_renderedView->setUpdatesEnabled(false);
-        m_renderedView->setHtml(MarkdownRenderer::toHtml(m_markdownText));
+        m_renderedView->setHtml(MarkdownRenderer::toHtml(displayMarkdown));
         if (scrollToBottom && m_followStreamScroll) {
             vbar->setValue(vbar->maximum());
         } else {
@@ -629,7 +694,7 @@ void ProjectPromptResultDialog::onStreamRenderTick() {
 
 void ProjectPromptResultDialog::onCopyFullMarkdown() {
     QApplication::clipboard()->setText(m_markdownText);
-    m_statusLabel->setText("Full Markdown copied to clipboard.");
+    setStatusText("Full Markdown copied to clipboard.");
 }
 
 void ProjectPromptResultDialog::onSaveFullMarkdown() {
@@ -640,16 +705,24 @@ void ProjectPromptResultDialog::onSaveFullMarkdown() {
     if (path.isEmpty()) return;
 
     ConfigManager::instance().setLastDialogDir(path);
+    bool proceed = true;
+    emit filesAboutToBeSaved({path}, &proceed);
+    if (!proceed) return;
+
     QSaveFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
-        QMessageBox::warning(this, "Save Error", "Failed to open file for writing:\n" + path);
+    if (!f.open(QIODevice::WriteOnly)) {
+        QMessageBox::warning(this, "Save Error",
+                             "Failed to open file for writing:\n" + path + "\n\n" + f.errorString());
         return;
     }
-    f.write(m_markdownText.toUtf8());
-    if (f.commit()) {
-        m_statusLabel->setText("Saved Markdown document to: " + QDir::toNativeSeparators(path));
-        emit fileSavedToDisk(path);
+    const QByteArray raw = m_markdownText.toUtf8();
+    if (f.write(raw) != raw.size() || !f.commit()) {
+        QMessageBox::warning(this, "Save Error",
+                             "Failed to save Markdown document:\n" + path + "\n\n" + f.errorString());
+        return;
     }
+    setStatusText("Saved Markdown document to: " + QDir::toNativeSeparators(path));
+    emit fileSavedToDisk(path);
 }
 
 void ProjectPromptResultDialog::onOpenFullMarkdownInEditor() {
@@ -993,16 +1066,16 @@ void ProjectPromptResultDialog::parseCodeSnippetsFromMarkdown() {
             item->setText(1, QString("%1 [Existing]").arg(relMatched));
             item->setToolTip(1, QString("Matches existing project file:\n%1").arg(
                                     QDir::toNativeSeparators(s.matchedProjectFilePath)));
-            item->setForeground(1, QColor("#8be9fd"));
+            item->setForeground(1, ColorScheme::semanticColor(SemanticColor::Info));
             ++detectedFileCount;
         } else if (!s.suggestedFilePath.isEmpty()) {
             item->setText(1, QString("%1 [New]").arg(s.title));
             item->setToolTip(1, QString("New file path suggested by AI: %1").arg(s.suggestedFilePath));
-            item->setForeground(1, QColor("#50fa7b"));
+            item->setForeground(1, ColorScheme::semanticColor(SemanticColor::Success));
             ++detectedFileCount;
         } else {
             item->setText(1, s.title);
-            item->setForeground(1, QColor("#f8f8f2"));
+            item->setForeground(1, palette().color(QPalette::Text));
         }
         item->setText(2, QString("%1 (%2 L)").arg(s.language).arg(lineCount));
     }
@@ -1053,18 +1126,18 @@ void ProjectPromptResultDialog::onSnippetSelectionChanged() {
         m_snippetHeaderLabel->setText(
             QString("Matched Project File: %1 | Language: %2 (use 'Open & Replace in Editor' or 'View Diff...')")
                 .arg(relMatched, s.language));
-        m_snippetHeaderLabel->setStyleSheet("color: #8be9fd; font-size: 11px; font-weight: bold;");
+        m_snippetHeaderLabel->setStyleSheet("color: palette(link); font-size: 11px; font-weight: bold;");
     } else if (!s.suggestedFilePath.isEmpty()) {
         m_snippetHeaderLabel->setText(
             QString("Detected New File: %1 | Language: %2")
                 .arg(s.suggestedFilePath, s.language));
-        m_snippetHeaderLabel->setStyleSheet("color: #50fa7b; font-size: 11px; font-weight: bold;");
+        m_snippetHeaderLabel->setStyleSheet("color: palette(link); font-size: 11px; font-weight: bold;");
     } else {
         m_snippetHeaderLabel->setText(
             QString("Fragment #%1 | Language: %2 (read-only preview; select lines to copy or save)")
                 .arg(s.index)
                 .arg(s.language));
-        m_snippetHeaderLabel->setStyleSheet("color: #888899; font-size: 11px; font-weight: bold;");
+        m_snippetHeaderLabel->setStyleSheet("color: palette(placeholder-text); font-size: 11px; font-weight: bold;");
     }
 
     QString targetForLang = hasExistingMatch ? s.matchedProjectFilePath : s.suggestedFilePath;
@@ -1109,14 +1182,14 @@ void ProjectPromptResultDialog::onSnippetContextMenu(const QPoint& pos) {
 
 void ProjectPromptResultDialog::onCopySnippetCode() {
     QApplication::clipboard()->setText(m_snippetCodeEdit->toPlainText());
-    if (m_statusLabel) m_statusLabel->setText("Code block copied to clipboard.");
+    if (m_statusLabel) setStatusText("Code block copied to clipboard.");
 }
 
 void ProjectPromptResultDialog::onCopySelectedSnippetText() {
     QTextCursor c = m_snippetCodeEdit->textCursor();
     QString txt = c.hasSelection() ? c.selectedText().replace(QChar(0x2029), '\n') : m_snippetCodeEdit->toPlainText();
     QApplication::clipboard()->setText(txt);
-    if (m_statusLabel) m_statusLabel->setText("Selected code fragment copied to clipboard.");
+    if (m_statusLabel) setStatusText("Selected code fragment copied to clipboard.");
 }
 
 void ProjectPromptResultDialog::onSaveSnippetAsFile() {
@@ -1158,18 +1231,24 @@ void ProjectPromptResultDialog::onSaveSnippetAsFile() {
     if (savePath.isEmpty()) return;
 
     ConfigManager::instance().setLastDialogDir(savePath);
+    bool proceed = true;
+    emit filesAboutToBeSaved({savePath}, &proceed);
+    if (!proceed) return;
+
     QSaveFile f(savePath);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
-        QMessageBox::warning(this, "Save Error", "Failed to write file:\n" + savePath);
+    if (!f.open(QIODevice::WriteOnly)) {
+        QMessageBox::warning(this, "Save Error", "Failed to write file:\n" + savePath + "\n\n" + f.errorString());
         return;
     }
-    f.write(contentToSave.toUtf8());
-    if (f.commit()) {
-        if (m_statusLabel) m_statusLabel->setText("Saved file: " + QDir::toNativeSeparators(savePath));
-        refreshProjectFilesIndex();
-        parseCodeSnippetsFromMarkdown();
-        emit fileSavedToDisk(savePath);
+    const QByteArray raw = contentToSave.toUtf8();
+    if (f.write(raw) != raw.size() || !f.commit()) {
+        QMessageBox::warning(this, "Save Error", "Failed to write file:\n" + savePath + "\n\n" + f.errorString());
+        return;
     }
+    if (m_statusLabel) setStatusText("Saved file: " + QDir::toNativeSeparators(savePath));
+    refreshProjectFilesIndex();
+    parseCodeSnippetsFromMarkdown();
+    emit fileSavedToDisk(savePath);
 }
 
 void ProjectPromptResultDialog::onOpenSnippetInEditor() {
@@ -1223,31 +1302,88 @@ void ProjectPromptResultDialog::onSaveAllDetectedFiles() {
         this, "Select Target Root Folder to Save Detected Files", startDir);
     if (targetRoot.isEmpty()) return;
 
-    ConfigManager::instance().setLastDialogDir(targetRoot);
-    int savedCount = 0;
+    struct PendingSave {
+        QString absolutePath;
+        QByteArray content;
+    };
+    QVector<PendingSave> pending;
+    QStringList existingFiles;
     for (const auto& s : m_snippets) {
         if (s.suggestedFilePath.isEmpty()) continue;
-
-        QString relPath = !s.matchedProjectFilePath.isEmpty()
-                              ? QDir(m_projectRootPath).relativeFilePath(s.matchedProjectFilePath)
-                              : s.suggestedFilePath;
-        QString absPath = QDir(targetRoot).filePath(relPath);
-        QFileInfo fi(absPath);
-        QDir().mkpath(fi.absolutePath());
-
-        QSaveFile f(absPath);
-        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            f.write(s.code.toUtf8());
-            if (f.commit()) {
-                ++savedCount;
-                emit fileSavedToDisk(absPath);
-            }
+        const QString relPath = !s.matchedProjectFilePath.isEmpty()
+                                    ? QDir(m_projectRootPath).relativeFilePath(s.matchedProjectFilePath)
+                                    : s.suggestedFilePath;
+        const QString absPath = QDir::cleanPath(QDir(targetRoot).filePath(relPath));
+        const QString checkRel = QDir(targetRoot).relativeFilePath(absPath);
+        if (checkRel == QStringLiteral("..") || checkRel.startsWith(QStringLiteral("../"))
+            || QDir::isAbsolutePath(checkRel)) {
+            continue;
         }
+        pending.append({absPath, s.code.toUtf8()});
+        if (QFileInfo::exists(absPath)) existingFiles.append(absPath);
+    }
+    if (pending.isEmpty()) {
+        QMessageBox::information(this, QStringLiteral("Save Detected Files"),
+                                 QStringLiteral("No valid file paths were detected."));
+        return;
+    }
+
+    if (!existingFiles.isEmpty()) {
+        QStringList shown = existingFiles.mid(0, 8);
+        for (QString& path : shown) path = QDir(targetRoot).relativeFilePath(path);
+        if (existingFiles.size() > shown.size()) {
+            shown.append(QStringLiteral("… and %1 more").arg(existingFiles.size() - shown.size()));
+        }
+        const auto answer = QMessageBox::warning(
+            this,
+            QStringLiteral("Overwrite Existing Files"),
+            QStringLiteral("%1 existing file(s) will be overwritten:\n\n%2")
+                .arg(existingFiles.size())
+                .arg(shown.join(QLatin1Char('\n'))),
+            QMessageBox::Yes | QMessageBox::Cancel,
+            QMessageBox::Cancel);
+        if (answer != QMessageBox::Yes) return;
+    }
+
+    QStringList targetPaths;
+    targetPaths.reserve(pending.size());
+    for (const auto& item : pending) targetPaths.append(item.absolutePath);
+    bool proceed = true;
+    emit filesAboutToBeSaved(targetPaths, &proceed);
+    if (!proceed) return;
+
+    ConfigManager::instance().setLastDialogDir(targetRoot);
+    int savedCount = 0;
+    QStringList errors;
+    for (const auto& item : pending) {
+        const QFileInfo fi(item.absolutePath);
+        if (!fi.dir().exists() && !QDir().mkpath(fi.absolutePath())) {
+            errors.append(item.absolutePath + QStringLiteral(": cannot create target folder"));
+            continue;
+        }
+
+        QSaveFile f(item.absolutePath);
+        if (!f.open(QIODevice::WriteOnly)) {
+            errors.append(item.absolutePath + QStringLiteral(": ") + f.errorString());
+            continue;
+        }
+        if (f.write(item.content) != item.content.size() || !f.commit()) {
+            errors.append(item.absolutePath + QStringLiteral(": ") + f.errorString());
+            continue;
+        }
+        ++savedCount;
+        emit fileSavedToDisk(item.absolutePath);
     }
 
     refreshProjectFilesIndex();
     parseCodeSnippetsFromMarkdown();
     if (m_statusLabel) {
-        m_statusLabel->setText(QString("Saved %1 file(s) into %2").arg(savedCount).arg(QDir::toNativeSeparators(targetRoot)));
+        setStatusText(QStringLiteral("Saved %1 file(s); %2 failed.")
+                                   .arg(savedCount)
+                                   .arg(errors.size()));
+    }
+    if (!errors.isEmpty()) {
+        QMessageBox::warning(this, QStringLiteral("Some Files Were Not Saved"),
+                             errors.join(QStringLiteral("\n\n")));
     }
 }

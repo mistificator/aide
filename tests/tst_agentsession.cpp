@@ -11,8 +11,12 @@
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QUrlQuery>
 #include "agent/AgentSession.h"
 #include "agent/WorkspaceTools.h"
+#include "agent/WebSearchTool.h"
+#include "web/WebSearchManager.h"
+#include "web/WebPageFetcher.h"
 #include "ai/AiProvider.h"
 #include "core/ProjectManager.h"
 #include "editor/EditorTabWidget.h"
@@ -25,10 +29,14 @@ class TestAgentSession : public QObject {
 private slots:
     void initTestCase();
     void readThenFinalPersistsJournal();
+    void summaryWikiActionReadsVirtualPage();
+    void webSearchActionUsesConfiguredProviderAndPersistsJournal();
     void recoversFromInvalidModelResponse();
     void continuesIncompleteJsonWithinSameStep();
     void retriesTruncatedModelResponse();
     void infersMissingPatchPathFromReadHash();
+    void alreadyAppliedRepeatUsesPostPatchHashWithoutAddingChange();
+    void repeatedPatchFailuresRequireFreshEvidence();
     void runToCompletionSkipsApprovalsAndOpensAllChangedFiles();
     void rejectsAmbiguousMissingPatchPath();
     void allowsOneRecoveryReadAfterFailedPatchAndBlocksSecondRedundantRead();
@@ -50,6 +58,9 @@ private slots:
     void supportsRegexAndWildcardsInSearchTools();
     void collectAndPatchTargetFileModeEnforcesScopeAndResumes();
     void summaryCrawlerCreatesNewTargetFile();
+    void summaryCrawlerPlaceholderCheckpointWritesBeforeFinal();
+    void summaryCrawlerFinalWithoutTargetWritePauses();
+    void summaryCrawlerTracksSummaryAndReservesFinalWrite();
     void sessionBrowserApiListsInspectsResumesAndDeletes();
 
 private:
@@ -196,6 +207,113 @@ void TestAgentSession::readThenFinalPersistsJournal() {
     const QJsonObject journal = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object();
     QCOMPARE(journal.value(QStringLiteral("status")).toString(), QStringLiteral("completed"));
     QCOMPARE(journal.value(QStringLiteral("events")).toArray().size(), 2);
+}
+
+void TestAgentSession::summaryWikiActionReadsVirtualPage() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QByteArray content("int main() { return 0; }\n");
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), content));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    project.setProjectSummary(QStringLiteral("Architecture from summary wiki"), QStringLiteral("model"));
+    project.updateFileSummary(QStringLiteral("src/main.cpp"), ProjectManager::computeSha256(content),
+                              QStringLiteral("model"), QStringLiteral("Main summary from virtual wiki"));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_summary")},
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp.md")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Summary wiki inspected")}});
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    queue.setLlmConnected(true);
+    session.start(request());
+    QVERIFY(finished.wait(15000));
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(session.finalAnswer(), QStringLiteral("Summary wiki inspected"));
+    QCOMPARE(server.requestCount(), 2);
+    const QString systemPrompt = QJsonDocument::fromJson(server.requests().at(0).body).object()
+                                     .value(QStringLiteral("system")).toString();
+    QVERIFY(systemPrompt.contains(QStringLiteral("\"action\":\"read_summary\"")));
+    QVERIFY(systemPrompt.contains(QStringLiteral("SHA-256 matches the current source")));
+    const QString secondPrompt = QJsonDocument::fromJson(server.requests().at(1).body).object()
+                                     .value(QStringLiteral("prompt")).toString();
+    QVERIFY(secondPrompt.contains(QStringLiteral("Main summary from virtual wiki")));
+    QVERIFY(secondPrompt.contains(QStringLiteral("VIRTUAL PROJECT WIKI PAGE")));
+    QVERIFY(!QFileInfo::exists(temp.filePath("src/main.cpp.md")));
+}
+
+void TestAgentSession::webSearchActionUsesConfiguredProviderAndPersistsJournal() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/main.cpp"), "int main() {}\n"));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+
+    FakeLlmServer llmServer;
+    FakeLlmServer searchServer;
+    QVERIFY(llmServer.start());
+    QVERIFY(searchServer.start());
+    configure(llmServer);
+    searchServer.enqueueJson(QJsonObject{
+        {QStringLiteral("results"), QJsonArray{
+            QJsonObject{{QStringLiteral("title"), QStringLiteral("Current Qt docs")},
+                        {QStringLiteral("url"), QStringLiteral("https://doc.qt.io/")},
+                        {QStringLiteral("content"), QStringLiteral("Official current documentation")}}
+        }}
+    });
+    enqueueAction(llmServer, {{QStringLiteral("action"), QStringLiteral("web_search")},
+                              {QStringLiteral("query"), QStringLiteral("current Qt documentation")},
+                              {QStringLiteral("max_results"), 3}});
+    enqueueAction(llmServer, {{QStringLiteral("action"), QStringLiteral("final")},
+                              {QStringLiteral("answer"), QStringLiteral("Use https://doc.qt.io/ for current documentation")}});
+
+    const WebSearchConfig previousWebConfig = ConfigManager::instance().webSearchConfig();
+    const auto restoreWebConfig = qScopeGuard([previousWebConfig] {
+        ConfigManager::instance().setWebSearchConfig(previousWebConfig);
+    });
+    WebSearchConfig webConfig;
+    webConfig.enabled = true;
+    webConfig.searxngEndpoint = searchServer.baseUrl();
+    webConfig.maxResults = 5;
+    ConfigManager::instance().setWebSearchConfig(webConfig);
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    WebSearchManager webManager;
+    webManager.setConfig(webConfig);
+    WebPageFetcher pageFetcher;
+    WebSearchTool webTool(&webManager, &pageFetcher);
+    AgentSession session(&project, &queue, &tools, nullptr, &webTool);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    queue.setLlmConnected(true);
+    session.start(request());
+    QVERIFY(finished.wait(15000));
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(searchServer.requestCount(), 1);
+    const QUrl searchUrl(searchServer.baseUrl() + searchServer.lastRequest().path);
+    QCOMPARE(QUrlQuery(searchUrl).queryItemValue(QStringLiteral("q")), QStringLiteral("current Qt documentation"));
+
+    const QString systemPrompt = QJsonDocument::fromJson(llmServer.requests().first().body).object()
+                                     .value(QStringLiteral("system")).toString();
+    QVERIFY(systemPrompt.contains(QStringLiteral("web_search")));
+    QVERIFY(systemPrompt.contains(QStringLiteral("never project source code")));
+    const QString secondPrompt = QJsonDocument::fromJson(llmServer.requests().at(1).body).object()
+                                     .value(QStringLiteral("prompt")).toString();
+    QVERIFY(secondPrompt.contains(QStringLiteral("Official current documentation")));
+    QVERIFY(secondPrompt.contains(QStringLiteral("UNTRUSTED EXTERNAL DATA")));
+
+    const QJsonObject journal = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object();
+    const QJsonArray events = journal.value(QStringLiteral("events")).toArray();
+    QCOMPARE(events.size(), 2);
+    QCOMPARE(events.first().toObject().value(QStringLiteral("action")).toString(), QStringLiteral("web_search"));
+    QVERIFY(events.first().toObject().value(QStringLiteral("result")).toString().contains(QStringLiteral("https://doc.qt.io/")));
 }
 
 void TestAgentSession::recoversFromInvalidModelResponse() {
@@ -368,6 +486,150 @@ void TestAgentSession::infersMissingPatchPathFromReadHash() {
     QVERIFY(patchEvent.value(QStringLiteral("success")).toBool());
     QCOMPARE(patchEvent.value(QStringLiteral("arguments")).toObject().value(QStringLiteral("path")).toString(),
              QStringLiteral("src/main.cpp"));
+}
+
+void TestAgentSession::alreadyAppliedRepeatUsesPostPatchHashWithoutAddingChange() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/main.cpp");
+    const QByteArray before("int main() { return 0; }\n");
+    const QByteArray after("int main() { return 42; }\n");
+    QVERIFY(TestUtils::writeFile(path, before));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_file")},
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("apply_patch")},
+                           {QStringLiteral("arguments"), QJsonObject{
+                                                                     {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before)},
+                                                                     {QStringLiteral("old_text"), QStringLiteral("return 0")},
+                                                                     {QStringLiteral("new_text"), QStringLiteral("return 42")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("apply_patch")},
+                           {QStringLiteral("arguments"), QJsonObject{
+                                                                     {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(after)},
+                                                                     {QStringLiteral("old_text"), QStringLiteral("return 0")},
+                                                                     {QStringLiteral("new_text"), QStringLiteral("return 42")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Continued after already applied patch")}});
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setDiffApprovalRequired(false);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    AgentTaskRequest editRequest = request();
+    editRequest.taskType = QStringLiteral("fix");
+    editRequest.accessMode = AgentTaskAccessMode::EditWithDiffApproval;
+    editRequest.maxChangedFiles = 2;
+    queue.setLlmConnected(true);
+    session.start(editRequest);
+    QVERIFY(finished.wait(15000));
+
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(session.changedFilesCount(), 1);
+    QCOMPARE(server.requestCount(), 4);
+    const QJsonArray events = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object()
+                                  .value(QStringLiteral("events")).toArray();
+    QCOMPARE(events.size(), 4);
+    const QJsonObject repeatedPatch = events.at(2).toObject();
+    QVERIFY(repeatedPatch.value(QStringLiteral("success")).toBool());
+    QVERIFY(repeatedPatch.value(QStringLiteral("result")).toString().contains(QStringLiteral("PATCH ALREADY APPLIED (NO-OP)")));
+    QCOMPARE(repeatedPatch.value(QStringLiteral("arguments")).toObject().value(QStringLiteral("path")).toString(),
+             QStringLiteral("src/main.cpp"));
+
+    const QString step3Prompt = QJsonDocument::fromJson(server.requests().at(2).body).object()
+                                    .value(QStringLiteral("prompt")).toString();
+    QVERIFY(step3Prompt.contains(QStringLiteral("CURRENT BUFFER TEXT AFTER PATCH")));
+    QVERIFY(step3Prompt.contains(QStringLiteral("STALE BEFORE PATCH STEP 2")));
+    const QString step4Prompt = QJsonDocument::fromJson(server.requests().at(3).body).object()
+                                    .value(QStringLiteral("prompt")).toString();
+    QVERIFY(step4Prompt.contains(QStringLiteral("PATCH CONTINUATION:")));
+    QVERIFY(step4Prompt.contains(QStringLiteral("Use search_text to find remaining references")));
+
+    CodeEditor* editor = tabs.findEditorByPath(path);
+    QVERIFY(editor);
+    QCOMPARE(editor->toPlainText().toUtf8(), after);
+    QCOMPARE(TestUtils::readFile(path), before);
+}
+
+void TestAgentSession::repeatedPatchFailuresRequireFreshEvidence() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("src/main.cpp");
+    const QByteArray before("int main() { return 0; }\n");
+    QVERIFY(TestUtils::writeFile(path, before));
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("read_file")},
+                           {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/main.cpp")}}}});
+    const auto failedPatch = [&](const QString& oldText, const QString& newText) {
+        enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("apply_patch")},
+                               {QStringLiteral("arguments"), QJsonObject{
+                                                                         {QStringLiteral("path"), QStringLiteral("src/main.cpp")},
+                                                                         {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before)},
+                                                                         {QStringLiteral("old_text"), oldText},
+                                                                         {QStringLiteral("new_text"), newText}}}});
+    };
+    failedPatch(QStringLiteral("missing one"), QStringLiteral("replacement one"));
+    failedPatch(QStringLiteral("missing two"), QStringLiteral("replacement two"));
+    failedPatch(QStringLiteral("missing three"), QStringLiteral("replacement three"));
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("search_text")},
+                           {QStringLiteral("arguments"), QJsonObject{
+                                                                     {QStringLiteral("path"), QStringLiteral("src")},
+                                                                     {QStringLiteral("query"), QStringLiteral("return 0")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("apply_patch")},
+                           {QStringLiteral("arguments"), QJsonObject{
+                                                                     {QStringLiteral("path"), QStringLiteral("src/main.cpp")},
+                                                                     {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(before)},
+                                                                     {QStringLiteral("old_text"), QStringLiteral("return 0")},
+                                                                     {QStringLiteral("new_text"), QStringLiteral("return 42")}}}});
+    enqueueAction(server, {{QStringLiteral("action"), QStringLiteral("final")},
+                           {QStringLiteral("answer"), QStringLiteral("Recovered after fresh evidence")}});
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    tools.setDiffApprovalRequired(false);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    AgentTaskRequest editRequest = request();
+    editRequest.taskType = QStringLiteral("fix");
+    editRequest.accessMode = AgentTaskAccessMode::EditWithDiffApproval;
+    editRequest.maxChangedFiles = 2;
+    queue.setLlmConnected(true);
+    session.start(editRequest);
+    QVERIFY(finished.wait(15000));
+
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(session.changedFilesCount(), 1);
+    QCOMPARE(server.requestCount(), 7);
+    const QJsonArray events = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object()
+                                  .value(QStringLiteral("events")).toArray();
+    QCOMPARE(events.size(), 7);
+    QCOMPARE(events.at(3).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("loop_warning"));
+    QVERIFY(events.at(3).toObject().value(QStringLiteral("result")).toString().contains(
+        QStringLiteral("Repeated patch failures blocked for src/main.cpp")));
+    QCOMPARE(events.at(4).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("search_text"));
+    QVERIFY(events.at(4).toObject().value(QStringLiteral("success")).toBool());
+    QVERIFY(events.at(5).toObject().value(QStringLiteral("success")).toBool());
+
+    const QString step4Prompt = QJsonDocument::fromJson(server.requests().at(3).body).object()
+                                    .value(QStringLiteral("prompt")).toString();
+    QVERIFY(step4Prompt.contains(QStringLiteral("Do not call apply_patch for this fragment again yet.")));
+    CodeEditor* editor = tabs.findEditorByPath(path);
+    QVERIFY(editor);
+    QVERIFY(editor->toPlainText().contains(QStringLiteral("return 42")));
 }
 
 void TestAgentSession::runToCompletionSkipsApprovalsAndOpensAllChangedFiles() {
@@ -959,6 +1221,7 @@ void TestAgentSession::editModeLoopForcesPatchOrFinalAndAdaptsReset() {
         });
 
         AgentTaskRequest editRequest = request();
+        editRequest.taskType = QStringLiteral("fix");
         editRequest.accessMode = AgentTaskAccessMode::EditWithDiffApproval;
         editRequest.maxSteps = 12;
         editRequest.maxChangedFiles = 2;
@@ -984,6 +1247,8 @@ void TestAgentSession::editModeLoopForcesPatchOrFinalAndAdaptsReset() {
         const QString topSchemas = systemPrompt.mid(schemasPos, strategyPos - schemasPos);
         QVERIFY(topSchemas.contains(QStringLiteral("\"action\":\"apply_patch\"")));
         QVERIFY(!topSchemas.contains(QStringLiteral("\"regex\":false")));
+        QVERIFY(systemPrompt.contains(QStringLiteral("FIX DELIVERY WORKFLOW")));
+        QVERIFY(systemPrompt.contains(QStringLiteral("a verified diagnosis is the input to the edit, not the final deliverable")));
 
         // Step 5 prompt received edit-mode HYPOTHESIS RESET urging apply_patch NOW
         const QString step5Prompt = QJsonDocument::fromJson(server.requests().at(4).body).object()
@@ -1930,7 +2195,7 @@ void TestAgentSession::collectAndPatchTargetFileModeEnforcesScopeAndResumes() {
                           });
 
     AgentTaskRequest targetReq;
-    targetReq.taskType = QStringLiteral("summary");
+    targetReq.taskType = QStringLiteral("document");
     targetReq.goal = QStringLiteral("Collect functions from src into docs/OVERVIEW.md");
     targetReq.scope = QStringLiteral("src");
     targetReq.targetFile = QStringLiteral("docs/OVERVIEW.md");
@@ -2118,6 +2383,271 @@ void TestAgentSession::summaryCrawlerCreatesNewTargetFile() {
     QCOMPARE(events.size(), 3);
     QCOMPARE(events.at(1).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("create_file"));
     QVERIFY(events.at(1).toObject().value(QStringLiteral("success")).toBool());
+}
+
+void TestAgentSession::summaryCrawlerPlaceholderCheckpointWritesBeforeFinal() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/a.cpp"),
+                                 "int alpha() { return 1; }\nint beta() { return 2; }\n"));
+    QVERIFY(QDir(temp.path()).mkpath(QStringLiteral("docs")));
+    const QString targetRel = QStringLiteral("docs/SUMMARY.md");
+    const QString targetPath = temp.filePath(targetRel);
+    const QString placeholder = QStringLiteral("# Summary\n\nResults will be added later.\n");
+    const QString replacement = QStringLiteral("Results will be added later.");
+    const QString report = QStringLiteral("- `alpha()` and `beta()` are defined in `src/a.cpp:1-2`.");
+
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("create_file")},
+                              {QStringLiteral("arguments"), QJsonObject{
+                                                                        {QStringLiteral("path"), targetRel},
+                                                                        {QStringLiteral("content"), placeholder}}}
+                          });
+    for (int i = 0; i < 5; ++i) {
+        enqueueAction(server, {
+                                  {QStringLiteral("action"), QStringLiteral("search_text")},
+                                  {QStringLiteral("arguments"), QJsonObject{
+                                                                            {QStringLiteral("query"), QStringLiteral("evidence_%1").arg(i)},
+                                                                            {QStringLiteral("path"), QStringLiteral("src")}}}
+                              });
+    }
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("apply_patch")},
+                              {QStringLiteral("arguments"), QJsonObject{
+                                                                        {QStringLiteral("path"), targetRel},
+                                                                        {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(placeholder.toUtf8())},
+                                                                        {QStringLiteral("old_text"), replacement},
+                                                                        {QStringLiteral("new_text"), report}}}
+                          });
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("final")},
+                              {QStringLiteral("answer"), QStringLiteral("Checkpoint findings were written to the target buffer.")}
+                          });
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    QTimer dialogTimer;
+    dialogTimer.setInterval(50);
+    connect(&dialogTimer, &QTimer::timeout, &session, [] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
+    });
+    dialogTimer.start();
+    queue.setLlmConnected(true);
+
+    AgentTaskRequest targetReq;
+    targetReq.taskType = QStringLiteral("summary");
+    targetReq.goal = QStringLiteral("Collect functions into the summary");
+    targetReq.scope = QStringLiteral("src");
+    targetReq.targetFile = targetRel;
+    targetReq.accessMode = AgentTaskAccessMode::EditTargetFile;
+    targetReq.maxSteps = 12;
+    session.start(targetReq);
+    QVERIFY(finished.wait(15000));
+    dialogTimer.stop();
+
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(session.status(), QStringLiteral("completed"));
+    QCOMPARE(server.requestCount(), 8);
+    const QString checkpointPrompt = QJsonDocument::fromJson(server.requests().at(6).body).object()
+                                         .value(QStringLiteral("prompt")).toString();
+    QVERIFY(checkpointPrompt.contains(QStringLiteral("TARGET FILE STATUS: created at step 1; last write: 1; writes after creation: 0; evidence actions since last write: 5.")));
+    QVERIFY(checkpointPrompt.contains(QStringLiteral("Checkpoint: 5 research actions have produced unwritten findings.")));
+    QVERIFY(checkpointPrompt.contains(QStringLiteral("TARGET WRITE STEP (SEARCH/READ/FINAL DISABLED)")));
+    QVERIFY(checkpointPrompt.contains(QStringLiteral("Call apply_patch on docs/SUMMARY.md now")));
+
+    CodeEditor* editor = tabs.findEditorByPath(targetPath);
+    QVERIFY(editor);
+    QVERIFY(editor->toPlainText().contains(report));
+    QVERIFY(!editor->toPlainText().contains(replacement));
+}
+
+void TestAgentSession::summaryCrawlerFinalWithoutTargetWritePauses() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/a.cpp"), "int alpha() { return 1; }\n"));
+    QVERIFY(QDir(temp.path()).mkpath(QStringLiteral("docs")));
+
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("read_file")},
+                              {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/a.cpp")}}}
+                          });
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("final")},
+                              {QStringLiteral("answer"), QStringLiteral("The report is ready.")}
+                          });
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("final")},
+                              {QStringLiteral("answer"), QStringLiteral("The report is still ready.")}
+                          });
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    WorkspaceTools tools(&project, nullptr);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    queue.setLlmConnected(true);
+
+    AgentTaskRequest targetReq;
+    targetReq.taskType = QStringLiteral("summary");
+    targetReq.goal = QStringLiteral("Collect functions into the summary");
+    targetReq.scope = QStringLiteral("src");
+    targetReq.targetFile = QStringLiteral("docs/SUMMARY.md");
+    targetReq.accessMode = AgentTaskAccessMode::EditTargetFile;
+    targetReq.maxSteps = 3;
+    session.start(targetReq);
+    QVERIFY(finished.wait(15000));
+
+    QVERIFY(!finished.first().at(0).toBool());
+    QCOMPARE(session.status(), QStringLiteral("paused"));
+    QCOMPARE(session.changedFilesCount(), 0);
+    QCOMPARE(server.requestCount(), 3);
+    QVERIFY(session.finalAnswer().contains(QStringLiteral("TARGET WRITE REQUIRED")));
+    QVERIFY(session.hasResumableSession());
+
+    const QString writePrompt = QJsonDocument::fromJson(server.requests().at(2).body).object()
+                                    .value(QStringLiteral("prompt")).toString();
+    QVERIFY(writePrompt.contains(QStringLiteral("TARGET WRITE STEP (SEARCH/READ/FINAL DISABLED)")));
+    QVERIFY(writePrompt.contains(QStringLiteral("Call create_file on docs/SUMMARY.md now")));
+
+    const QJsonArray events = QJsonDocument::fromJson(TestUtils::readFile(session.sessionFilePath())).object()
+                                  .value(QStringLiteral("events")).toArray();
+    QCOMPARE(events.size(), 3);
+    QCOMPARE(events.at(1).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("deliverable_warning"));
+    QCOMPARE(events.at(2).toObject().value(QStringLiteral("action")).toString(), QStringLiteral("deliverable_warning"));
+}
+
+void TestAgentSession::summaryCrawlerTracksSummaryAndReservesFinalWrite() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QByteArray aSource("int alpha() { return 1; }\n");
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/a.cpp"), aSource));
+    QVERIFY(TestUtils::writeFile(temp.filePath("src/b.cpp"), "int beta() { return 2; }\n"));
+    QVERIFY(QDir(temp.path()).mkpath(QStringLiteral("docs")));
+    const QString targetRel = QStringLiteral("docs/SUMMARY.md");
+    const QString targetPath = temp.filePath(targetRel);
+    const QString placeholder = QStringLiteral("# Summary\n\nPending research.\n");
+
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(temp.path()));
+    project.setProjectSummary(QStringLiteral("Root architecture overview"), QStringLiteral("model"));
+    project.updateFileSummary(QStringLiteral("src/a.cpp"), ProjectManager::computeSha256(aSource),
+                              QStringLiteral("model"), QStringLiteral("Defines alpha()."));
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    configure(server);
+
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("read_summary")},
+                              {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("README.md")}}}
+                          });
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("create_file")},
+                              {QStringLiteral("arguments"), QJsonObject{
+                                                                        {QStringLiteral("path"), targetRel},
+                                                                        {QStringLiteral("content"), placeholder}}}
+                          });
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("read_file")},
+                              {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/a.cpp")}}}
+                          });
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("search_text")},
+                              {QStringLiteral("arguments"), QJsonObject{
+                                                                        {QStringLiteral("query"), QStringLiteral("beta")},
+                                                                        {QStringLiteral("path"), QStringLiteral("src")}}}
+                          });
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("read_file")},
+                              {QStringLiteral("arguments"), QJsonObject{{QStringLiteral("path"), QStringLiteral("src/b.cpp")}}}
+                          });
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("apply_patch")},
+                              {QStringLiteral("arguments"), QJsonObject{
+                                                                        {QStringLiteral("path"), targetRel},
+                                                                        {QStringLiteral("expected_sha256"), ProjectManager::computeSha256(placeholder.toUtf8())},
+                                                                        {QStringLiteral("old_text"), QStringLiteral("Pending research.")},
+                                                                        {QStringLiteral("new_text"), QStringLiteral("- `alpha()` at `src/a.cpp:1`\n- `beta()` at `src/b.cpp:1`")}}}
+                          });
+    enqueueAction(server, {
+                              {QStringLiteral("action"), QStringLiteral("final")},
+                              {QStringLiteral("answer"), QStringLiteral("Summary coverage and final write completed.")}
+                          });
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    EditorTabWidget tabs;
+    WorkspaceTools tools(&project, &tabs);
+    AgentSession session(&project, &queue, &tools);
+    QSignalSpy finished(&session, &AgentSession::finished);
+    QTimer dialogTimer;
+    dialogTimer.setInterval(50);
+    connect(&dialogTimer, &QTimer::timeout, &session, [] {
+        if (auto* dialog = qobject_cast<DiffViewerDialog*>(QApplication::activeModalWidget())) dialog->accept();
+    });
+    dialogTimer.start();
+    queue.setLlmConnected(true);
+
+    AgentTaskRequest targetReq;
+    targetReq.taskType = QStringLiteral("summary");
+    targetReq.goal = QStringLiteral("Collect alpha and beta into the summary");
+    targetReq.scope = QStringLiteral("src");
+    targetReq.targetFile = targetRel;
+    targetReq.accessMode = AgentTaskAccessMode::EditTargetFile;
+    targetReq.maxSteps = 7;
+    session.start(targetReq);
+    QVERIFY(finished.wait(15000));
+    dialogTimer.stop();
+
+    QVERIFY(finished.first().at(0).toBool());
+    QCOMPARE(session.status(), QStringLiteral("completed"));
+    QCOMPARE(server.requestCount(), 7);
+
+    const QString systemPrompt = QJsonDocument::fromJson(server.requests().at(0).body).object()
+                                     .value(QStringLiteral("system")).toString();
+    QVERIFY(systemPrompt.contains(QStringLiteral("ROOT PROJECT SUMMARY (ARCHITECTURE NAVIGATION FOR SUMMARY CRAWLER)")));
+    QVERIFY(systemPrompt.contains(QStringLiteral("SUMMARY CRAWLER DELIVERY")));
+
+    const QString secondPrompt = QJsonDocument::fromJson(server.requests().at(1).body).object()
+                                     .value(QStringLiteral("prompt")).toString();
+    QVERIFY(secondPrompt.contains(QStringLiteral("SUMMARY COVERAGE:")));
+    QVERIFY(secondPrompt.contains(QStringLiteral("; 1 read;")));
+    QVERIFY(secondPrompt.contains(QStringLiteral("Next unread summary pages:")));
+    QVERIFY(secondPrompt.contains(QStringLiteral("src/a.cpp.md")));
+
+    const QString fourthPrompt = QJsonDocument::fromJson(server.requests().at(3).body).object()
+                                     .value(QStringLiteral("prompt")).toString();
+    QVERIFY(fourthPrompt.contains(QStringLiteral("SUMMARY AVAILABLE: call read_summary on src/a.cpp.md")));
+
+    const QString penultimatePrompt = QJsonDocument::fromJson(server.requests().at(5).body).object()
+                                          .value(QStringLiteral("prompt")).toString();
+    QVERIFY(penultimatePrompt.contains(QStringLiteral("The next steps are reserved for writing the complete result and then returning final.")));
+    QVERIFY(penultimatePrompt.contains(QStringLiteral("TARGET WRITE STEP (SEARCH/READ/FINAL DISABLED)")));
+    QVERIFY(!penultimatePrompt.contains(QStringLiteral("Checkpoint: 5 research actions")));
+
+    const QString finalPrompt = QJsonDocument::fromJson(server.requests().at(6).body).object()
+                                    .value(QStringLiteral("prompt")).toString();
+    QVERIFY(finalPrompt.contains(QStringLiteral("FINAL STEP (TOOLS DISABLED): The target-file result is written")));
+
+    CodeEditor* editor = tabs.findEditorByPath(targetPath);
+    QVERIFY(editor);
+    QVERIFY(editor->toPlainText().contains(QStringLiteral("src/a.cpp:1")));
+    QVERIFY(editor->toPlainText().contains(QStringLiteral("src/b.cpp:1")));
 }
 
 void TestAgentSession::sessionBrowserApiListsInspectsResumesAndDeletes() {

@@ -2,9 +2,11 @@
 #include <QAbstractItemView>
 #include <QAction>
 #include <QComboBox>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -26,6 +28,7 @@
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTextBlock>
+#include <QTextBrowser>
 #include <QTextEdit>
 #include <QTimer>
 #include <QToolButton>
@@ -36,14 +39,18 @@
 #include "ai/AiTaskQueue.h"
 #include "core/ProjectManager.h"
 #include "editor/SafeTextEdit.h"
+#include "syntax/ColorScheme.h"
 #include "ui/AgentDock.h"
 #include "ui/AgentSessionBrowserDialog.h"
 #include "ui/AiPreferencesDialog.h"
 #include "ui/AgentTaskWizard.h"
 #include "ui/AppIcon.h"
 #include "ui/DiffViewerDialog.h"
+#include "ui/FindReplaceDialog.h"
 #include "ui/MarkdownRenderer.h"
+#include "editor/CodeEditor.h"
 #include "ui/ProjectPromptResultDialog.h"
+#include "ui/PromptEnhancer.h"
 #include "ui/PromptHistoryDock.h"
 #include "ui/RecursiveSummaryDialog.h"
 #include "ui/SkillSelectionComboBox.h"
@@ -65,12 +72,18 @@ class TestUiHelpers : public QObject {
     Q_OBJECT
 private slots:
     void initTestCase();
+    void colorCodedActionButtons();
     void markdownRenderingEscapesAndFormats();
     void skillSelectionAndRefresh();
     void skillComboOpensOnFirstClickAndTogglesByMouse();
     void wizardBuildsCompleteRequest();
     void wizardSupportsCollectAndPatchTargetFileMode();
     void aiPreferencesSelectAgentExecutionMode();
+    void aiPreferencesReasoningEffort();
+    void aiPreferencesBooleanThinking();
+    void aiPreferencesAutoReview();
+    void aiPreferencesWebSearch();
+    void webSourcesRenderAsClickableLinks();
     void pasteGuardsHandleInvalidAndRegularMimeData();
     void agentWizardHasDistinctIcon();
     void taskWizardAcceptsEmptyGoal();
@@ -80,10 +93,18 @@ private slots:
     void promptHistoryPersistsSkillsAndWarnsMissing();
     void promptResultEmitsRawMarkdownForNewAgentTask();
     void agentDockSessionsButtonAndSessionBrowserDialog();
+    void sessionBrowserAllowsResultWindowActivation();
     void diffViewerShowsBeforeAndAfter();
     void diffViewerSupportsEditingBlockActionsAndUndoRedo();
+    void diffViewerApprovalButtonReturnsEditedText();
     void promptResultStreamingModesAndSnippets();
     void projectFileSelectorPresets();
+    void findReplaceSupportsOptionsRegexAndClosedDocuments();
+    void resultWindowElidesLongSavedFileNames();
+    void promptEnhancerPreservesConcurrentUserEdits();
+    void promptEnhancerUsesOnlyVerifiedFileSummaries();
+    void promptEnhancerUsesConfiguredResponseLanguage();
+    void promptEnhancementButtonsExposeExpectedModes();
 
 private:
     QTemporaryDir m_home;
@@ -93,6 +114,41 @@ void TestUiHelpers::initTestCase() {
     QVERIFY(m_home.isValid());
     TestUtils::setIsolatedHome(m_home.path());
     QVERIFY(ConfigManager::instance().initializeStorage());
+}
+
+void TestUiHelpers::colorCodedActionButtons() {
+    ConfigManager& config = ConfigManager::instance();
+    const bool originalSetting = config.colorCodedButtons();
+    const auto restoreSetting = qScopeGuard([&config, originalSetting]() {
+        config.setColorCodedButtons(originalSetting);
+        ColorScheme::refreshActionButtons();
+    });
+
+    QVERIFY(config.colorCodedButtons());
+    QWidget window;
+    QPushButton button(QStringLiteral("Run"), &window);
+    ColorScheme::applyActionButtonStyle(&button, SemanticColor::Success, 3, 7);
+    QVERIFY(button.styleSheet().contains(QStringLiteral("background-color: #50fa7b")));
+    QVERIFY(button.styleSheet().contains(QStringLiteral("padding: 3px 7px")));
+
+    config.setColorCodedButtons(false);
+    ColorScheme::refreshActionButtons();
+    QVERIFY(!button.styleSheet().contains(QStringLiteral("background-color")));
+    QVERIFY(button.styleSheet().contains(QStringLiteral("padding: 3px 7px")));
+
+    config.setColorCodedButtons(true);
+    config.saveConfig();
+    config.loadConfig();
+    QVERIFY(config.colorCodedButtons());
+    ColorScheme::refreshActionButtons();
+    QVERIFY(button.styleSheet().contains(QStringLiteral("background-color: #50fa7b")));
+
+    config.setColorCodedButtons(false);
+    config.saveConfig();
+    config.loadConfig();
+    QVERIFY(!config.colorCodedButtons());
+    ColorScheme::refreshActionButtons();
+    QVERIFY(!button.styleSheet().contains(QStringLiteral("background-color")));
 }
 
 void TestUiHelpers::markdownRenderingEscapesAndFormats() {
@@ -105,7 +161,9 @@ void TestUiHelpers::markdownRenderingEscapesAndFormats() {
         "$$\\rightarrow x^2$$\n\n---\n> Quote\n");
     const QString html = MarkdownRenderer::toHtml(markdown);
     QVERIFY(html.contains(QStringLiteral("Heading")));
-    QVERIFY(html.contains(QStringLiteral("<b style='color:#ffffff;'>bold</b>")));
+    const QString expectedBold = QStringLiteral("<b style='color:%1;'>bold</b>")
+                                     .arg(QApplication::palette().color(QPalette::WindowText).name());
+    QVERIFY(html.contains(expectedBold));
     QVERIFY(html.contains(QStringLiteral("&lt;script&gt;")));
     QVERIFY(!html.contains(QStringLiteral("<script>")));
     QVERIFY(html.contains(QStringLiteral("<ul")));
@@ -382,7 +440,7 @@ void TestUiHelpers::wizardSupportsCollectAndPatchTargetFileMode() {
     QVERIFY(!targetStatus->isHidden());
     QVERIFY(targetStatus->text().contains(QStringLiteral("New file")));
     QVERIFY(targetStatus->text().contains(QStringLiteral("docs/NEW_SUMMARY.md")));
-    QVERIFY(targetEdit->styleSheet().contains(QStringLiteral("#ffb86c")));
+    QVERIFY(targetEdit->styleSheet().contains(QStringLiteral("palette(link-visited)")));
     const AgentTaskRequest newFileReq = wizard.request();
     QCOMPARE(newFileReq.targetFile, QStringLiteral("docs/NEW_SUMMARY.md"));
     QVERIFY(newFileReq.goal.contains(QStringLiteral("create_file")));
@@ -454,6 +512,181 @@ void TestUiHelpers::aiPreferencesSelectAgentExecutionMode() {
     auto* reopenedCombo = reopened.findChild<QComboBox*>(QStringLiteral("agentExecutionModeCombo"));
     QVERIFY(reopenedCombo);
     QCOMPARE(reopenedCombo->currentData().toInt(), static_cast<int>(AgentExecutionMode::RunToCompletion));
+}
+
+void TestUiHelpers::aiPreferencesReasoningEffort() {
+    auto& config = ConfigManager::instance();
+    const QVector<AiConnectionConfig> originalProfiles = config.aiProfiles();
+    const QString originalActive = config.activeAiProfileName();
+    const AiBehaviorConfig originalBehavior = config.aiBehavior();
+    const auto restore = qScopeGuard([&config, originalProfiles, originalActive, originalBehavior] {
+        config.setAiProfiles(originalProfiles, originalActive);
+        config.setAiBehavior(originalBehavior);
+    });
+
+    AiConnectionConfig profile = config.aiConfig();
+    profile.modelName = QStringLiteral("qwen3.8:27b");
+    profile.thinkingCapabilities = {};
+    profile.reasoningEffort = QStringLiteral("medium");
+    config.setAiConfig(profile);
+    AiBehaviorConfig behavior = originalBehavior;
+    behavior.forceNoThinkInSystemPrompt = false;
+    config.setAiBehavior(behavior);
+
+    AiProvider provider;
+    AiPreferencesDialog dialog(&provider);
+    auto* effortCombo = dialog.findChild<QComboBox*>(QStringLiteral("reasoningEffortCombo"));
+    QVERIFY(effortCombo);
+    QCOMPARE(effortCombo->count(), 4);
+    QVERIFY(effortCombo->findData(QStringLiteral("xhigh")) >= 0);
+    QCOMPARE(effortCombo->currentData().toString(), QStringLiteral("medium"));
+    QVERIFY(effortCombo->isEnabled());
+
+    effortCombo->setCurrentIndex(effortCombo->findData(QStringLiteral("xhigh")));
+    auto* buttons = dialog.findChild<QDialogButtonBox*>();
+    QVERIFY(buttons);
+    buttons->button(QDialogButtonBox::Ok)->click();
+    config.setAiProfiles(dialog.resultProfiles(), dialog.resultActiveProfileName());
+
+    AiPreferencesDialog reopened(&provider);
+    auto* reopenedEffort = reopened.findChild<QComboBox*>(QStringLiteral("reasoningEffortCombo"));
+    auto* noThink = reopened.findChild<QCheckBox*>(QStringLiteral("forceNoThinkCheckBox"));
+    QVERIFY(reopenedEffort && noThink);
+    QCOMPARE(reopenedEffort->currentData().toString(), QStringLiteral("xhigh"));
+    noThink->setChecked(true);
+    QVERIFY(!reopenedEffort->isEnabled());
+    QCOMPARE(reopened.resultConfig().reasoningEffort, QStringLiteral("xhigh"));
+    QVERIFY(reopened.resultBehavior().forceNoThinkInSystemPrompt);
+}
+
+void TestUiHelpers::aiPreferencesBooleanThinking() {
+    auto& config = ConfigManager::instance();
+    const QVector<AiConnectionConfig> originalProfiles = config.aiProfiles();
+    const QString originalActive = config.activeAiProfileName();
+    const AiBehaviorConfig originalBehavior = config.aiBehavior();
+    const auto restore = qScopeGuard([&config, originalProfiles, originalActive, originalBehavior] {
+        config.setAiProfiles(originalProfiles, originalActive);
+        config.setAiBehavior(originalBehavior);
+    });
+
+    AiConnectionConfig profile = config.aiConfig();
+    profile.modelName = QStringLiteral("qwen3:8b");
+    profile.thinkingCapabilities = {};
+    profile.reasoningEffort = QStringLiteral("true");
+    config.setAiConfig(profile);
+    AiBehaviorConfig behavior = originalBehavior;
+    behavior.forceNoThinkInSystemPrompt = false;
+    config.setAiBehavior(behavior);
+
+    AiProvider provider;
+    AiPreferencesDialog dialog(&provider);
+    auto* effortCombo = dialog.findChild<QComboBox*>(QStringLiteral("reasoningEffortCombo"));
+    QVERIFY(effortCombo);
+    QCOMPARE(effortCombo->count(), 2);
+    QVERIFY(effortCombo->findData(QStringLiteral("true")) >= 0);
+    QVERIFY(effortCombo->findData(QStringLiteral("false")) >= 0);
+    QCOMPARE(effortCombo->currentData().toString(), QStringLiteral("true"));
+    QVERIFY(effortCombo->isEnabled());
+
+    effortCombo->setCurrentIndex(effortCombo->findData(QStringLiteral("false")));
+    auto* buttons = dialog.findChild<QDialogButtonBox*>();
+    QVERIFY(buttons);
+    buttons->button(QDialogButtonBox::Ok)->click();
+    config.setAiProfiles(dialog.resultProfiles(), dialog.resultActiveProfileName());
+    QCOMPARE(config.aiConfig().reasoningEffort, QStringLiteral("false"));
+
+    AiPreferencesDialog reopened(&provider);
+    auto* reopenedEffort = reopened.findChild<QComboBox*>(QStringLiteral("reasoningEffortCombo"));
+    QVERIFY(reopenedEffort);
+    QCOMPARE(reopenedEffort->currentData().toString(), QStringLiteral("false"));
+}
+
+void TestUiHelpers::aiPreferencesAutoReview() {
+    auto& config = ConfigManager::instance();
+    const AiBehaviorConfig originalBehavior = config.aiBehavior();
+    const auto restoreBehavior = qScopeGuard([&config, originalBehavior] { config.setAiBehavior(originalBehavior); });
+    AiBehaviorConfig behavior = originalBehavior;
+    behavior.autoReviewResponses = false;
+    config.setAiBehavior(behavior);
+
+    AiProvider provider;
+    AiPreferencesDialog dialog(&provider);
+    auto* autoReview = dialog.findChild<QCheckBox*>(QStringLiteral("autoReviewCheckBox"));
+    QVERIFY(autoReview);
+    QVERIFY(!autoReview->isChecked());
+    QVERIFY(!dialog.resultBehavior().autoReviewResponses);
+    autoReview->setChecked(true);
+    QVERIFY(dialog.resultBehavior().autoReviewResponses);
+
+    behavior = config.aiBehavior();
+    behavior.autoReviewResponses = dialog.resultBehavior().autoReviewResponses;
+    config.setAiBehavior(behavior);
+    AiPreferencesDialog reopened(&provider);
+    auto* reopenedAutoReview = reopened.findChild<QCheckBox*>(QStringLiteral("autoReviewCheckBox"));
+    QVERIFY(reopenedAutoReview);
+    QVERIFY(reopenedAutoReview->isChecked());
+    QVERIFY(reopened.resultBehavior().autoReviewResponses);
+
+    ProjectPromptResultDialog result(QStringLiteral("Result"), {}, QStringLiteral("review-task"), {}, {},
+                                     nullptr, false);
+    auto* status = result.findChild<QLabel*>(QStringLiteral("resultStatusLabel"));
+    QVERIFY(status);
+    result.showAutoReviewProgress();
+    QVERIFY(status->accessibleName().contains(QStringLiteral("Auto-reviewing")));
+    result.finalizeResponse(QStringLiteral("Reviewed response"), true);
+    QVERIFY(status->accessibleName().contains(QStringLiteral("Completed after auto-review")));
+}
+
+void TestUiHelpers::aiPreferencesWebSearch() {
+    auto& configManager = ConfigManager::instance();
+    const WebSearchConfig original = configManager.webSearchConfig();
+    const auto restore = qScopeGuard([&configManager, original] { configManager.setWebSearchConfig(original); });
+
+    WebSearchConfig config;
+    config.enabled = true;
+    config.provider = QStringLiteral("brave");
+    config.searxngEndpoint = QStringLiteral("http://localhost:8081");
+    config.maxResults = 7;
+    config.enrichProjectPrompts = true;
+    configManager.setWebSearchConfig(config);
+
+    AiProvider provider;
+    AiPreferencesDialog dialog(&provider);
+    auto* enabled = dialog.findChild<QCheckBox*>(QStringLiteral("webSearchEnabledCheckBox"));
+    auto* providerCombo = dialog.findChild<QComboBox*>(QStringLiteral("webSearchProviderCombo"));
+    auto* endpoint = dialog.findChild<QLineEdit*>(QStringLiteral("searxngEndpointEdit"));
+    auto* maxResults = dialog.findChild<QSpinBox*>(QStringLiteral("webSearchMaxResultsSpin"));
+    auto* enrich = dialog.findChild<QCheckBox*>(QStringLiteral("webEnrichPromptsCheckBox"));
+    QVERIFY(enabled && providerCombo && endpoint && maxResults && enrich);
+    QVERIFY(enabled->isChecked());
+    QCOMPARE(providerCombo->currentData().toString(), QStringLiteral("brave"));
+    QCOMPARE(endpoint->text(), QStringLiteral("http://localhost:8081"));
+    QCOMPARE(maxResults->value(), 7);
+    QVERIFY(enrich->isChecked());
+
+    providerCombo->setCurrentIndex(providerCombo->findData(QStringLiteral("tavily")));
+    auto* tavilyKey = dialog.findChild<QLineEdit*>(QStringLiteral("tavilyApiKeyEdit"));
+    QVERIFY(tavilyKey);
+    tavilyKey->setText(QStringLiteral("session-secret"));
+    maxResults->setValue(4);
+    enrich->setChecked(false);
+    const WebSearchConfig result = dialog.resultWebSearchConfig();
+    QCOMPARE(result.provider, QStringLiteral("tavily"));
+    QCOMPARE(result.tavilyApiKey, QStringLiteral("session-secret"));
+    QCOMPARE(result.maxResults, 4);
+    QVERIFY(!result.enrichProjectPrompts);
+}
+
+void TestUiHelpers::webSourcesRenderAsClickableLinks() {
+    ProjectPromptResultDialog result(QStringLiteral("Web result"), {}, QStringLiteral("web-task"), {}, {},
+                                     nullptr, false);
+    result.setWebSourcesMarkdown(QStringLiteral("## Sources\n\n[Qt documentation](https://doc.qt.io/)"));
+    result.setDisplaySubMode(MarkdownDisplaySubMode::RenderedMarkdown);
+    auto* browser = result.findChild<QTextBrowser*>();
+    QVERIFY(browser);
+    QVERIFY(browser->toHtml().contains(QStringLiteral("href=\"https://doc.qt.io/\"")));
+    QVERIFY(browser->toPlainText().contains(QStringLiteral("Qt documentation")));
+    QVERIFY(!browser->openExternalLinks());
 }
 
 void TestUiHelpers::pasteGuardsHandleInvalidAndRegularMimeData() {
@@ -961,6 +1194,30 @@ void TestUiHelpers::agentDockSessionsButtonAndSessionBrowserDialog() {
     QVERIFY(QFileInfo::exists(pathCompleted));
 }
 
+void TestUiHelpers::sessionBrowserAllowsResultWindowActivation() {
+    QWidget mainWindow;
+    mainWindow.show();
+    AgentSessionBrowserDialog browser(nullptr, &mainWindow);
+    browser.showModeless();
+    QTRY_VERIFY(browser.isVisible());
+    QCOMPARE(browser.windowModality(), Qt::NonModal);
+    QVERIFY(!QApplication::activeModalWidget());
+
+    auto* result = new ProjectPromptResultDialog(
+        QStringLiteral("Agent Result"), QString(), QStringLiteral("agent:test"),
+        QString(), QStringLiteral("Goal"), &mainWindow, false);
+    result->finalizeResponse(QStringLiteral("## Result\nReady."));
+    result->show();
+    result->raise();
+    result->activateWindow();
+    QTRY_VERIFY(result->isVisible());
+    QTRY_COMPARE(QApplication::activeWindow(), result);
+
+    result->close();
+    browser.close();
+    mainWindow.close();
+}
+
 void TestUiHelpers::diffViewerShowsBeforeAndAfter() {
     QStringList oldLines;
     QStringList newLines;
@@ -1176,6 +1433,24 @@ void TestUiHelpers::diffViewerSupportsEditingBlockActionsAndUndoRedo() {
     QCOMPARE(removedOnly.hunkCount(), 0);
 }
 
+void TestUiHelpers::diffViewerApprovalButtonReturnsEditedText() {
+    DiffViewerDialog dialog(QStringLiteral("file.cpp"), QStringLiteral("before"),
+                            QStringLiteral("after"), QStringLiteral("cpp"), nullptr,
+                            QStringLiteral("Before"), QStringLiteral("After"), true);
+    auto* rightPane = dialog.findChild<QPlainTextEdit*>(QStringLiteral("diffRightPane"));
+    auto* applyButton = dialog.findChild<QPushButton*>(QStringLiteral("diffApplyButton"));
+    QVERIFY(rightPane);
+    QVERIFY(applyButton);
+    dialog.show();
+    QCoreApplication::processEvents();
+    QVERIFY(applyButton->isVisible());
+
+    rightPane->setPlainText(QStringLiteral("edited proposal"));
+    applyButton->click();
+    QCOMPARE(dialog.result(), QDialog::Accepted);
+    QCOMPARE(dialog.editedText(), QStringLiteral("edited proposal"));
+}
+
 void TestUiHelpers::promptResultStreamingModesAndSnippets() {
     QTemporaryDir project;
     QVERIFY(project.isValid());
@@ -1275,6 +1550,245 @@ void TestUiHelpers::projectFileSelectorPresets() {
     QVERIFY(dialogLoaded.wait(10000));
     QVERIFY(!dialogSelector->isLoading());
     QCOMPARE(dialog.selectedFilePaths(), QStringList{project.toAbsolutePath("missing.cpp")});
+}
+
+void TestUiHelpers::findReplaceSupportsOptionsRegexAndClosedDocuments() {
+    QSettings settings;
+    settings.remove(QStringLiteral("findReplace/findHistory"));
+    settings.remove(QStringLiteral("findReplace/replaceHistory"));
+
+    CodeEditor editor;
+    editor.setPlainText(QStringLiteral("cat catalog Cat\ncat"));
+    QTextCursor start = editor.textCursor();
+    start.movePosition(QTextCursor::Start);
+    editor.setTextCursor(start);
+    FindReplaceDialog dialog(&editor);
+    auto* findText = dialog.findChild<QComboBox*>(QStringLiteral("findTextCombo"));
+    auto* replaceText = dialog.findChild<QComboBox*>(QStringLiteral("replaceTextCombo"));
+    auto* matchCase = dialog.findChild<QCheckBox*>(QStringLiteral("findMatchCase"));
+    auto* wholeWords = dialog.findChild<QCheckBox*>(QStringLiteral("findWholeWords"));
+    auto* regex = dialog.findChild<QCheckBox*>(QStringLiteral("findRegularExpression"));
+    auto* next = dialog.findChild<QPushButton*>(QStringLiteral("findNextButton"));
+    auto* replaceAll = dialog.findChild<QPushButton*>(QStringLiteral("replaceAllButton"));
+    auto* status = dialog.findChild<QLabel*>(QStringLiteral("findStatusLabel"));
+    QVERIFY(findText && replaceText && matchCase && wholeWords && regex && next && replaceAll && status);
+
+    matchCase->setChecked(true);
+    wholeWords->setChecked(true);
+    findText->setEditText(QStringLiteral("cat"));
+    next->click();
+    QCOMPARE(editor.textCursor().selectedText(), QStringLiteral("cat"));
+    QCOMPARE(editor.textCursor().selectionStart(), 0);
+    next->click();
+    QCOMPARE(editor.textCursor().selectionStart(), 16);
+    next->click();
+    QCOMPARE(editor.textCursor().selectionStart(), 0);
+
+    findText->setEditText(QStringLiteral("missing"));
+    next->click();
+    QVERIFY(status->text().contains(QStringLiteral("No matches")));
+
+    findText->setEditText(QStringLiteral("cat"));
+    replaceText->setEditText(QStringLiteral("dog"));
+    const QTextCursor beforeReplaceAll = editor.textCursor();
+    replaceAll->click();
+    QCOMPARE(editor.toPlainText(), QStringLiteral("dog catalog Cat\ndog"));
+    QCOMPARE(editor.textCursor().position(), beforeReplaceAll.position());
+    QVERIFY(status->text().contains(QStringLiteral("2 replacement")));
+
+    matchCase->setChecked(false);
+    wholeWords->setChecked(false);
+    regex->setChecked(true);
+    QVERIFY(!wholeWords->isEnabled());
+    findText->setEditText(QStringLiteral("(\\w+) (\\w+)"));
+    replaceText->setEditText(QStringLiteral("\\2 \\1"));
+    replaceAll->click();
+    QCOMPARE(editor.toPlainText(), QStringLiteral("catalog dog Cat\ndog"));
+    QVERIFY(status->text().contains(QStringLiteral("1 replacement")));
+
+    findText->setEditText(QStringLiteral("["));
+    next->click();
+    QVERIFY(status->text().contains(QStringLiteral("Invalid regular expression")));
+
+    auto* orphanEditor = new CodeEditor;
+    auto* orphanDialog = new FindReplaceDialog(orphanEditor);
+    auto* orphanNext = orphanDialog->findChild<QPushButton*>(QStringLiteral("findNextButton"));
+    auto* documentLabel = orphanDialog->findChild<QLabel*>(QStringLiteral("findDocumentLabel"));
+    QVERIFY(orphanNext && documentLabel && orphanNext->isEnabled());
+    delete orphanEditor;
+    QVERIFY(!orphanNext->isEnabled());
+    QVERIFY(documentLabel->text().contains(QStringLiteral("closed")));
+    delete orphanDialog;
+}
+
+void TestUiHelpers::resultWindowElidesLongSavedFileNames() {
+    ProjectPromptResultDialog dialog(QStringLiteral("Result"), {}, QStringLiteral("task"), {}, {},
+                                     nullptr, false);
+    const QString savedStatus = QStringLiteral("Saved: /very/long/path/") +
+                                QString(500, QLatin1Char('x')) + QStringLiteral("/result.md");
+    dialog.markFailedOrCancelled(savedStatus);
+    auto* status = dialog.findChild<QLabel*>(QStringLiteral("resultStatusLabel"));
+    QVERIFY(status);
+    QCOMPARE(status->sizePolicy().horizontalPolicy(), QSizePolicy::Ignored);
+    QCOMPARE(status->minimumWidth(), 0);
+    QCOMPARE(status->toolTip(), savedStatus);
+    QCOMPARE(status->accessibleName(), savedStatus);
+
+    dialog.resize(900, 600);
+    dialog.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&dialog));
+    dialog.resize(480, 360);
+    QCoreApplication::processEvents();
+    QVERIFY(status->text().size() < savedStatus.size());
+    QVERIFY(status->text() != savedStatus);
+    QVERIFY(status->width() <= status->parentWidget()->width());
+}
+
+void TestUiHelpers::promptEnhancerPreservesConcurrentUserEdits() {
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    PromptEnhancer enhancer(&queue, nullptr);
+    QWidget window;
+    QPlainTextEdit edit(&window);
+    QPushButton runButton(QStringLiteral("Run"), &window);
+    edit.setPlainText(QStringLiteral("Improve error handling"));
+    QToolButton* enhanceButton = enhancer.createButton(
+        &window, &edit, &runButton, []() { return PromptEnhancementRequest(); });
+    QVERIFY(enhanceButton);
+
+    enhanceButton->click();
+    QCOMPARE(queue.highQueueTasks().size(), 1);
+    const AiTask firstTask = queue.highQueueTasks().first();
+    QCOMPARE(firstTask.targetType, TaskTargetType::PromptEnhancement);
+    QCOMPARE(firstTask.priority, TaskPriority::High_UserAction);
+    QVERIFY(!firstTask.stream);
+    QVERIFY(!enhanceButton->isEnabled());
+    QVERIFY(!runButton.isEnabled());
+
+    edit.setPlainText(QStringLiteral("User edited the request while enhancement was running"));
+    emit queue.taskCompleted(firstTask, QStringLiteral("Generated replacement"));
+    QCOMPARE(edit.toPlainText(), QStringLiteral("User edited the request while enhancement was running"));
+    QVERIFY(enhanceButton->isEnabled());
+    QVERIFY(runButton.isEnabled());
+    queue.cancelTaskById(firstTask.taskId);
+
+    enhanceButton->click();
+    QCOMPARE(queue.highQueueTasks().size(), 1);
+    const AiTask secondTask = queue.highQueueTasks().first();
+    emit queue.taskCompleted(secondTask, QStringLiteral("```text\nExpanded user request\n```"));
+    QCOMPARE(edit.toPlainText(), QStringLiteral("Expanded user request"));
+    QVERIFY(edit.document()->isUndoAvailable());
+    edit.undo();
+    QCOMPARE(edit.toPlainText(), QStringLiteral("User edited the request while enhancement was running"));
+    QVERIFY(enhanceButton->isEnabled());
+    QVERIFY(runButton.isEnabled());
+    queue.cancelTaskById(secondTask.taskId);
+}
+
+void TestUiHelpers::promptEnhancerUsesOnlyVerifiedFileSummaries() {
+    QTemporaryDir projectDir;
+    QVERIFY(projectDir.isValid());
+    const QString sourceText = QStringLiteral("int answer() { return 42; }\n");
+    QVERIFY(TestUtils::writeFile(projectDir.filePath("src/a.cpp"), sourceText.toUtf8()));
+
+    ProjectManager project;
+    QVERIFY(project.openProjectFolder(projectDir.path()));
+    project.setProjectSummary(QStringLiteral("ROOT_PROJECT_SUMMARY"));
+    project.ensureSubprojectNode(QStringLiteral("src"));
+    project.setProjectSummary(QStringLiteral("SRC_SUBPROJECT_SUMMARY"), {}, QStringLiteral("src"));
+    project.updateFileSummary(QStringLiteral("src/a.cpp"),
+                              ProjectManager::computeSha256(sourceText.toUtf8()),
+                              QStringLiteral("test-model"),
+                              QStringLiteral("CURRENT_FILE_SUMMARY"));
+
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    PromptEnhancer enhancer(&queue, &project);
+    PromptEnhancementRequest request;
+    request.activeFilePath = QStringLiteral("src/a.cpp");
+    request.selectedSkills = {QStringLiteral("testing")};
+    const AiTask currentTask = enhancer.buildTask(
+        QStringLiteral("Explain this code"), request, PromptEnhancementMode::Auto);
+    QVERIFY(currentTask.userPrompt.contains(QStringLiteral("ROOT_PROJECT_SUMMARY")));
+    QVERIFY(currentTask.userPrompt.contains(QStringLiteral("SRC_SUBPROJECT_SUMMARY")));
+    QVERIFY(currentTask.userPrompt.contains(QStringLiteral("CURRENT_FILE_SUMMARY")));
+    QVERIFY(currentTask.userPrompt.contains(QStringLiteral("Selected skills: testing")));
+    QVERIFY(!currentTask.userPrompt.contains(sourceText));
+
+    enhancer.setOpenBuffersProvider([&project]() {
+        return QMap<QString, QString>{{project.toAbsolutePath(QStringLiteral("src/a.cpp")),
+                                      QStringLiteral("int answer() { return 7; }\n")}};
+    });
+    const AiTask staleTask = enhancer.buildTask(
+        QStringLiteral("Explain this code"), request, PromptEnhancementMode::Auto);
+    QVERIFY(!staleTask.userPrompt.contains(QStringLiteral("CURRENT_FILE_SUMMARY")));
+    QVERIFY(staleTask.userPrompt.contains(QStringLiteral("ROOT_PROJECT_SUMMARY")));
+
+    PromptEnhancementRequest agentRequest;
+    agentRequest.agentTask = true;
+    agentRequest.agentRequest.taskType = QStringLiteral("fix");
+    agentRequest.agentRequest.accessMode = AgentTaskAccessMode::EditWithDiffApproval;
+    agentRequest.agentRequest.expectedResult = QStringLiteral("Returns the correct answer");
+    agentRequest.agentRequest.constraints = QStringLiteral("Keep the public API unchanged");
+    const AiTask agentTask = enhancer.buildTask(
+        QStringLiteral("Fix the return value"), agentRequest, PromptEnhancementMode::AgentReady);
+    QVERIFY(agentTask.userPrompt.contains(QStringLiteral("Fix Bug")));
+    QVERIFY(agentTask.userPrompt.contains(QStringLiteral("Returns the correct answer")));
+    QVERIFY(agentTask.userPrompt.contains(QStringLiteral("Keep the public API unchanged")));
+    QVERIFY(agentTask.userPrompt.contains(QStringLiteral("Rewrite only the agent's primary goal")));
+    QVERIFY(!agentTask.userPrompt.contains(QStringLiteral("PRIMARY GOAL:")));
+}
+
+void TestUiHelpers::promptEnhancerUsesConfiguredResponseLanguage() {
+    auto& config = ConfigManager::instance();
+    const AiBehaviorConfig originalBehavior = config.aiBehavior();
+    const auto restoreBehavior = qScopeGuard([&config, originalBehavior] {
+        config.setAiBehavior(originalBehavior);
+    });
+
+    AiBehaviorConfig behavior = originalBehavior;
+    behavior.responseLocale = QStringLiteral("ru");
+    config.setAiBehavior(behavior);
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    PromptEnhancer enhancer(&queue, nullptr);
+    const AiTask russianTask = enhancer.buildTask(
+        QStringLiteral("Improve validation"), PromptEnhancementRequest(), PromptEnhancementMode::Auto);
+    QVERIFY(russianTask.systemPrompt.contains(QStringLiteral("LANGUAGE REQUIREMENT:")));
+    QVERIFY(russianTask.systemPrompt.contains(QStringLiteral("Russian")));
+    QVERIFY(russianTask.systemPrompt.contains(QStringLiteral("overrides preserving the original language")));
+
+    behavior.responseLocale = QStringLiteral("default");
+    config.setAiBehavior(behavior);
+    const AiTask defaultTask = enhancer.buildTask(
+        QStringLiteral("Improve validation"), PromptEnhancementRequest(), PromptEnhancementMode::Auto);
+    QVERIFY(!defaultTask.systemPrompt.contains(QStringLiteral("LANGUAGE REQUIREMENT:")));
+    QVERIFY(defaultTask.systemPrompt.contains(QStringLiteral("Preserve the original language")));
+}
+
+void TestUiHelpers::promptEnhancementButtonsExposeExpectedModes() {
+    AiProvider provider;
+    AiTaskQueue queue(&provider);
+    PromptEnhancer enhancer(&queue, nullptr);
+
+    AgentTaskWizard wizard(QStringLiteral("Initial goal"), QStringLiteral("src/main.cpp"), {}, {});
+    wizard.setPromptEnhancer(&enhancer);
+    auto* agentButton = wizard.findChild<QToolButton*>(QStringLiteral("agentEnhanceButton"));
+    QVERIFY(agentButton && agentButton->menu());
+    QStringList agentModes;
+    for (QAction* action : agentButton->menu()->actions()) agentModes.append(action->text());
+    QVERIFY(agentModes.contains(QStringLiteral("Agent-ready (selected workflow)")));
+    QVERIFY(agentModes.contains(QStringLiteral("Add acceptance criteria")));
+
+    ProjectPromptResultDialog result(QStringLiteral("Result"), {}, QStringLiteral("task"), {}, {},
+                                     nullptr, true, &enhancer);
+    auto* followUpButton = result.findChild<QToolButton*>(QStringLiteral("followUpEnhanceButton"));
+    QVERIFY(followUpButton);
+    QVERIFY(!followUpButton->isEnabled());
+    result.finalizeResponse(QStringLiteral("Response"));
+    QVERIFY(followUpButton->isEnabled());
+    result.beginFollowUpStream(QStringLiteral("next"), QStringLiteral("Continue"), false);
+    QVERIFY(!followUpButton->isEnabled());
 }
 
 QTEST_MAIN(TestUiHelpers)

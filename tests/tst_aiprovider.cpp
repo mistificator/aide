@@ -2,7 +2,9 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QTemporaryDir>
+#include <QScopeGuard>
 #include "ai/AiProvider.h"
+#include "core/ModelPresets.h"
 #include "fakellmserver.h"
 #include "testutils.h"
 
@@ -15,9 +17,15 @@ private slots:
     void ollamaGeneratePayloadAndThinkingRemoval();
     void ollamaChatHistoryPayload();
     void forceNoThinkSystemPromptDirective();
+    void ollamaThinkingPayload_data();
+    void ollamaThinkingPayload();
+    void openAiThinkingPayload_data();
+    void openAiThinkingPayload();
     void openAiStreamingAndReasoning();
+    void reportsLiveProgressAndPromptTimings();
     void koboldNativeRequests();
     void reportsHttpAndTruncationErrors();
+    void rejectsMalformedResponsesAndHttp200Errors();
     void abortAndTimeout();
 
 private:
@@ -46,6 +54,7 @@ QJsonObject TestAiProvider::requestJson(const FakeHttpRequest& request) {
 }
 
 void TestAiProvider::initTestCase() {
+    qRegisterMetaType<QJsonObject>("QJsonObject");
     QVERIFY(m_home.isValid());
     TestUtils::setIsolatedHome(m_home.path());
     QVERIFY(ConfigManager::instance().initializeStorage());
@@ -59,10 +68,18 @@ void TestAiProvider::ollamaModelDiscoveryAndContextFallback() {
     server.enqueueJson({{QStringLiteral("models"), QJsonArray{
                                                               QJsonObject{{QStringLiteral("name"), QStringLiteral("direct")}, {QStringLiteral("context_length"), 8192}},
                                                               QJsonObject{{QStringLiteral("name"), QStringLiteral("fallback")}}}}});
-    server.enqueueJson({{QStringLiteral("model_info"), QJsonObject{{QStringLiteral("qwen.context_length"), 16384}}}});
+    server.enqueueJson({
+        {QStringLiteral("model_info"), QJsonObject{{QStringLiteral("qwen.context_length"), 16384}}},
+        {QStringLiteral("thinking"), QJsonObject{
+            {QStringLiteral("values"), QJsonArray{false, QStringLiteral("low"), QStringLiteral("medium"), QStringLiteral("xhigh")}},
+            {QStringLiteral("default"), QStringLiteral("medium")}
+        }}
+    });
     AiProvider provider;
     QSignalSpy models(&provider, &AiProvider::modelsFetched);
     QSignalSpy contexts(&provider, &AiProvider::modelContextDetected);
+    QSignalSpy thinking(&provider, &AiProvider::modelThinkingDetected);
+    QVERIFY(thinking.isValid());
     AiConnectionConfig config = configFor(server);
     config.modelName = QStringLiteral("fallback");
     const quint64 id = provider.fetchAvailableModels(config);
@@ -73,6 +90,12 @@ void TestAiProvider::ollamaModelDiscoveryAndContextFallback() {
     QCOMPARE(contexts.first().at(0).toULongLong(), id);
     QCOMPARE(contexts.first().at(1).toString(), QStringLiteral("fallback"));
     QCOMPARE(contexts.first().at(2).toInt(), 16384);
+    QTRY_VERIFY_WITH_TIMEOUT(!thinking.isEmpty(), 5000);
+    QCOMPARE(thinking.size(), 1);
+    QCOMPARE(thinking.first().at(1).toString(), QStringLiteral("fallback"));
+    const QJsonObject thinkingMetadata = thinking.first().at(2).toJsonObject();
+    QCOMPARE(ModelPresets::thinkingLevels(thinkingMetadata),
+             (QStringList{QStringLiteral("low"), QStringLiteral("medium"), QStringLiteral("xhigh")}));
     QCOMPARE(server.requestCount(QStringLiteral("/api/tags")), 1);
     QCOMPARE(server.requestCount(QStringLiteral("/api/show")), 1);
     QCOMPARE(requestJson(server.lastRequest()).value(QStringLiteral("model")).toString(), QStringLiteral("fallback"));
@@ -234,12 +257,124 @@ void TestAiProvider::forceNoThinkSystemPromptDirective() {
     cfgMgr.setAiBehavior(originalBehavior);
 }
 
+void TestAiProvider::ollamaThinkingPayload_data() {
+    QTest::addColumn<QString>("model");
+    QTest::addColumn<bool>("noThink");
+    QTest::addColumn<QString>("effort");
+    QTest::addColumn<QJsonObject>("detected");
+    QTest::addColumn<QJsonValue>("expected");
+
+    QTest::newRow("boolean no think") << "qwen3:8b" << true << "high" << QJsonObject{} << QJsonValue(false);
+    QTest::newRow("boolean enabled") << "qwen3:8b" << false << "high" << QJsonObject{} << QJsonValue(true);
+    QTest::newRow("boolean disabled by profile") << "qwen3:8b" << false << "false" << QJsonObject{} << QJsonValue(false);
+    QTest::newRow("named level") << "qwen3.8:27b" << false << "xhigh" << QJsonObject{} << QJsonValue("xhigh");
+    QTest::newRow("mixed values no think") << "qwen3.8:27b" << true << "xhigh" << QJsonObject{} << QJsonValue(false);
+    QTest::newRow("levels only no think") << "gpt-oss:20b" << true << "high" << QJsonObject{} << QJsonValue("none");
+    QTest::newRow("levels only selection") << "gpt-oss:20b" << false << "low" << QJsonObject{} << QJsonValue("low");
+    QTest::newRow("levels only disabled by profile") << "gpt-oss:20b" << false << "none" << QJsonObject{} << QJsonValue("none");
+    QTest::newRow("unsupported omitted") << "test-model" << false << "high" << QJsonObject{} << QJsonValue(QJsonValue::Undefined);
+    QTest::newRow("detected custom levels") << "test-model" << false << "xhigh"
+        << QJsonObject{{QStringLiteral("values"), QJsonArray{false, QStringLiteral("low"), QStringLiteral("xhigh")}},
+                       {QStringLiteral("default"), QStringLiteral("low")}}
+        << QJsonValue("xhigh");
+}
+
+void TestAiProvider::ollamaThinkingPayload() {
+    QFETCH(QString, model);
+    QFETCH(bool, noThink);
+    QFETCH(QString, effort);
+    QFETCH(QJsonObject, detected);
+    QFETCH(QJsonValue, expected);
+
+    auto& config = ConfigManager::instance();
+    const AiBehaviorConfig originalBehavior = config.aiBehavior();
+    const auto restoreBehavior = qScopeGuard([&config, originalBehavior] { config.setAiBehavior(originalBehavior); });
+    AiBehaviorConfig behavior = originalBehavior;
+    behavior.forceNoThinkInSystemPrompt = noThink;
+    config.setAiBehavior(behavior);
+
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    server.enqueueJson({{QStringLiteral("response"), QStringLiteral("ok")}});
+    AiProvider provider;
+    QSignalSpy finished(&provider, &AiProvider::requestFinished);
+    AiConnectionConfig requestConfig = configFor(server);
+    requestConfig.modelName = model;
+    requestConfig.reasoningEffort = effort;
+    requestConfig.thinkingCapabilities = detected;
+    provider.sendRequest(QStringLiteral("thinking"), QStringLiteral("System"), QStringLiteral("Prompt"),
+                         false, requestConfig);
+    QVERIFY(finished.wait(5000));
+
+    const QJsonObject json = requestJson(server.lastRequest());
+    QCOMPARE(json.contains(QStringLiteral("think")), !expected.isUndefined());
+    if (!expected.isUndefined()) QCOMPARE(json.value(QStringLiteral("think")), expected);
+}
+
+void TestAiProvider::openAiThinkingPayload_data() {
+    QTest::addColumn<QString>("model");
+    QTest::addColumn<bool>("noThink");
+    QTest::addColumn<QString>("effort");
+    QTest::addColumn<QString>("expectedField");
+    QTest::addColumn<QJsonValue>("expected");
+
+    QTest::newRow("boolean enabled") << "qwen3:8b" << false << "high" << "enable_thinking" << QJsonValue(true);
+    QTest::newRow("boolean no think") << "qwen3:8b" << true << "high" << "enable_thinking" << QJsonValue(false);
+    QTest::newRow("boolean disabled by profile") << "qwen3:8b" << false << "false" << "enable_thinking" << QJsonValue(false);
+    QTest::newRow("named level") << "gpt-oss:20b" << false << "high" << "reasoning_effort" << QJsonValue("high");
+    QTest::newRow("named level no think") << "gpt-oss:20b" << true << "high" << "reasoning_effort" << QJsonValue("none");
+    QTest::newRow("named level disabled by profile") << "gpt-oss:20b" << false << "none" << "reasoning_effort" << QJsonValue("none");
+    QTest::newRow("extra high") << "qwen3.8:27b" << false << "xhigh" << "reasoning_effort" << QJsonValue("xhigh");
+    QTest::newRow("unsupported omitted") << "test-model" << false << "high" << QString() << QJsonValue(QJsonValue::Undefined);
+}
+
+void TestAiProvider::openAiThinkingPayload() {
+    QFETCH(QString, model);
+    QFETCH(bool, noThink);
+    QFETCH(QString, effort);
+    QFETCH(QString, expectedField);
+    QFETCH(QJsonValue, expected);
+
+    auto& config = ConfigManager::instance();
+    const AiBehaviorConfig originalBehavior = config.aiBehavior();
+    const auto restoreBehavior = qScopeGuard([&config, originalBehavior] { config.setAiBehavior(originalBehavior); });
+    AiBehaviorConfig behavior = originalBehavior;
+    behavior.forceNoThinkInSystemPrompt = noThink;
+    config.setAiBehavior(behavior);
+
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    server.enqueueJson({{QStringLiteral("choices"), QJsonArray{
+        QJsonObject{{QStringLiteral("message"), QJsonObject{{QStringLiteral("content"), QStringLiteral("ok")}}}}
+    }}});
+    AiProvider provider;
+    QSignalSpy finished(&provider, &AiProvider::requestFinished);
+    AiConnectionConfig requestConfig = configFor(server, AiBackendType::OpenAiCompatible);
+    requestConfig.modelName = model;
+    requestConfig.reasoningEffort = effort;
+    provider.sendRequest(QStringLiteral("thinking"), QStringLiteral("System"), QStringLiteral("Prompt"),
+                         false, requestConfig);
+    QVERIFY(finished.wait(5000));
+
+    const QJsonObject json = requestJson(server.lastRequest());
+    if (expectedField.isEmpty()) {
+        QVERIFY(!json.contains(QStringLiteral("reasoning_effort")));
+        QVERIFY(!json.contains(QStringLiteral("chat_template_kwargs")));
+    } else if (expectedField == QStringLiteral("enable_thinking")) {
+        QCOMPARE(json.value(QStringLiteral("chat_template_kwargs")).toObject().value(expectedField), expected);
+        QVERIFY(!json.contains(QStringLiteral("reasoning_effort")));
+    } else {
+        QCOMPARE(json.value(expectedField), expected);
+        QVERIFY(!json.contains(QStringLiteral("chat_template_kwargs")));
+    }
+}
+
 void TestAiProvider::openAiStreamingAndReasoning() {
     FakeLlmServer server;
     QVERIFY(server.start());
     FakeHttpResponse response;
     response.contentType = "text/event-stream";
-    response.chunkIntervalMs = 5;
+    response.chunkIntervalMs = 70;
     response.chunks = {
         "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hidden\"}}]}\n\n",
         "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n",
@@ -252,6 +387,7 @@ void TestAiProvider::openAiStreamingAndReasoning() {
     AiProvider provider;
     QSignalSpy chunks(&provider, &AiProvider::streamChunkReceived);
     QSignalSpy thinking(&provider, &AiProvider::thinkingStateChanged);
+    QSignalSpy progress(&provider, &AiProvider::progressUpdated);
     QSignalSpy finished(&provider, &AiProvider::requestFinished);
     provider.sendRequest(QStringLiteral("stream"), QStringLiteral("System"), QStringLiteral("Prompt"),
                          true, configFor(server, AiBackendType::OpenAiCompatible));
@@ -259,10 +395,58 @@ void TestAiProvider::openAiStreamingAndReasoning() {
     QCOMPARE(finished.first().at(1).toString(), QStringLiteral("Final answer"));
     QVERIFY(chunks.size() >= 2);
     QVERIFY(thinking.size() >= 2);
+    bool sawThinkingSpeed = false;
+    for (const auto& sample : progress) {
+        if (sample.at(2).toInt() > 0 && sample.at(4).toDouble() > 0.0) {
+            sawThinkingSpeed = true;
+            break;
+        }
+    }
+    QVERIFY(sawThinkingSpeed);
     QCOMPARE(server.lastRequest().path, QStringLiteral("/v1/chat/completions"));
     const QJsonObject json = requestJson(server.lastRequest());
     QVERIFY(json.value(QStringLiteral("stream")).toBool());
     QCOMPARE(json.value(QStringLiteral("max_tokens")).toInt(), 321);
+}
+
+void TestAiProvider::reportsLiveProgressAndPromptTimings() {
+    FakeLlmServer server;
+    QVERIFY(server.start());
+    FakeHttpResponse response;
+    response.chunkIntervalMs = 80;
+    response.chunks = {
+        "{\"response\":\"one\"}\n",
+        "{\"response\":\" two\"}\n",
+        "{\"response\":\"\",\"done\":true,\"done_reason\":\"stop\","
+        "\"prompt_eval_count\":12,\"prompt_eval_duration\":1000000000,"
+        "\"eval_count\":2,\"eval_duration\":500000000}\n"
+    };
+    server.enqueueResponse(response);
+
+    AiProvider provider;
+    QSignalSpy progress(&provider, &AiProvider::progressUpdated);
+    QSignalSpy finished(&provider, &AiProvider::requestFinished);
+    provider.sendRequest(QStringLiteral("progress"), QStringLiteral("System"), QStringLiteral("Prompt"),
+                         true, configFor(server));
+    QVERIFY(!progress.isEmpty());
+    QCOMPARE(progress.first().at(1).toInt(), 0);
+    QCOMPARE(progress.first().at(2).toInt(), 0);
+    QVERIFY(progress.first().at(5).toInt() > 0);
+    QVERIFY(finished.wait(5000));
+    QCOMPARE(finished.first().at(1).toString(), QStringLiteral("one two"));
+
+    bool sawGenerationSpeed = false;
+    for (const auto& sample : progress) {
+        if (sample.at(1).toInt() > 0 && sample.at(4).toDouble() > 0.0) {
+            sawGenerationSpeed = true;
+            break;
+        }
+    }
+    QVERIFY(sawGenerationSpeed);
+    const auto finalSample = progress.constLast();
+    QCOMPARE(finalSample.at(5).toInt(), 12);
+    QCOMPARE(finalSample.at(6).toDouble(), 12.0);
+    QCOMPARE(finalSample.at(4).toDouble(), 4.0);
 }
 
 void TestAiProvider::koboldNativeRequests() {
@@ -357,6 +541,39 @@ void TestAiProvider::abortAndTimeout() {
         QVERIFY(timedOut.wait(7000));
         QCOMPARE(timedOut.first().at(0).toString(), QStringLiteral("timeout"));
     }
+}
+
+void TestAiProvider::rejectsMalformedResponsesAndHttp200Errors() {
+    auto checkResponse = [](const FakeHttpResponse& response, bool stream, AiBackendType backend,
+                            const QString& expectedError) {
+        FakeLlmServer server;
+        if (!server.start()) return false;
+        server.enqueueResponse(response);
+        AiProvider provider;
+        QSignalSpy errors(&provider, &AiProvider::requestError);
+        QSignalSpy finished(&provider, &AiProvider::requestFinished);
+        provider.sendRequest(QStringLiteral("protocol"), {}, QStringLiteral("Prompt"), stream,
+                             configFor(server, backend));
+        return errors.wait(5000) && errors.first().at(1).toString().contains(expectedError) && finished.isEmpty();
+    };
+
+    FakeHttpResponse malformedJson;
+    malformedJson.body = "not-json";
+    QVERIFY(checkResponse(malformedJson, false, AiBackendType::Ollama, QStringLiteral("Invalid JSON response")));
+
+    FakeHttpResponse http200Error;
+    http200Error.body = R"({"error":{"message":"model unavailable"}})";
+    QVERIFY(checkResponse(http200Error, false, AiBackendType::Ollama, QStringLiteral("model unavailable")));
+
+    FakeHttpResponse malformedNdjson;
+    malformedNdjson.body = "{\"response\":\"partial\"}\nnot-json\n";
+    QVERIFY(checkResponse(malformedNdjson, true, AiBackendType::Ollama, QStringLiteral("Invalid JSON in Ollama stream")));
+
+    FakeHttpResponse malformedSse;
+    malformedSse.contentType = "text/event-stream";
+    malformedSse.chunks = {"data: {not-json}\n\n", "data: [DONE]\n\n"};
+    QVERIFY(checkResponse(malformedSse, true, AiBackendType::OpenAiCompatible,
+                          QStringLiteral("Invalid JSON in SSE stream")));
 }
 
 QTEST_GUILESS_MAIN(TestAiProvider)

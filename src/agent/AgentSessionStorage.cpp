@@ -230,6 +230,8 @@ void AgentSession::resetIdleState() {
     m_invalidResponses = 0;
     m_loopWarnings = 0;
     m_lastHypothesisResetEventIndex = 0;
+    m_forceTargetWriteStep = false;
+    m_forceTargetWriteReason.clear();
     m_forcePatchOrFinalStep = false;
     m_forcePatchOrFinalReason.clear();
     m_forceFinalStep = false;
@@ -242,6 +244,7 @@ void AgentSession::resetIdleState() {
     m_pendingArguments = QJsonObject();
     m_pendingThought.clear();
     m_recentActions.clear();
+    m_webActionsUsed = 0;
     m_readCoverage.clear();
     m_knownFileSha256.clear();
     m_patchRecoveryRereadAllowed.clear();
@@ -557,6 +560,8 @@ bool AgentSession::loadSessionForInspection(const QString& filePath) {
     m_invalidResponses = 0;
     m_loopWarnings = 0;
     m_lastHypothesisResetEventIndex = m_events.size();
+    m_forceTargetWriteStep = false;
+    m_forceTargetWriteReason.clear();
     m_forcePatchOrFinalStep = false;
     m_forcePatchOrFinalReason.clear();
     m_forceFinalStep = false;
@@ -642,6 +647,8 @@ bool AgentSession::resumeSession(const QString& filePath) {
     m_lastVisibleReadRanges.clear();
     m_lastClippedReadLine.clear();
     m_lastHypothesisResetEventIndex = m_events.size();
+    m_forceTargetWriteStep = false;
+    m_forceTargetWriteReason.clear();
     m_forcePatchOrFinalStep = false;
     m_forcePatchOrFinalReason.clear();
     m_forceFinalStep = false;

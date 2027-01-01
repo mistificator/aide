@@ -219,11 +219,11 @@ QJsonObject ConfigManager::defaultPromptTemplates() {
         {"AgentDiagnoseProblem",
          "Diagnose the reported problem. Search for concrete evidence, identify the most likely root cause and relevant code paths, and propose a focused fix plan. Do not edit anything."},
         {"AgentFixBug",
-         "Implement the smallest justified fix. Preserve unrelated behavior, inspect exact source before every patch, and report each changed buffer. The user will build and test; do not claim validation you did not perform."},
+         "Implement the smallest justified fix. Preserve unrelated behavior, inspect exact source before every patch, and once the root cause and correction are verified use the remaining edit steps to apply the fix rather than stopping at a diagnosis. Report each changed buffer. The user will build and test; do not claim validation you did not perform."},
         {"AgentSmallFeature",
-         "Implement the requested small feature within the stated scope. Prefer existing project patterns and minimal cohesive changes. Stop and explain if the task requires a larger redesign or exceeds the file limit."},
+         "Implement the requested small feature within the stated scope. Prefer existing project patterns and minimal cohesive changes. Once the implementation path is verified, use the remaining edit steps to complete the feature rather than stopping at a plan. Stop and explain if the task requires a larger redesign or exceeds the file limit."},
         {"AgentRefactorSafely",
-         "Perform a behavior-preserving refactor within the stated scope. Avoid unrelated cleanup and public API changes unless explicitly required. Explain compatibility risks and leave build/test validation to the user."},
+         "Perform a behavior-preserving refactor within the stated scope. Once the refactor path is verified, apply it incrementally and use the remaining edit steps to complete the requested changes rather than stopping at a plan. Avoid unrelated cleanup and public API changes unless explicitly required. Explain compatibility risks and leave build/test validation to the user."},
         {"AgentDocumentation",
          "Create or improve documentation based on verified source. Use clear Markdown, correct file references, and avoid inventing behavior. In edit mode use apply_patch for existing files and create_file only when a new document is needed."},
         {"AgentDraftTests",
@@ -231,9 +231,10 @@ QJsonObject ConfigManager::defaultPromptTemplates() {
         {"AgentDocumentEdit",
          "Work on the document as prose, not source code. Preserve facts, established terminology and authorial voice. In edit mode make only focused changes to the existing document with apply_patch."},
         {"AgentSummaryCrawler",
-         "Search the project within the stated scope to gather all information relevant to the given topic. "
-         "If the target file exists, inspect it first and update it through apply_patch; if it does not exist, synthesize the complete structured overview and use create_file. "
-         "Include project-relative source references and write only that single target file."},
+         "Begin with read_summary on the root README.md and the authorized scope's README.md, then use indexed file summaries for breadth and targeted source reads for key claims and exact references. "
+         "Search the project within the stated scope to gather all information relevant to the given topic. Write synthesized findings to the target file after every five research actions instead of waiting until all exploration is finished. "
+         "If the target file exists, inspect it first and update it through apply_patch; if it does not exist, create it with the synthesized structured overview and extend it with apply_patch as needed. "
+         "Reserve the penultimate step for writing the complete result and the last step for final. Include project-relative source references and write only that single target file."},
         {"ExplainText",
          "Explain the meaning, structure, central ideas or events, and notable details of the following text clearly and concisely. "
          "Do not rewrite the source text; provide the explanation in Markdown:"},
@@ -459,7 +460,9 @@ QJsonObject ConfigManager::serializeAiConfig(const AiConnectionConfig& cfg) {
         {"projectSummaryIntervalMin", cfg.projectSummaryIntervalMin},
         {"useLocalExecutable", cfg.useLocalExecutable},
         {"localExecutablePath", cfg.localExecutablePath},
-        {"localCommandLineArgs", cfg.localCommandLineArgs}
+        {"localCommandLineArgs", cfg.localCommandLineArgs},
+        {"thinkingCapabilities", cfg.thinkingCapabilities},
+        {"reasoningEffort", cfg.reasoningEffort}
     };
 }
 
@@ -486,6 +489,9 @@ AiConnectionConfig ConfigManager::deserializeAiConfig(const QJsonObject& ai, con
     cfg.useLocalExecutable = ai["useLocalExecutable"].toBool(false);
     cfg.localExecutablePath = ai["localExecutablePath"].toString();
     cfg.localCommandLineArgs = ai["localCommandLineArgs"].toString();
+    cfg.thinkingCapabilities = ai["thinkingCapabilities"].toObject();
+    cfg.reasoningEffort = ai["reasoningEffort"].toString(QStringLiteral("high")).trimmed();
+    if (cfg.reasoningEffort.isEmpty()) cfg.reasoningEffort = QStringLiteral("high");
 
     if (cfg.profileName == "KoboldCpp (Offline)" &&
         cfg.backend == AiBackendType::KoboldCpp &&
@@ -501,6 +507,7 @@ void ConfigManager::loadConfig() {
     if (cfgFile.open(QIODevice::ReadOnly)) {
         auto obj = QJsonDocument::fromJson(cfgFile.readAll()).object();
         m_activeTheme = obj["activeTheme"].toString("dracula");
+        m_colorCodedButtons = obj["colorCodedButtons"].toBool(true);
         m_projectExplorerFilterSupported = obj["projectExplorerFilterSupported"].toBool(false);
         m_fileTypeTreeViewEnabled = obj["fileTypeTreeViewEnabled"].toBool(true);
         m_lastProjectPath = obj["lastProjectPath"].toString();
@@ -562,6 +569,7 @@ void ConfigManager::loadConfig() {
             m_aiBehavior.includeDocumentSummaryInPrompt = beh["includeDocumentSummaryInPrompt"].toBool(true);
             m_aiBehavior.includeProjectSummaryInPrompt = beh["includeProjectSummaryInPrompt"].toBool(true);
             m_aiBehavior.forceNoThinkInSystemPrompt = beh["forceNoThinkInSystemPrompt"].toBool(true);
+            m_aiBehavior.autoReviewResponses = beh["autoReviewResponses"].toBool(false);
             int projCtxVal = beh["projectCustomPromptContextMode"].toInt(
                 static_cast<int>(ProjectCustomPromptContextMode::ProjectSummaryOnly));
             m_aiBehavior.projectCustomPromptContextMode =
@@ -598,6 +606,24 @@ void ConfigManager::loadConfig() {
                 }
             }
         }
+
+        m_webSearchConfig = WebSearchConfig{};
+        const QJsonObject web = obj.value(QStringLiteral("webSearch")).toObject();
+        m_webSearchConfig.enabled = web.value(QStringLiteral("enabled")).toBool(false);
+        m_webSearchConfig.provider = web.value(QStringLiteral("provider")).toString(QStringLiteral("searxng")).trimmed().toLower();
+        if (!QStringList{QStringLiteral("searxng"), QStringLiteral("brave"), QStringLiteral("tavily")}
+                 .contains(m_webSearchConfig.provider)) {
+            m_webSearchConfig.provider = QStringLiteral("searxng");
+        }
+        m_webSearchConfig.searxngEndpoint = web.value(QStringLiteral("searxngEndpoint"))
+                                                .toString(QStringLiteral("http://127.0.0.1:8080")).trimmed();
+        m_webSearchConfig.maxResults = qBound(1, web.value(QStringLiteral("maxResults")).toInt(5), 20);
+        m_webSearchConfig.timeoutSec = qBound(5, web.value(QStringLiteral("timeoutSec")).toInt(20), 120);
+        m_webSearchConfig.maxPageChars = qBound(1000, web.value(QStringLiteral("maxPageChars")).toInt(12000), 50000);
+        m_webSearchConfig.maxRequestsPerSession = qBound(1, web.value(QStringLiteral("maxRequestsPerSession")).toInt(6), 30);
+        m_webSearchConfig.safeSearch = web.value(QStringLiteral("safeSearch")).toBool(true);
+        m_webSearchConfig.allowPageFetch = web.value(QStringLiteral("allowPageFetch")).toBool(true);
+        m_webSearchConfig.enrichProjectPrompts = web.value(QStringLiteral("enrichProjectPrompts")).toBool(false);
 
         m_promptHistory.clear();
         if (obj.contains("promptHistory") && obj["promptHistory"].isArray()) {
@@ -894,6 +920,7 @@ void ConfigManager::saveConfig() {
         {"includeDocumentSummaryInPrompt", m_aiBehavior.includeDocumentSummaryInPrompt},
         {"includeProjectSummaryInPrompt", m_aiBehavior.includeProjectSummaryInPrompt},
         {"forceNoThinkInSystemPrompt", m_aiBehavior.forceNoThinkInSystemPrompt},
+        {"autoReviewResponses", m_aiBehavior.autoReviewResponses},
         {"summaryUseSyntaxExtensions", m_aiBehavior.summaryUseSyntaxExtensions},
         {"promptHistoryLimit", m_aiBehavior.promptHistoryLimit},
         {"projectCustomPromptContextMode", static_cast<int>(m_aiBehavior.projectCustomPromptContextMode)},
@@ -949,8 +976,22 @@ void ConfigManager::saveConfig() {
         });
     }
 
+    const QJsonObject webSearchObj{
+        {QStringLiteral("enabled"), m_webSearchConfig.enabled},
+        {QStringLiteral("provider"), m_webSearchConfig.provider},
+        {QStringLiteral("searxngEndpoint"), m_webSearchConfig.searxngEndpoint},
+        {QStringLiteral("maxResults"), m_webSearchConfig.maxResults},
+        {QStringLiteral("timeoutSec"), m_webSearchConfig.timeoutSec},
+        {QStringLiteral("maxPageChars"), m_webSearchConfig.maxPageChars},
+        {QStringLiteral("maxRequestsPerSession"), m_webSearchConfig.maxRequestsPerSession},
+        {QStringLiteral("safeSearch"), m_webSearchConfig.safeSearch},
+        {QStringLiteral("allowPageFetch"), m_webSearchConfig.allowPageFetch},
+        {QStringLiteral("enrichProjectPrompts"), m_webSearchConfig.enrichProjectPrompts}
+    };
+
     QJsonObject root{
         {"activeTheme", m_activeTheme},
+        {"colorCodedButtons", m_colorCodedButtons},
         {"projectExplorerFilterSupported", m_projectExplorerFilterSupported},
         {"fileTypeTreeViewEnabled", m_fileTypeTreeViewEnabled},
         {"lastProjectPath", m_lastProjectPath},
@@ -966,7 +1007,8 @@ void ConfigManager::saveConfig() {
         {"activeAiProfile", m_aiConfig.profileName},
         {"aiProfiles", profilesArr},
         {"ai", serializeAiConfig(m_aiConfig)},
-        {"aiBehavior", behaviorObj}
+        {"aiBehavior", behaviorObj},
+        {"webSearch", webSearchObj}
     };
 
     QSaveFile f(configDirPath() + "/config.json");
@@ -1031,6 +1073,23 @@ void ConfigManager::setAiBehavior(const AiBehaviorConfig& behavior) {
     saveConfig();
     emit promptHistoryChanged();
     emit aiBehaviorChanged(m_aiBehavior);
+}
+
+void ConfigManager::setWebSearchConfig(const WebSearchConfig& config) {
+    m_webSearchConfig = config;
+    m_webSearchConfig.braveApiKey.clear();
+    m_webSearchConfig.tavilyApiKey.clear();
+    m_webSearchConfig.provider = m_webSearchConfig.provider.trimmed().toLower();
+    if (!QStringList{QStringLiteral("searxng"), QStringLiteral("brave"), QStringLiteral("tavily")}
+             .contains(m_webSearchConfig.provider)) {
+        m_webSearchConfig.provider = QStringLiteral("searxng");
+    }
+    m_webSearchConfig.maxResults = qBound(1, m_webSearchConfig.maxResults, 20);
+    m_webSearchConfig.timeoutSec = qBound(5, m_webSearchConfig.timeoutSec, 120);
+    m_webSearchConfig.maxPageChars = qBound(1000, m_webSearchConfig.maxPageChars, 50000);
+    m_webSearchConfig.maxRequestsPerSession = qBound(1, m_webSearchConfig.maxRequestsPerSession, 30);
+    saveConfig();
+    emit webSearchConfigChanged(m_webSearchConfig);
 }
 
 void ConfigManager::setProjectExplorerFilterSupported(bool filterSupportedOnly) {
@@ -1183,6 +1242,13 @@ void ConfigManager::setActiveTheme(const QString& themeName) {
     m_activeTheme = themeName;
     saveConfig();
     emit themeChanged(m_activeTheme);
+}
+
+void ConfigManager::setColorCodedButtons(bool enabled) {
+    if (m_colorCodedButtons == enabled) return;
+    m_colorCodedButtons = enabled;
+    saveConfig();
+    emit colorCodedButtonsChanged(m_colorCodedButtons);
 }
 
 void ConfigManager::setLastProjectPath(const QString& path) {

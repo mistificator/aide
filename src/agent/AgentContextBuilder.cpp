@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QJsonDocument>
 #include <QRegularExpression>
+#include <QSet>
 #include <QStringList>
 #include <algorithm>
 
@@ -124,6 +125,10 @@ QString extractReportedShaFromPatchFailure(const QString& text) {
     return match.hasMatch() ? match.captured(1).toLower() : QString();
 }
 
+bool isAlreadyAppliedPatchResult(const QString& result) {
+    return result.startsWith(QStringLiteral("PATCH ALREADY APPLIED (NO-OP):"));
+}
+
 bool isRecoverablePatchFailure(const AgentEvent& event) {
     if (event.success || event.action != QStringLiteral("apply_patch")) return false;
     if (event.result.contains(QStringLiteral("User rejected the proposed patch"), Qt::CaseInsensitive) ||
@@ -137,9 +142,45 @@ bool isRecoverablePatchFailure(const AgentEvent& event) {
     return true;
 }
 
+struct EditProgress {
+    int lastEditStep = 0;
+    int evidenceActionsSinceLastEdit = 0;
+};
+
+EditProgress computeEditProgress(const QVector<AgentEvent>& events) {
+    EditProgress progress;
+    for (const AgentEvent& event : events) {
+        if (!event.success) continue;
+        if (event.action == QStringLiteral("apply_patch") || event.action == QStringLiteral("create_file")) {
+            if (event.action == QStringLiteral("apply_patch") && isAlreadyAppliedPatchResult(event.result)) {
+                continue;
+            }
+            progress.lastEditStep = event.step;
+            progress.evidenceActionsSinceLastEdit = 0;
+        } else if (event.action == QStringLiteral("search_files") ||
+                   event.action == QStringLiteral("search_text") ||
+                   event.action == QStringLiteral("outline_file") ||
+                   event.action == QStringLiteral("read_file") ||
+                   event.action == QStringLiteral("read_summary") ||
+                   event.action == QStringLiteral("web_search") ||
+                   event.action == QStringLiteral("web_fetch")) {
+            ++progress.evidenceActionsSinceLastEdit;
+        }
+    }
+    return progress;
+}
+
 QString buildPatchRecoveryHint(const AgentContextState& state) {
     if (state.events.isEmpty()) return {};
     const AgentEvent& last = state.events.last();
+    if (last.success && last.action == QStringLiteral("apply_patch") &&
+        isAlreadyAppliedPatchResult(last.result)) {
+        const QString path = last.arguments.value(QStringLiteral("path")).toString().trimmed();
+        return QStringLiteral(
+                   "PATCH CONTINUATION: The requested change on %1 is already present in the current buffer. "
+                   "Do not retry this patch fragment. Use search_text to find remaining references or inspect the next unprocessed part of the task.")
+            .arg(path.isEmpty() ? QStringLiteral("the target file") : path);
+    }
     if (!isRecoverablePatchFailure(last)) return {};
 
     const QString rawPath = last.arguments.value(QStringLiteral("path")).toString().trimmed();
@@ -172,16 +213,10 @@ QString buildPatchRecoveryHint(const AgentContextState& state) {
     }
 
     if (consecutiveFailuresOnFile >= 2) {
-        if (last.result.contains(QStringLiteral("ACTUAL FILE TEXT"))) {
-            return QStringLiteral(
-                       "PATCH RECOVERY (attempt %1 on %2): Shrink old_text to the smallest unique 2-5 line snippet copied verbatim from ACTUAL FILE TEXT above (no 'N: ' prefixes) and keep the edit minimal. "
-                       "If ACTUAL FILE TEXT is not the location you meant to edit, use search_text or read_file once to verify the right lines before retrying.")
-                .arg(consecutiveFailuresOnFile)
-                .arg(pathLabel);
-        }
         return QStringLiteral(
-                   "PATCH RECOVERY (attempt %1 on %2): Previous patches did not match. "
-                   "Use search_text or read_file once to confirm the exact lines, then retry apply_patch with a short 2-5 line verbatim old_text (no 'N: ' prefixes).")
+                   "PATCH RECOVERY (attempt %1 on %2): Multiple variants of this patch did not match. "
+                   "Do not call apply_patch for this fragment again yet. Use read_file for the current target lines or search_text to verify remaining references; "
+                   "a later patch must use fresh current text rather than another rearrangement of the failed old_text.")
             .arg(consecutiveFailuresOnFile)
             .arg(pathLabel);
     }
@@ -189,13 +224,13 @@ QString buildPatchRecoveryHint(const AgentContextState& state) {
     if (last.result.contains(QStringLiteral("ACTUAL FILE TEXT"))) {
         return QStringLiteral(
                    "PATCH RECOVERY: The actual lines from %1 are already shown above in ACTUAL FILE TEXT (without 'N: ' prefixes). "
-                   "Do NOT call read_file for these lines; copy only the 3-6 lines you need verbatim into old_text and retry apply_patch now.")
+                   "Do NOT call read_file for these lines; copy a short unique substring or 3-6 lines into old_text, make one logical change, and retry apply_patch now.")
             .arg(pathLabel);
     }
 
     return QStringLiteral(
                "PATCH RECOVERY: Your previous apply_patch on %1 was not applied. "
-               "Check the reason above, verify the target lines if needed, and retry apply_patch with a short 3-6 line verbatim old_text that differs from new_text.")
+               "Check the reason above, verify the target location if needed, and retry apply_patch with a short unique old_text substring or 3-6 line fragment that differs from new_text and contains one logical change.")
         .arg(pathLabel);
 }
 
@@ -288,9 +323,9 @@ QStringList buildKnownFilesLines(const AgentContextState& state,
             KnownFileEntry& entry = byKey[key];
             entry.path = path;
             entry.lastStep = event.step;
-            entry.modified = true;
+            entry.modified = entry.modified || !isAlreadyAppliedPatchResult(event.result);
             if (!shaAfter.isEmpty()) entry.sha256 = shaAfter;
-            entry.readRanges.clear();
+            if (!isAlreadyAppliedPatchResult(event.result)) entry.readRanges.clear();
         }
     }
 
@@ -336,7 +371,7 @@ QStringList buildKnownFilesLines(const AgentContextState& state,
             }
             meta.append(rangeInfo);
         } else if (entry.modified) {
-            meta.append(QStringLiteral("patched_unsaved (re-read if editing again)"));
+            meta.append(QStringLiteral("patched_unsaved (post-patch buffer text supersedes earlier reads; re-read only the next target lines if needed)"));
         }
         if (entry.lastStep > 0) meta.append(QStringLiteral("step %1").arg(entry.lastStep));
         lines.append(QStringLiteral("- %1 | %2").arg(entry.path, meta.join(QStringLiteral(" | "))));
@@ -363,6 +398,45 @@ QString AgentContextBuilder::compactActionArguments(const QJsonObject& arguments
     return QString::fromUtf8(QJsonDocument(compact).toJson(QJsonDocument::Compact));
 }
 
+AgentTargetFileStatus AgentContextBuilder::targetFileStatus(const QString& targetFileRel,
+                                                              const QVector<AgentEvent>& events) {
+    AgentTargetFileStatus status;
+    const QString targetKey = normalizePathKey(targetFileRel);
+    if (targetKey.isEmpty()) return status;
+
+    for (const AgentEvent& event : events) {
+        if (!event.success) continue;
+        const QString eventPathKey = normalizePathKey(event.arguments.value(QStringLiteral("path")).toString());
+        const bool isTargetWrite = eventPathKey == targetKey &&
+                                   (event.action == QStringLiteral("create_file") ||
+                                    event.action == QStringLiteral("apply_patch"));
+        if (isTargetWrite) {
+            if (event.action == QStringLiteral("apply_patch") && isAlreadyAppliedPatchResult(event.result)) {
+                continue;
+            }
+            if (event.action == QStringLiteral("create_file") && status.createdStep == 0) {
+                status.createdStep = event.step;
+            }
+            if (status.createdStep > 0 && event.step > status.createdStep) {
+                ++status.writesAfterCreation;
+            }
+            status.lastWriteStep = event.step;
+            status.evidenceActionsSinceLastWrite = 0;
+            continue;
+        }
+        if (event.action == QStringLiteral("search_files") ||
+            event.action == QStringLiteral("search_text") ||
+            event.action == QStringLiteral("outline_file") ||
+            event.action == QStringLiteral("read_file") ||
+            event.action == QStringLiteral("read_summary") ||
+            event.action == QStringLiteral("web_search") ||
+            event.action == QStringLiteral("web_fetch")) {
+            ++status.evidenceActionsSinceLastWrite;
+        }
+    }
+    return status;
+}
+
 QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
                                               int maxDetailedEvents,
                                               int recentExcerptChars,
@@ -372,6 +446,15 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
     const int detailedCount = qBound(0, maxDetailedEvents, state.events.size());
     const int oldCount = state.events.size() - detailedCount;
     const int firstDetailed = oldCount;
+    QMap<QString, int> lastRealPatchSteps;
+    for (const AgentEvent& event : state.events) {
+        if (!event.success || event.action != QStringLiteral("apply_patch") ||
+            isAlreadyAppliedPatchResult(event.result)) {
+            continue;
+        }
+        const QString key = normalizePathKey(event.arguments.value(QStringLiteral("path")).toString());
+        if (!key.isEmpty()) lastRealPatchSteps.insert(key, event.step);
+    }
     const int oldEventLimit = qBound(160, mediumExcerptChars / 3, 1200);
 
     // Pre-compute visible read ranges for detailed events so KNOWN FILES and AgentSession stay in exact sync
@@ -417,6 +500,7 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
                 }
             }
         } else if (event.action == QStringLiteral("apply_patch")) {
+            if (isAlreadyAppliedPatchResult(event.result)) continue;
             const QString key = normalizePathKey(event.arguments.value(QStringLiteral("path")).toString());
             if (!key.isEmpty()) {
                 visibleReadRanges.remove(key);
@@ -437,6 +521,40 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
         lines.append(state.targetFileNeedsCreation
                          ? QString("Target file to create (ONLY file allowed for create_file/apply_patch; currently missing): %1").arg(state.targetFileRel)
                          : QString("Target file to patch (ONLY file allowed for apply_patch): %1").arg(state.targetFileRel));
+        const AgentTargetFileStatus targetStatus = targetFileStatus(state.targetFileRel, state.events);
+        lines.append(QString("TARGET FILE STATUS: created at step %1; last write: %2; writes after creation: %3; evidence actions since last write: %4.")
+                         .arg(targetStatus.createdStep > 0 ? QString::number(targetStatus.createdStep) : QStringLiteral("none"))
+                         .arg(targetStatus.lastWriteStep > 0 ? QString::number(targetStatus.lastWriteStep) : QStringLiteral("none"))
+                         .arg(targetStatus.writesAfterCreation)
+                         .arg(targetStatus.evidenceActionsSinceLastWrite));
+    }
+    if (state.taskType == QStringLiteral("summary") && !state.availableSummaryPages.isEmpty()) {
+        QSet<QString> readPages;
+        for (const AgentEvent& event : state.events) {
+            if (event.success && event.action == QStringLiteral("read_summary")) {
+                const QString page = normalizePathKey(event.arguments.value(QStringLiteral("path")).toString());
+                readPages.insert(page.isEmpty() ? QStringLiteral("readme.md") : page);
+            }
+        }
+        QStringList readInSession;
+        QStringList unread;
+        for (const QString& page : state.availableSummaryPages) {
+            if (readPages.contains(normalizePathKey(page))) readInSession.append(page);
+            else unread.append(page);
+        }
+        lines.append(QString("SUMMARY COVERAGE: %1 available; %2 read; %3 unread.")
+                         .arg(state.availableSummaryPages.size())
+                         .arg(readInSession.size())
+                         .arg(unread.size()));
+        if (!unread.isEmpty()) {
+            const int shown = qMin(10, unread.size());
+            QString nextPages = unread.mid(0, shown).join(QStringLiteral(", "));
+            if (unread.size() > shown) nextPages += QStringLiteral(", ...");
+            lines.append(QStringLiteral("Next unread summary pages: ") + nextPages);
+        }
+        lines.append(QStringLiteral(
+                         "SUMMARY-FIRST NAVIGATION: use read_summary on the root, scope and relevant file pages before broad source reads. "
+                         "Fresh file summaries provide breadth; use targeted source reads to verify key claims and collect exact file:line references."));
     }
     lines.append(QString("Current step: %1 of %2").arg(state.step).arg(state.maxSteps));
     lines.append(QString("Changed unsaved files: %1")
@@ -495,10 +613,22 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
     for (int i = firstDetailed; i < state.events.size(); ++i) {
         const AgentEvent& event = state.events[i];
         const int resultLimit = detailedLimits[i - firstDetailed];
+        QString eventResult = event.result;
+        if (event.action == QStringLiteral("read_file")) {
+            const QString key = normalizePathKey(event.arguments.value(QStringLiteral("path")).toString());
+            const int laterPatchStep = lastRealPatchSteps.value(key, 0);
+            if (laterPatchStep > event.step) {
+                eventResult.prepend(QStringLiteral(
+                                        "STALE BEFORE PATCH STEP %1: This read is retained only as history. "
+                                        "Use the post-patch buffer text or a newer read for %2.\n")
+                                        .arg(laterPatchStep)
+                                        .arg(event.arguments.value(QStringLiteral("path")).toString()));
+            }
+        }
         lines.append(QString("Step %1 | %2 | %3 | %4\n%5")
                          .arg(event.step)
                          .arg(event.action, event.success ? QStringLiteral("ok") : QStringLiteral("error"),
-                              compactActionArguments(event.arguments), clip(event.result, resultLimit)));
+                              compactActionArguments(event.arguments), clip(eventResult, resultLimit)));
     }
 
     const int stepsRemaining = state.maxSteps - state.step;
@@ -510,6 +640,19 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
                          .arg(state.forceFinalReason.isEmpty()
                                   ? QStringLiteral("Graceful finalization triggered.")
                                   : state.forceFinalReason));
+    } else if (state.forceTargetWriteStep) {
+        const QString writeInstruction = state.targetFileNeedsCreation
+        ? QString("Call create_file on %1 now with the complete synthesized report gathered so far").arg(state.targetFileRel)
+        : QString("Call apply_patch on %1 now using its exact sha256 from KNOWN FILES; replace the placeholder or append the complete synthesized findings with position:\"end\"")
+              .arg(state.targetFileRel);
+        lines.append(QStringLiteral(
+                         "=== NEXT ACTION ===\n"
+                         "TARGET WRITE STEP (SEARCH/READ/FINAL DISABLED): %1 %2. "
+                         "Return final only after a successful target-file write. Do not call search_files, search_text, outline_file, read_file or read_summary.")
+                         .arg(state.forceTargetWriteReason.isEmpty()
+                                  ? QStringLiteral("Research results must be written before continuing.")
+                                  : state.forceTargetWriteReason,
+                              writeInstruction));
     } else if (state.forcePatchOrFinalStep) {
         const QString patchInstruction = state.targetFileRel.isEmpty()
         ? QStringLiteral("Call apply_patch now with the minimal fix (using the exact sha256 from KNOWN FILES), or create_file if a new file is required")
@@ -542,6 +685,46 @@ QString AgentContextBuilder::buildStatePrompt(const AgentContextState& state,
         if (state.step >= state.maxSteps) {
             lines.append(QStringLiteral(
                 "FINAL STEP: return {\"action\":\"final\",\"answer\":\"...\"} now with a useful result. Summarize verified findings, unsaved edits and any remaining work. Do not call another tool."));
+        } else if (state.editMode && state.targetFileRel.isEmpty() &&
+                   (state.taskType == QStringLiteral("fix") || state.taskType == QStringLiteral("refactor") ||
+                    state.taskType == QStringLiteral("feature")) &&
+                   state.step >= 3 && (stepsRemaining <= 6 || state.step * 2 >= state.maxSteps)) {
+            const EditProgress progress = computeEditProgress(state.events);
+            if (state.changedFiles.isEmpty()) {
+                if (state.taskType == QStringLiteral("fix")) {
+                    lines.append(QStringLiteral(
+                                     "FIX DELIVERY REMINDER: %1 step(s) remain before FINAL STEP and no patches have been applied yet. "
+                                     "If exact source evidence confirms the root cause and its correction, call apply_patch now with the minimal verified fix using the current SHA-256 from KNOWN FILES. "
+                                     "If the evidence is insufficient, return final with the verified diagnosis and the precise missing evidence instead of continuing broad searches.")
+                                     .arg(stepsRemaining));
+                } else if (state.taskType == QStringLiteral("refactor")) {
+                    lines.append(QStringLiteral(
+                                     "REFACTOR DELIVERY REMINDER: %1 step(s) remain before FINAL STEP and no patches have been applied yet. "
+                                     "If the behavior-preserving change is verified, apply the next focused patch now using the current SHA-256 from KNOWN FILES and keep the refactor within the requested scope. "
+                                     "If the current evidence supports only a plan, return final with that plan and the remaining blocker instead of continuing broad exploration.")
+                                     .arg(stepsRemaining));
+                } else {
+                    lines.append(QStringLiteral(
+                                     "FEATURE DELIVERY REMINDER: %1 step(s) remain before FINAL STEP and no patches have been applied yet. "
+                                     "If the requested behavior and implementation path are verified, apply the next focused patch now using the current SHA-256 from KNOWN FILES and follow existing project patterns. "
+                                     "Complete the cohesive in-scope implementation instead of stopping at a plan; if the feature exceeds the authorized scope or file limit, return final with the concrete blocker.")
+                                     .arg(stepsRemaining));
+                }
+            } else if (progress.evidenceActionsSinceLastEdit > 0) {
+                lines.append(QStringLiteral(
+                                 "EDIT BUDGET REMINDER: %1 step(s) remain before FINAL STEP, and %2 research action(s) followed the last edit at step %3. "
+                                 "If those verified findings require another in-scope change, call apply_patch now using the exact current SHA-256 from KNOWN FILES and preserve the findings in the unsaved editor buffer. "
+                                 "If the current unsaved edits already satisfy the goal, return final with the changed files and remaining validation notes. Avoid further speculative searching.")
+                                 .arg(stepsRemaining)
+                                 .arg(progress.evidenceActionsSinceLastEdit)
+                                 .arg(progress.lastEditStep));
+            } else {
+                lines.append(QStringLiteral(
+                                 "EDIT FINALIZATION REMINDER: %1 step(s) remain before FINAL STEP; the latest edit was at step %2 and changes remain in unsaved editor buffers. "
+                                 "If the goal is complete, return final now. If a concrete verified gap remains, apply the next focused patch now rather than starting broad new exploration.")
+                                 .arg(stepsRemaining)
+                                 .arg(progress.lastEditStep));
+            }
         } else if (state.editMode && state.changedFiles.isEmpty() && state.step >= 3 &&
                    (stepsRemaining <= 6 || state.step * 2 >= state.maxSteps)) {
             if (!state.targetFileRel.isEmpty()) {

@@ -1,6 +1,7 @@
 // src/core/ProjectManager.cpp
 #include "ProjectManager.h"
 #include "AgentInstructions.h"
+#include "PathUtils.h"
 #include <QDir>
 #include <QFile>
 #include <QSaveFile>
@@ -566,10 +567,11 @@ QString ProjectManager::toRelativePath(const QString& filePathOrRel) const {
         cleanAbs.replace('\\', '/');
         QString cleanRoot = QDir::cleanPath(m_rootPath);
         cleanRoot.replace('\\', '/');
-        if (cleanAbs.compare(cleanRoot, Qt::CaseInsensitive) == 0) {
+        const Qt::CaseSensitivity pathCase = PathUtils::caseSensitivity();
+        if (cleanAbs.compare(cleanRoot, pathCase) == 0) {
             return {};
         }
-        if (cleanAbs.startsWith(cleanRoot + '/', Qt::CaseInsensitive)) {
+        if (cleanAbs.startsWith(cleanRoot + '/', pathCase)) {
             rel = cleanAbs.mid(cleanRoot.length() + 1);
         } else {
             rel = QDir(m_rootPath).relativeFilePath(cleanAbs);
@@ -601,7 +603,7 @@ QString ProjectManager::normalizeScopeRel(const QString& scopeOrPath) const {
     if (m_nodes.contains(rel)) return rel;
 
     for (auto it = m_nodes.constBegin(); it != m_nodes.constEnd(); ++it) {
-        if (it.key().compare(rel, Qt::CaseInsensitive) == 0) {
+        if (PathUtils::equal(it.key(), rel)) {
             return it.key();
         }
     }
@@ -699,7 +701,7 @@ QString ProjectManager::parentSubprojectRel(const QString& subRel) const {
     for (auto it = m_nodes.constBegin(); it != m_nodes.constEnd(); ++it) {
         const QString& candidate = it.key();
         if (candidate.isEmpty() || candidate.length() >= subRel.length()) continue;
-        if (subRel.startsWith(candidate + '/', Qt::CaseInsensitive)) {
+        if (PathUtils::startsWith(subRel, candidate + '/')) {
             if (candidate.length() > bestParent.length()) {
                 bestParent = candidate;
             }
@@ -714,8 +716,8 @@ QString ProjectManager::owningStorageNodeForRelPath(const QString& relPath) cons
     for (auto it = m_nodes.constBegin(); it != m_nodes.constEnd(); ++it) {
         const QString& nodeRel = it.key();
         if (nodeRel.isEmpty() || it.value().aideFilePath.isEmpty()) continue;
-        if (relPath.compare(nodeRel, Qt::CaseInsensitive) == 0 ||
-            relPath.startsWith(nodeRel + '/', Qt::CaseInsensitive)) {
+        if (PathUtils::equal(relPath, nodeRel)
+            || PathUtils::startsWith(relPath, nodeRel + '/')) {
             if (nodeRel.length() > bestStorageRel.length()) {
                 bestStorageRel = nodeRel;
             }
@@ -730,7 +732,7 @@ QStringList ProjectManager::directChildSubprojects(const QString& parentSubRel) 
     for (auto it = m_nodes.constBegin(); it != m_nodes.constEnd(); ++it) {
         const QString& sub = it.key();
         if (sub.isEmpty()) continue;
-        if (parentSubprojectRel(sub).compare(normParent, Qt::CaseInsensitive) == 0) {
+        if (PathUtils::equal(parentSubprojectRel(sub), normParent)) {
             out.append(sub);
         }
     }
@@ -776,8 +778,8 @@ QString ProjectManager::owningProjectRelPathForFile(const QString& filePathOrRel
         for (auto it = m_nodes.constBegin(); it != m_nodes.constEnd(); ++it) {
             const QString& sub = it.key();
             if (sub.isEmpty()) continue;
-            if (fileDirRel.compare(sub, Qt::CaseInsensitive) == 0 ||
-                fileDirRel.startsWith(sub + '/', Qt::CaseInsensitive)) {
+            if (PathUtils::equal(fileDirRel, sub)
+                || PathUtils::startsWith(fileDirRel, sub + '/')) {
                 if (sub.length() > bestSub.length()) {
                     bestSub = sub;
                 }
@@ -1154,6 +1156,10 @@ bool ProjectManager::openProjectFolder(const QString& folderPath,
 
     const QString cleanRoot = QDir::cleanPath(dir.absolutePath());
     const QString canonicalRoot = QFileInfo(cleanRoot).canonicalFilePath();
+    if (hasOpenProject() && !saveProjectFile()) {
+        if (outError) *outError = QStringLiteral("The current project could not be saved. Resolve the write error before opening another project.");
+        return false;
+    }
     const QString prevRoot = m_rootPath;
     const auto prevNodes = m_nodes;
     const auto prevFiles = m_files;
@@ -1318,7 +1324,11 @@ bool ProjectManager::openProjectFolder(const QString& folderPath,
     }
 
     reassignAllFilesToNearestOwners();
-    saveProjectFile();
+    if (!saveProjectFile()) {
+        restorePreviousProject();
+        if (outError) *outError = QStringLiteral("The project was read, but its .aide metadata could not be saved. Check file permissions and available disk space.");
+        return false;
+    }
     rebuildWatcherPaths();
     m_reconciling = false;
 
@@ -1482,10 +1492,10 @@ void ProjectManager::reconcileProjectStructure(const ProgressCallback& progressC
     }
 }
 
-void ProjectManager::closeProject() {
-    if (!hasOpenProject()) return;
+bool ProjectManager::closeProject() {
+    if (!hasOpenProject()) return true;
     m_watchDebounceTimer.stop();
-    saveProjectFile();
+    if (!saveProjectFile()) return false;
     const QStringList watchedDirs = m_fsWatcher->directories();
     if (!watchedDirs.isEmpty()) m_fsWatcher->removePaths(watchedDirs);
     const QStringList watchedFiles = m_fsWatcher->files();
@@ -1498,6 +1508,7 @@ void ProjectManager::closeProject() {
     emit projectClosed();
     emit subprojectsChanged();
     emit projectContextChanged();
+    return true;
 }
 
 bool ProjectManager::createSubproject(const QString& dirPath) {

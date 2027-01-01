@@ -14,6 +14,7 @@
 
 class ProjectManager;
 class WorkspaceTools;
+class WebSearchTool;
 struct WorkspaceToolResult;
 
 struct AgentSessionSummary {
@@ -51,7 +52,8 @@ public:
     AgentSession(ProjectManager* projectManager,
                  AiTaskQueue* taskQueue,
                  WorkspaceTools* tools,
-                 QObject* parent = nullptr);
+                 QObject* parent = nullptr,
+                 WebSearchTool* webTools = nullptr);
 
     void start(const AgentTaskRequest& request, const QString& skillsContext = {});
     bool resumeLatest();
@@ -94,6 +96,8 @@ signals:
 
 private slots:
     void onTaskStarted(const AiTask& task);
+    void onAutoReviewStarted(const AiTask& task);
+    void onAutoReviewFailed(const AiTask& task, const QString& errorText);
     void onTaskCompleted(const AiTask& task, const QString& resultText);
     void onTaskFailed(const AiTask& task, const QString& errorText);
     void onTaskCancelled(const AiTask& task);
@@ -127,6 +131,8 @@ private:
     bool targetFileNeedsCreation() const;
     QString buildSystemPrompt(const QString& skillsContext) const;
     QString buildWorkspaceFilesSection() const;
+    QStringList buildAvailableSummaryPages() const;
+    QString targetWriteBlockReason() const;
     QString progressReport(const QString& reason) const;
     QString inferPatchPath(const QJsonObject& arguments) const;
     bool tryCorrectPatchSha256(QJsonObject* arguments, QString* outPath = nullptr) const;
@@ -155,10 +161,14 @@ private:
     ProjectManager* m_projectManager = nullptr;
     AiTaskQueue* m_taskQueue = nullptr;
     WorkspaceTools* m_tools = nullptr;
+    WebSearchTool* m_webTools = nullptr;
+    int m_webActionsUsed = 0;
     bool m_running = false;
     int m_invalidResponses = 0;
     int m_loopWarnings = 0;
     int m_lastHypothesisResetEventIndex = 0;
+    bool m_forceTargetWriteStep = false;
+    QString m_forceTargetWriteReason;
     bool m_forcePatchOrFinalStep = false;
     QString m_forcePatchOrFinalReason;
     bool m_forceFinalStep = false;
@@ -174,6 +184,8 @@ private:
     QMap<QString, FileReadCoverage> m_readCoverage;
     QMap<QString, QString> m_knownFileSha256;
     QSet<QString> m_patchRecoveryRereadAllowed;
+    QMap<QString, int> m_patchFailureCounts;
+    QSet<QString> m_patchRetryBlocked;
     QMap<QString, QVector<AgentLineRange>> m_lastVisibleReadRanges;
     QMap<QString, int> m_lastClippedReadLine;
 

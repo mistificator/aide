@@ -7,7 +7,7 @@
 #include <QTimer>
 #include "../core/ConfigManager.h"
 
-class QTextEdit;
+class QTextBrowser;
 class QPlainTextEdit;
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -15,6 +15,8 @@ class QLabel;
 class QPushButton;
 class QStackedWidget;
 class LexicalHighlighter;
+class PromptEnhancer;
+class QToolButton;
 
 struct ExtractedCodeSnippet {
     int index = 0;
@@ -46,7 +48,8 @@ public:
                                        const QString& systemPrompt,
                                        const QString& initialUserPrompt,
                                        QWidget* parent = nullptr,
-                                       bool allowFollowUp = true);
+                                       bool allowFollowUp = true,
+                                       PromptEnhancer* promptEnhancer = nullptr);
 
     // Конструктор для встроенного просмотра .md-документа прямо во вкладке редактора (без отдельного окна)
     explicit ProjectPromptResultDialog(const QString& projectRootPath,
@@ -62,12 +65,14 @@ public:
     QString markdownText() const { return m_markdownText; }
 
     void setDocumentContent(const QString& markdownText, const QString& projectRootPath);
+    void setWebSourcesMarkdown(const QString& markdownText);
     void setDisplaySubMode(MarkdownDisplaySubMode subMode);
     MarkdownDisplaySubMode displaySubMode() const { return m_subMode; }
 
     void beginFollowUpStream(const QString& newTaskId, const QString& displayFollowUp, bool seamlessAppend);
     void appendStreamChunk(const QString& chunk);
-    void finalizeResponse(const QString& fullMarkdownText);
+    void showAutoReviewProgress();
+    void finalizeResponse(const QString& fullMarkdownText, bool autoReviewed = false);
     void markFailedOrCancelled(const QString& message);
 
 signals:
@@ -81,6 +86,7 @@ signals:
     void openContentInEditorRequested(const QString& suggestedPath, const QString& code, const QString& langId);
     void replaceFileInEditorRequested(const QString& existingFilePath, const QString& newCode, const QString& langId);
     void fileSavedToDisk(const QString& filePath);
+    void filesAboutToBeSaved(const QStringList& filePaths, bool* proceed);
 
 private slots:
     void onStreamRenderTick();
@@ -100,6 +106,9 @@ private slots:
     void onDiffSnippetWithProjectFile();
     void onSaveAllDetectedFiles();
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
 private:
     void buildUi(const QString& promptTitle);
     void refreshProjectFilesIndex();
@@ -107,6 +116,8 @@ private:
     void renderMarkdownView(bool scrollToBottom = false);
     void parseCodeSnippetsFromMarkdown();
     void updateAgentFollowUpButtonState();
+    void setStatusText(const QString& text);
+    void updateStatusElision();
 
     static QVector<ExtractedCodeSnippet> extractSnippets(const QString& markdown);
     static QString detectFilePathFromLine(const QString& line);
@@ -125,6 +136,7 @@ private:
     QVector<AiChatMessage> m_conversationHistory;
 
     QString m_markdownText;
+    QString m_webSourcesMarkdown;
     bool m_allowFollowUp = true;
     bool m_agentFollowUpEnabled = false;
     bool m_isStreaming = true;
@@ -135,6 +147,7 @@ private:
 
     QWidget* m_topBarWidget = nullptr;
     QLabel* m_statusLabel = nullptr;
+    QString m_statusText;
     QPushButton* m_cancelBtn = nullptr;
     QPushButton* m_continueGenBtn = nullptr;
     QPushButton* m_newAgentTaskBtn = nullptr;
@@ -146,13 +159,15 @@ private:
     QPushButton* m_openMdInTabBtn = nullptr;
 
     QStackedWidget* m_leftStack = nullptr;
-    QTextEdit* m_renderedView = nullptr;
+    QTextBrowser* m_renderedView = nullptr;
     QPlainTextEdit* m_rawView = nullptr;
     QWidget* m_rightPane = nullptr;
 
     QWidget* m_followUpBox = nullptr;
     QPlainTextEdit* m_followUpEdit = nullptr;
     QPushButton* m_sendFollowUpBtn = nullptr;
+    QToolButton* m_enhanceFollowUpBtn = nullptr;
+    PromptEnhancer* m_promptEnhancer = nullptr;
 
     QTreeWidget* m_snippetTree = nullptr;
     QLabel* m_snippetHeaderLabel = nullptr;

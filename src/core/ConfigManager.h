@@ -57,6 +57,8 @@ struct AiConnectionConfig {
     bool useLocalExecutable = false;
     QString localExecutablePath;
     QString localCommandLineArgs;
+    QJsonObject thinkingCapabilities;
+    QString reasoningEffort = QStringLiteral("high");
 
     QString llmIdentifier() const {
         QString providerPrefix = (backend == AiBackendType::Ollama) ? "ollama"
@@ -67,6 +69,21 @@ struct AiConnectionConfig {
     }
 };
 
+struct WebSearchConfig {
+    bool enabled = false;
+    QString provider = QStringLiteral("searxng");
+    QString searxngEndpoint = QStringLiteral("http://127.0.0.1:8080");
+    QString braveApiKey;
+    QString tavilyApiKey;
+    int maxResults = 5;
+    int timeoutSec = 20;
+    int maxPageChars = 12000;
+    int maxRequestsPerSession = 6;
+    bool safeSearch = true;
+    bool allowPageFetch = true;
+    bool enrichProjectPrompts = false;
+};
+
 struct AiBehaviorConfig {
     QString responseLocale = "default";
     AgentExecutionMode agentExecutionMode = AgentExecutionMode::ConfirmEachChange;
@@ -74,6 +91,7 @@ struct AiBehaviorConfig {
     bool includeDocumentSummaryInPrompt = true;
     bool includeProjectSummaryInPrompt = true;
     bool forceNoThinkInSystemPrompt = true;
+    bool autoReviewResponses = false;
     bool summaryUseSyntaxExtensions = true;
     int promptHistoryLimit = 50;
     ProjectCustomPromptContextMode projectCustomPromptContextMode =
@@ -166,6 +184,9 @@ public:
     void setAiBehavior(const AiBehaviorConfig& behavior);
     static AiBehaviorConfig defaultAiBehavior();
 
+    WebSearchConfig webSearchConfig() const { return m_webSearchConfig; }
+    void setWebSearchConfig(const WebSearchConfig& config);
+
     QString promptLanguageInstruction() const;
 
     // Шаблоны промптов
@@ -213,6 +234,8 @@ public:
     // Темы, пути и геометрия окна
     QString activeTheme() const { return m_activeTheme; }
     void setActiveTheme(const QString& themeName);
+    bool colorCodedButtons() const { return m_colorCodedButtons; }
+    void setColorCodedButtons(bool enabled);
 
     QString lastProjectPath() const { return m_lastProjectPath; }
     void setLastProjectPath(const QString& path);
@@ -257,9 +280,11 @@ public:
 signals:
     void aiConfigChanged(const AiConnectionConfig& newConfig);
     void aiBehaviorChanged(const AiBehaviorConfig& newBehavior);
+    void webSearchConfigChanged(const WebSearchConfig& newConfig);
     void promptsChanged();
     void promptHistoryChanged();
     void themeChanged(const QString& themeName);
+    void colorCodedButtonsChanged(bool enabled);
     void fileTypesChanged();
     void recentProjectsChanged();
     void projectExplorerFilterChanged(bool filterOnlySupported);
@@ -276,9 +301,11 @@ private:
     AiConnectionConfig m_aiConfig;
     QVector<AiConnectionConfig> m_aiProfiles;
     AiBehaviorConfig m_aiBehavior;
+    WebSearchConfig m_webSearchConfig;
     QVector<PromptHistoryItem> m_promptHistory;
 
     QString m_activeTheme = "dracula";
+    bool m_colorCodedButtons = true;
     QString m_lastProjectPath;
     QString m_lastDialogDir;
     QStringList m_recentProjects;

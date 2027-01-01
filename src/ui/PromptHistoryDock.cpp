@@ -1,6 +1,7 @@
 // src/ui/PromptHistoryDock.cpp
 #include "PromptHistoryDock.h"
 #include "SkillSelectionComboBox.h"
+#include "../syntax/ColorScheme.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QFormLayout>
@@ -76,7 +77,7 @@ PromptHistoryDock::PromptHistoryDock(QWidget* parent)
     m_searchEdit->setPlaceholderText("Search prompts or skills in history...");
     m_searchEdit->setClearButtonEnabled(true);
     m_countLabel = new QLabel("0 / 50", container);
-    m_countLabel->setStyleSheet("color: #888899; font-size: 11px; font-weight: bold;");
+    m_countLabel->setStyleSheet("color: palette(placeholder-text); font-size: 11px; font-weight: bold;");
     searchRow->addWidget(m_searchEdit, 1);
     searchRow->addWidget(m_countLabel);
     mainLay->addLayout(searchRow);
@@ -86,22 +87,16 @@ PromptHistoryDock::PromptHistoryDock(QWidget* parent)
     useBtnRow->setSpacing(4);
     m_useBtn = new QPushButton("Doc Prompt...", container);
     m_useBtn->setToolTip("Open Document Custom Prompt dialog with this prompt and any saved skills (Agent Advanced fields are ignored)");
-    m_useBtn->setStyleSheet("QPushButton { background-color: #bd93f9; color: #191a24; font-weight: bold; border-radius: 3px; padding: 3px 6px; }"
-                            "QPushButton:hover { background-color: #caa6ff; }"
-                            "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_useBtn, SemanticColor::Accent, 3, 6);
 
     m_useProjectBtn = new QPushButton("Project...", container);
     m_useProjectBtn->setToolTip("Open Custom Prompt for Project dialog with this prompt and any saved skills (Agent Advanced fields are ignored)");
-    m_useProjectBtn->setStyleSheet("QPushButton { background-color: #8be9fd; color: #191a24; font-weight: bold; border-radius: 3px; padding: 3px 6px; }"
-                                   "QPushButton:hover { background-color: #a4f0ff; }"
-                                   "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_useProjectBtn, SemanticColor::Info, 3, 6);
 
     m_useAgentBtn = new QPushButton("Agent...", container);
     m_useAgentBtn->setObjectName(QStringLiteral("useAgentPromptButton"));
     m_useAgentBtn->setToolTip("Open AI Agent Task Wizard with this prompt, saved skills, and Agent Advanced details");
-    m_useAgentBtn->setStyleSheet("QPushButton { background-color: #50fa7b; color: #191a24; font-weight: bold; border-radius: 3px; padding: 3px 6px; }"
-                                 "QPushButton:hover { background-color: #69ff94; }"
-                                 "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_useAgentBtn, SemanticColor::Success, 3, 6);
 
     useBtnRow->addWidget(m_useBtn, 1);
     useBtnRow->addWidget(m_useProjectBtn);
@@ -184,8 +179,8 @@ PromptHistoryDock::PromptHistoryDock(QWidget* parent)
     m_missingSkillsWarningLabel->setObjectName(QStringLiteral("historyMissingSkillsWarningLabel"));
     m_missingSkillsWarningLabel->setWordWrap(true);
     m_missingSkillsWarningLabel->setStyleSheet(
-        QStringLiteral("QLabel { color: #ffb86c; background-color: rgba(255, 184, 108, 28); "
-                       "border: 1px solid #ffb86c; border-radius: 4px; padding: 3px 6px; font-size: 11px; }"));
+        QStringLiteral("QLabel { color: palette(link-visited); background-color: palette(alternate-base); "
+                       "border: 1px solid palette(link-visited); border-radius: 4px; padding: 3px 6px; font-size: 11px; }"));
     m_dropMissingSkillsBtn = new QPushButton(QStringLiteral("Drop"), m_missingSkillsContainer);
     m_dropMissingSkillsBtn->setObjectName(QStringLiteral("historyDropMissingSkillsButton"));
     m_dropMissingSkillsBtn->setToolTip(QStringLiteral("Remove missing skill names from the edited prompt entry"));
@@ -412,8 +407,8 @@ void PromptHistoryDock::refreshList() {
 
         if (entry.pinned) {
             // Подсветка приколотых промптов в начале списка
-            item->setForeground(QColor("#f1fa8c"));
-            item->setBackground(QColor(189, 147, 249, 45));
+            item->setForeground(ColorScheme::semanticColor(SemanticColor::Warning));
+            item->setBackground(palette().alternateBase());
             QFont f = item->font();
             f.setBold(true);
             item->setFont(f);

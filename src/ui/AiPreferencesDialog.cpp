@@ -1,7 +1,11 @@
 // src/ui/AiPreferencesDialog.cpp
 #include "AiPreferencesDialog.h"
+#include "WebSearchSettingsWidget.h"
+#include "../web/WebSearchManager.h"
 #include "../ai/AiProvider.h"
 #include "../core/ModelPresets.h"
+#include "../syntax/ColorScheme.h"
+#include <QJsonArray>
 #include <QTabWidget>
 #include <QFormLayout>
 #include <QVBoxLayout>
@@ -860,7 +864,7 @@ void LocalLlmProcessManager::syncWithProfile(const AiConnectionConfig& cfg, bool
 // AiPreferencesDialog
 // ============================================================================
 
-AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
+AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent, WebSearchManager* webSearchManager)
     : QDialog(parent), m_provider(provider) {
     setWindowTitle("AI Preferences");
     resize(680, 790);
@@ -936,23 +940,14 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
 
     auto* procCtrlRow = new QHBoxLayout();
     m_startLocalExecBtn = new QPushButton("Start", m_localExecGroup);
-    m_startLocalExecBtn->setStyleSheet(
-        "QPushButton { background-color: #50fa7b; color: #191a24; font-weight: bold; border-radius: 4px; padding: 4px 12px; }"
-        "QPushButton:hover { background-color: #69ff94; }"
-        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_startLocalExecBtn, SemanticColor::Success, 4, 12);
 
     m_stopLocalExecBtn = new QPushButton("Stop", m_localExecGroup);
-    m_stopLocalExecBtn->setStyleSheet(
-        "QPushButton { background-color: #ff5555; color: #ffffff; font-weight: bold; border-radius: 4px; padding: 4px 12px; }"
-        "QPushButton:hover { background-color: #ff6e6e; }"
-        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_stopLocalExecBtn, SemanticColor::Error, 4, 12);
 
     m_restartLocalExecBtn = new QPushButton("Restart", m_localExecGroup);
     m_restartLocalExecBtn->setToolTip("Restart local executable (use when command-line parameters or executable path changed)");
-    m_restartLocalExecBtn->setStyleSheet(
-        "QPushButton { background-color: #ffb86c; color: #191a24; font-weight: bold; border-radius: 4px; padding: 4px 12px; }"
-        "QPushButton:hover { background-color: #ffc98a; }"
-        "QPushButton:disabled { background-color: #44475a; color: #888899; }");
+    ColorScheme::applyActionButtonStyle(m_restartLocalExecBtn, SemanticColor::Warning, 4, 12);
 
     m_localExecStatusLabel = new QLabel("Status: Not running", m_localExecGroup);
     m_localExecStatusLabel->setWordWrap(true);
@@ -970,8 +965,8 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     m_localExecProgressBar->setRange(0, 0);
     m_localExecProgressBar->setTextVisible(false);
     m_localExecProgressBar->setStyleSheet(
-        "QProgressBar { border: 1px solid #44475a; border-radius: 4px; background: #191a22; }"
-        "QProgressBar::chunk { background-color: #bd93f9; border-radius: 3px; }");
+        "QProgressBar { border: 1px solid palette(mid); border-radius: 4px; background: palette(base); }"
+        "QProgressBar::chunk { background-color: palette(highlight); border-radius: 3px; }");
     m_localExecProgressBar->hide();
     localExecLay->addWidget(m_localExecProgressBar);
 
@@ -1004,6 +999,10 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
         "Apply conservative generation, context and output defaults. Fetch models afterwards to replace the context fallback when the provider exposes metadata.");
     presetRow->addWidget(m_modelPresetCombo, 1);
     presetRow->addWidget(m_applyModelPresetBtn);
+
+    m_reasoningEffortCombo = new QComboBox(connPage);
+    m_reasoningEffortCombo->setObjectName(QStringLiteral("reasoningEffortCombo"));
+    m_reasoningEffortLabel = new QLabel(QStringLiteral("Thinking:"), connPage);
 
     m_statusLabel = new QLabel(connPage);
     m_statusLabel->setWordWrap(true);
@@ -1053,6 +1052,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     form->addRow("API Key:", m_apiKeyEdit);
     form->addRow("Model Name:", modelRow);
     form->addRow("Model Preset:", presetRow);
+    form->addRow(m_reasoningEffortLabel, m_reasoningEffortCombo);
     form->addRow("", m_statusLabel);
     form->addRow("Temperature:", m_tempSpin);
     form->addRow("Top-P:", m_topPSpin);
@@ -1182,16 +1182,24 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     m_useProjSummaryCheck = new QCheckBox("Include Project Architecture Summary in system prompt", promptGroup);
     m_useProjSummaryCheck->setChecked(behCfg.includeProjectSummaryInPrompt);
     m_forceNoThinkCheck = new QCheckBox(
-        "Force '/no_think' directive in system prompt (disable model reasoning)",
+        "Disable model reasoning (No Think)",
         promptGroup);
     m_forceNoThinkCheck->setObjectName(QStringLiteral("forceNoThinkCheckBox"));
     m_forceNoThinkCheck->setToolTip(
-        "Appends '/no_think' to the system prompt of all AI requests to suppress lengthy reasoning blocks "
-        "on thinking-capable models (e.g. Qwen3). Enabled by default.");
+        "Overrides Reasoning Effort for all AI requests: sends false for boolean thinking controls or 'none' for named effort levels. "
+        "Also appends '/no_think' to the system prompt for models that use this directive. Enabled by default.");
     m_forceNoThinkCheck->setChecked(behCfg.forceNoThinkInSystemPrompt);
+    m_autoReviewCheck = new QCheckBox("Auto-review responses before showing or applying them", promptGroup);
+    m_autoReviewCheck->setObjectName(QStringLiteral("autoReviewCheckBox"));
+    m_autoReviewCheck->setToolTip(
+        "Buffers each direct user response or agent JSON action, then sends it back to the same model with the original request for one review pass. "
+        "The draft is hidden until review completes; agent actions are reviewed before parsing or executing tools. "
+        "Continuations and background summaries are excluded. If review fails or returns an empty response, the original response is used.");
+    m_autoReviewCheck->setChecked(behCfg.autoReviewResponses);
     promptLay->addWidget(m_useDocSummaryCheck);
     promptLay->addWidget(m_useProjSummaryCheck);
     promptLay->addWidget(m_forceNoThinkCheck);
+    promptLay->addWidget(m_autoReviewCheck);
     behLay->addWidget(promptGroup);
 
     auto* projPromptCtxGroup = new QGroupBox("Custom Prompt for Project — Context Source", behPage);
@@ -1281,7 +1289,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     promptsGroupLay->addLayout(actionRow);
 
     m_promptHintLabel = new QLabel(promptsGroup);
-    m_promptHintLabel->setStyleSheet("color: #888899; font-size: 11px;");
+    m_promptHintLabel->setStyleSheet("color: palette(placeholder-text); font-size: 11px;");
     m_promptHintLabel->setWordWrap(true);
     promptsGroupLay->addWidget(m_promptHintLabel);
 
@@ -1311,6 +1319,10 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
 
     promptsLay->addWidget(promptsGroup, 1);
     tabs->addTab(promptsPage, "Prompts");
+
+    m_webSearchSettings = new WebSearchSettingsWidget(webSearchManager, tabs);
+    m_webSearchSettings->setConfig(webSearchManager ? webSearchManager->config() : cfgMgr.webSearchConfig());
+    tabs->addTab(m_webSearchSettings, "Web Search");
 
     mainLay->addWidget(tabs, 1);
 
@@ -1347,6 +1359,11 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
     connect(m_fetchBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onFetchModelsClicked);
     connect(m_applyModelPresetBtn, &QPushButton::clicked, this, &AiPreferencesDialog::onApplyModelPresetClicked);
     connect(m_modelCombo, &QComboBox::currentTextChanged, this, &AiPreferencesDialog::onModelNameChanged);
+    connect(m_forceNoThinkCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        m_reasoningEffortCombo->setEnabled(
+            !checked && m_reasoningEffortCombo->count() > 1 &&
+            m_reasoningEffortCombo->currentData().toString() != QStringLiteral("default"));
+    });
     connect(m_ctxWindowSpin, &QSpinBox::valueChanged, this, [this](int) {
         if (m_updatingProfileUi) return;
         m_contextWindowSource = QStringLiteral("manual");
@@ -1410,19 +1427,19 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
             if (localAlive) {
                 if (m_autoFetchRetriesLeft > 0) {
                     --m_autoFetchRetriesLeft;
-                    m_statusLabel->setStyleSheet("color: #f1fa8c;");
+                    m_statusLabel->setStyleSheet("color: palette(link-visited);");
                     m_statusLabel->setText(
                         QString("Local process is running — waiting for HTTP port to become ready (retries left: %1)...")
                             .arg(m_autoFetchRetriesLeft));
                     m_autoFetchRetryTimer.start(2000);
                     return;
                 }
-                m_statusLabel->setStyleSheet("color: #f1fa8c;");
+                m_statusLabel->setStyleSheet("color: palette(link-visited);");
                 m_statusLabel->setText("Local process is running, but HTTP port did not respond yet. Click 'Test / Fetch Models' to retry.");
                 return;
             }
             m_autoFetchRetriesLeft = 0;
-            m_statusLabel->setStyleSheet("color: #ff5555;");
+            m_statusLabel->setStyleSheet("color: palette(bright-text);");
             m_statusLabel->setText("No models returned or connection failed.");
             return;
         }
@@ -1444,6 +1461,10 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
             const ModelPreset preset = ModelPresets::forModel(selectedModel);
             const int presetIndex = m_modelPresetCombo->findData(preset.id);
             if (presetIndex >= 0) m_modelPresetCombo->setCurrentIndex(presetIndex);
+            updateReasoningEffortOptions(
+                selectedModel,
+                prevModel == selectedModel ? m_thinkingCapabilities : QJsonObject{},
+                m_reasoningEffortCombo->currentData().toString());
             if (m_contextWindowSource != QStringLiteral("manual")) {
                 m_ctxWindowSpin->setValue(preset.contextWindow);
                 m_contextWindowSource = QStringLiteral("name");
@@ -1454,7 +1475,7 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
         m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(resultConfig()));
         saveUiIntoCurrentProfile();
 
-        m_statusLabel->setStyleSheet("color: #50fa7b;");
+        m_statusLabel->setStyleSheet("color: palette(link);");
         m_statusLabel->setText(QString("Connected! Found %1 model(s). Active model: %2")
                                    .arg(models.size())
                                    .arg(selectedModel.isEmpty() ? QStringLiteral("(none)") : selectedModel));
@@ -1473,10 +1494,18 @@ AiPreferencesDialog::AiPreferencesDialog(AiProvider* provider, QWidget* parent)
                 const AiConnectionConfig cfg = resultConfig();
                 m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
                 saveUiIntoCurrentProfile();
-                m_statusLabel->setStyleSheet("color: #50fa7b;");
+                m_statusLabel->setStyleSheet("color: palette(link);");
                 m_statusLabel->setText(QStringLiteral("Connected! Model: %1 | Context window detected via API: %2 tokens.")
                                            .arg(modelName)
                                            .arg(m_ctxWindowSpin->value()));
+            });
+
+    connect(m_provider, &AiProvider::modelThinkingDetected, this,
+            [this](quint64 requestId, const QString& modelName, const QJsonObject& thinking) {
+                if (requestId != m_modelsRequestId || modelName != m_modelCombo->currentText().trimmed()) return;
+                updateReasoningEffortOptions(
+                    modelName, thinking, m_reasoningEffortCombo->currentData().toString());
+                saveUiIntoCurrentProfile();
             });
 
     updateLocalExecProcessUi();
@@ -1493,7 +1522,7 @@ void AiPreferencesDialog::triggerFetchModels(bool allowLocalRetries) {
     const AiConnectionConfig cfg = resultConfig();
     if (cfg.endpointUrl.trimmed().isEmpty()) {
         m_fetchBtn->setEnabled(true);
-        m_statusLabel->setStyleSheet("color: #ff5555;");
+        m_statusLabel->setStyleSheet("color: palette(bright-text);");
         m_statusLabel->setText("Endpoint URL is empty.");
         return;
     }
@@ -1509,7 +1538,7 @@ void AiPreferencesDialog::triggerFetchModels(bool allowLocalRetries) {
     }
 
     m_fetchBtn->setEnabled(false);
-    m_statusLabel->setStyleSheet("color: #f1fa8c;");
+    m_statusLabel->setStyleSheet("color: palette(link-visited);");
     m_statusLabel->setText(localAlive ? "Connecting to local LLM endpoint..." : "Connecting to endpoint...");
     m_modelsRequestId = m_provider->fetchAvailableModels(cfg);
 }
@@ -1527,6 +1556,7 @@ void AiPreferencesDialog::loadProfileIntoUi(const AiConnectionConfig& cfg) {
     const ModelPreset detectedPreset = ModelPresets::forModel(cfg.modelName);
     const int presetIndex = m_modelPresetCombo->findData(detectedPreset.id);
     if (presetIndex >= 0) m_modelPresetCombo->setCurrentIndex(presetIndex);
+    updateReasoningEffortOptions(cfg.modelName, cfg.thinkingCapabilities, cfg.reasoningEffort);
     m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
     m_tempSpin->setValue(cfg.temperature);
     m_topPSpin->setValue(cfg.topP);
@@ -1545,6 +1575,62 @@ void AiPreferencesDialog::loadProfileIntoUi(const AiConnectionConfig& cfg) {
     m_statusLabel->clear();
     m_updatingProfileUi = false;
     updateLocalExecProcessUi();
+}
+
+void AiPreferencesDialog::updateReasoningEffortOptions(const QString& modelName,
+                                                       const QJsonObject& thinkingCapabilities,
+                                                       const QString& selectedEffort) {
+    m_thinkingCapabilities = ModelPresets::thinkingCapabilities(modelName, thinkingCapabilities);
+    const QString normalized = ModelPresets::normalizeReasoningEffort(
+        m_thinkingCapabilities, selectedEffort);
+    const QStringList levels = ModelPresets::thinkingLevels(m_thinkingCapabilities);
+
+    m_reasoningEffortCombo->clear();
+    for (const QString& level : levels) {
+        QString label = level;
+        label[0] = label[0].toUpper();
+        if (level == QStringLiteral("xhigh")) label = QStringLiteral("Extra High (xhigh)");
+        if (level == QStringLiteral("none")) label = QStringLiteral("None (no thinking)");
+        m_reasoningEffortCombo->addItem(label, level);
+    }
+
+    bool supportsEnabled = false;
+    bool supportsDisabled = false;
+    for (const auto& value : m_thinkingCapabilities.value(QStringLiteral("values")).toArray()) {
+        if (!value.isBool()) continue;
+        supportsEnabled = supportsEnabled || value.toBool();
+        supportsDisabled = supportsDisabled || !value.toBool();
+    }
+
+    if (!levels.isEmpty()) {
+        if (m_reasoningEffortCombo->findData(QStringLiteral("none")) < 0) {
+            m_reasoningEffortCombo->addItem(QStringLiteral("None (no thinking)"), QStringLiteral("none"));
+        }
+        m_reasoningEffortLabel->setText(QStringLiteral("Reasoning Effort:"));
+        m_reasoningEffortCombo->setToolTip(
+            QStringLiteral("Select the reasoning level saved for this model profile. None sends false when the model accepts boolean thinking, otherwise 'none'. "
+                           "The global No Think option overrides this selection for every request."));
+    } else if (supportsEnabled || supportsDisabled) {
+        if (supportsEnabled) m_reasoningEffortCombo->addItem(QStringLiteral("Enabled"), QStringLiteral("true"));
+        if (supportsDisabled) m_reasoningEffortCombo->addItem(QStringLiteral("Disabled (no thinking)"), QStringLiteral("false"));
+        m_reasoningEffortLabel->setText(QStringLiteral("Thinking:"));
+        m_reasoningEffortCombo->setToolTip(
+            QStringLiteral("This model has a boolean thinking control: Enabled sends true and Disabled sends false. "
+                           "Named effort levels are unavailable for this model. The global No Think option forces false."));
+    } else {
+        m_reasoningEffortLabel->setText(QStringLiteral("Thinking:"));
+        m_reasoningEffortCombo->setToolTip(
+            QStringLiteral("No thinking capabilities are known for this model. Fetch models to refresh Ollama metadata or select a model preset."));
+    }
+
+    if (m_reasoningEffortCombo->count() == 0) {
+        m_reasoningEffortCombo->addItem(QStringLiteral("Model Default"), QStringLiteral("default"));
+    }
+    const int selectedIndex = m_reasoningEffortCombo->findData(normalized);
+    m_reasoningEffortCombo->setCurrentIndex(qMax(0, selectedIndex));
+    m_reasoningEffortCombo->setEnabled(
+        m_reasoningEffortCombo->count() > 1 && normalized != QStringLiteral("default") &&
+        (!m_forceNoThinkCheck || !m_forceNoThinkCheck->isChecked()));
 }
 
 void AiPreferencesDialog::saveUiIntoCurrentProfile() {
@@ -1567,6 +1653,8 @@ void AiPreferencesDialog::saveUiIntoCurrentProfile() {
     dst.useLocalExecutable = m_useLocalExecCheck->isChecked();
     dst.localExecutablePath = m_localExecPathEdit->text().trimmed();
     dst.localCommandLineArgs = m_localExecArgsEdit->text().trimmed();
+    dst.thinkingCapabilities = m_thinkingCapabilities;
+    dst.reasoningEffort = m_reasoningEffortCombo->currentData().toString();
 }
 
 void AiPreferencesDialog::onUseLocalExecToggled(bool checked) {
@@ -1678,7 +1766,7 @@ void AiPreferencesDialog::onStartLocalExecClicked() {
     m_autoFetchRetryTimer.stop();
     m_autoFetchRetriesLeft = 60;
     m_waitingForLocalStartFetch = true;
-    m_statusLabel->setStyleSheet("color: #f1fa8c;");
+    m_statusLabel->setStyleSheet("color: palette(link-visited);");
     m_statusLabel->setText("Starting local LLM process — will automatically fetch models once port opens...");
     procMgr.startProcess(execPath, cliArgs);
 }
@@ -1703,7 +1791,7 @@ void AiPreferencesDialog::onRestartLocalExecClicked() {
     m_autoFetchRetryTimer.stop();
     m_autoFetchRetriesLeft = 60;
     m_waitingForLocalStartFetch = true;
-    m_statusLabel->setStyleSheet("color: #f1fa8c;");
+    m_statusLabel->setStyleSheet("color: palette(link-visited);");
     m_statusLabel->setText("Restarting local LLM process — will automatically fetch models once port opens...");
     LocalLlmProcessManager::instance().restartProcess(execPath, cliArgs);
 }
@@ -1722,7 +1810,7 @@ void AiPreferencesDialog::onLocalProcessStateChanged() {
         m_waitingForLocalStartFetch = false;
         if (running) {
             m_autoFetchRetriesLeft = 60;
-            m_statusLabel->setStyleSheet("color: #f1fa8c;");
+            m_statusLabel->setStyleSheet("color: palette(link-visited);");
             m_statusLabel->setText("Local process started — waiting for HTTP port to fetch models...");
             m_autoFetchRetryTimer.start(700);
         } else {
@@ -1745,7 +1833,7 @@ void AiPreferencesDialog::updateLocalExecProcessUi() {
         m_startLocalExecBtn->setEnabled(false);
         m_stopLocalExecBtn->setEnabled(false);
         m_restartLocalExecBtn->setEnabled(false);
-        m_localExecStatusLabel->setStyleSheet("color: #bd93f9; font-weight: bold;");
+        m_localExecStatusLabel->setStyleSheet("color: palette(link); font-weight: bold;");
 
         if (tState == LocalLlmProcessManager::TransitionState::Starting) {
             m_localExecStatusLabel->setText("Starting local LLM executable...");
@@ -1777,7 +1865,7 @@ void AiPreferencesDialog::updateLocalExecProcessUi() {
 
     if (otherManagedRunning) {
         m_restartLocalExecBtn->setText("Restart (Switch Executable)");
-        m_localExecStatusLabel->setStyleSheet("color: #ffb86c; font-weight: bold;");
+        m_localExecStatusLabel->setStyleSheet("color: palette(link-visited); font-weight: bold;");
         m_localExecStatusLabel->setText(
             QString("Another local LLM process is running (PID: %1): %2\n"
                     "Click 'Stop' to stop it or 'Restart' to switch to the selected executable.")
@@ -1786,31 +1874,31 @@ void AiPreferencesDialog::updateLocalExecProcessUi() {
     } else if (running) {
         if (configChanged) {
             m_restartLocalExecBtn->setText("Restart (Apply Changes)");
-            m_localExecStatusLabel->setStyleSheet("color: #ffb86c; font-weight: bold;");
+            m_localExecStatusLabel->setStyleSheet("color: palette(link-visited); font-weight: bold;");
             m_localExecStatusLabel->setText(
                 QString("Running (PID: %1) — Executable or CLI args modified. Click 'Restart' to apply.")
                     .arg(pid));
         } else if (isExternal) {
             m_restartLocalExecBtn->setText("Restart");
-            m_localExecStatusLabel->setStyleSheet("color: #8be9fd; font-weight: bold;");
+            m_localExecStatusLabel->setStyleSheet("color: palette(link); font-weight: bold;");
             m_localExecStatusLabel->setText(
                 QString("Already running in OS (PID: %1). Click 'Restart' to relaunch with current CLI args.")
                     .arg(pid));
         } else {
             m_restartLocalExecBtn->setText("Restart");
-            m_localExecStatusLabel->setStyleSheet("color: #50fa7b; font-weight: bold;");
+            m_localExecStatusLabel->setStyleSheet("color: palette(link); font-weight: bold;");
             m_localExecStatusLabel->setText(QString("Running (PID: %1)").arg(pid));
         }
     } else {
         m_restartLocalExecBtn->setText("Restart");
         if (execPath.isEmpty()) {
-            m_localExecStatusLabel->setStyleSheet("color: #888899;");
+            m_localExecStatusLabel->setStyleSheet("color: palette(placeholder-text);");
             m_localExecStatusLabel->setText("Status: Stopped (select an executable file)");
         } else if (!execExists) {
-            m_localExecStatusLabel->setStyleSheet("color: #ff5555; font-weight: bold;");
+            m_localExecStatusLabel->setStyleSheet("color: palette(bright-text); font-weight: bold;");
             m_localExecStatusLabel->setText("Status: Executable file not found on disk");
         } else {
-            m_localExecStatusLabel->setStyleSheet("color: #888899;");
+            m_localExecStatusLabel->setStyleSheet("color: palette(placeholder-text);");
             m_localExecStatusLabel->setText("Status: Stopped (Ready to start)");
         }
     }
@@ -1933,7 +2021,9 @@ void AiPreferencesDialog::onFetchModelsClicked() {
 }
 
 void AiPreferencesDialog::onApplyModelPresetClicked() {
-    const ModelPreset preset = ModelPresets::byId(m_modelPresetCombo->currentData().toString());
+    ModelPreset preset = ModelPresets::byId(m_modelPresetCombo->currentData().toString());
+    const ModelPreset modelSpecificPreset = ModelPresets::forModel(m_modelCombo->currentText());
+    if (modelSpecificPreset.id == preset.id) preset = modelSpecificPreset;
     AiConnectionConfig cfg = resultConfig();
     ModelPresets::apply(cfg, preset);
     m_updatingProfileUi = true;
@@ -1943,16 +2033,18 @@ void AiPreferencesDialog::onApplyModelPresetClicked() {
     m_maxAgentTokensSpin->setValue(cfg.maxOutputAgentTokens);
     m_maxSummaryTokensSpin->setValue(cfg.maxOutputSummaryTokens);
     m_ctxWindowSpin->setValue(cfg.contextWindow);
+    updateReasoningEffortOptions(m_modelCombo->currentText(), m_thinkingCapabilities, cfg.reasoningEffort);
     m_updatingProfileUi = false;
     m_contextWindowSource = cfg.contextWindowSource;
     m_contextSourceLabel->setText(ModelPresets::contextSourceLabel(cfg));
-    m_statusLabel->setStyleSheet("color: #8be9fd;");
+    m_statusLabel->setStyleSheet("color: palette(link);");
     m_statusLabel->setText(QStringLiteral("Applied %1. Use Test / Fetch Models to query context metadata.")
                                .arg(preset.displayName));
 }
 
 void AiPreferencesDialog::onModelNameChanged(const QString& modelName) {
     if (m_updatingProfileUi || modelName.trimmed().isEmpty()) return;
+    m_thinkingCapabilities = {};
     const ModelPreset preset = ModelPresets::forModel(modelName);
     const int index = m_modelPresetCombo->findData(preset.id);
     if (index >= 0) m_modelPresetCombo->setCurrentIndex(index);
@@ -2010,8 +2102,14 @@ AiConnectionConfig AiPreferencesDialog::resultConfig() const {
         m_summaryIntervalSpin->value(),
         m_useLocalExecCheck->isChecked(),
         m_localExecPathEdit->text().trimmed(),
-        m_localExecArgsEdit->text().trimmed()
+        m_localExecArgsEdit->text().trimmed(),
+        m_thinkingCapabilities,
+        m_reasoningEffortCombo->currentData().toString()
     };
+}
+
+WebSearchConfig AiPreferencesDialog::resultWebSearchConfig() const {
+    return m_webSearchSettings ? m_webSearchSettings->config() : WebSearchConfig{};
 }
 
 AiBehaviorConfig AiPreferencesDialog::resultBehavior() const {
@@ -2026,6 +2124,7 @@ AiBehaviorConfig AiPreferencesDialog::resultBehavior() const {
     b.includeDocumentSummaryInPrompt = m_useDocSummaryCheck->isChecked();
     b.includeProjectSummaryInPrompt = m_useProjSummaryCheck->isChecked();
     b.forceNoThinkInSystemPrompt = !m_forceNoThinkCheck || m_forceNoThinkCheck->isChecked();
+    b.autoReviewResponses = m_autoReviewCheck && m_autoReviewCheck->isChecked();
     b.summaryUseSyntaxExtensions = m_useSyntaxExtensionsCheck->isChecked();
     b.summaryAllowedFilenames = splitCommaSeparated(m_allowedFilenamesEdit->text());
     for (QString ext : splitCommaSeparated(m_allowedExtensionsEdit->toPlainText())) {

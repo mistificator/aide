@@ -29,6 +29,9 @@ int main(int argc, char *argv[]) {
     QObject::connect(&cfg, &ConfigManager::themeChanged, &app, [](const QString& themeName) {
         ColorScheme::applyApplicationTheme(themeName);
     });
+    QObject::connect(&cfg, &ConfigManager::colorCodedButtonsChanged, &app, []() {
+        ColorScheme::refreshActionButtons();
+    });
 
     MainWindow win;
     win.show();

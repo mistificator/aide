@@ -18,9 +18,11 @@ private slots:
     void actionMetadataAndSignals();
     void customPromptDialogSelectsSkillsWarnsMissingAndSavesHistory();
     void utf8LoadSaveAsAndRename();
+    void encodingPreservationAndBinaryRejection();
     void unsavedReplacementAndSyntax();
     void busyStateAndConversationContinuation();
     void streamingFencesContinuationAndRollback();
+    void stableAiRangesAndIncrementalStreaming();
 
 private:
     QTemporaryDir m_home;
@@ -250,6 +252,90 @@ void TestCodeEditor::streamingFencesContinuationAndRollback() {
     editor.cancelAndRollbackAiEdit();
     QCOMPARE(editor.toPlainText(), QStringLiteral("stable original text"));
     QVERIFY(!editor.isAiBusy());
+}
+
+void TestCodeEditor::encodingPreservationAndBinaryRejection() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    CodeEditor editor;
+
+    const QString utf16LePath = temp.filePath("utf16le.txt");
+    const QString utf16Text = QStringLiteral("Привет, 世界\r\nsecond line\r\n");
+    QStringEncoder utf16LeEncoder(QStringConverter::Utf16LE);
+    QByteArray utf16Le = QByteArray::fromHex("fffe") + utf16LeEncoder.encode(utf16Text);
+    QVERIFY(TestUtils::writeFile(utf16LePath, utf16Le));
+    QVERIFY(editor.loadFile(utf16LePath));
+    QCOMPARE(editor.toPlainText(), QStringLiteral("Привет, 世界\nsecond line\n"));
+    editor.replaceContentUnsaved(QStringLiteral("Обновлено\n"));
+    QVERIFY(editor.saveFile());
+    QCOMPARE(TestUtils::readFile(utf16LePath),
+             QByteArray::fromHex("fffe") + utf16LeEncoder.encode(QStringLiteral("Обновлено\r\n")));
+
+    const QString utf16BePath = temp.filePath("utf16be.txt");
+    QStringEncoder utf16BeEncoder(QStringConverter::Utf16BE);
+    QVERIFY(TestUtils::writeFile(utf16BePath,
+                                 QByteArray::fromHex("feff") + utf16BeEncoder.encode(QStringLiteral("Alpha\nBeta\n"))));
+    QVERIFY(editor.loadFile(utf16BePath));
+    editor.replaceContentUnsaved(QStringLiteral("Gamma\n"));
+    QVERIFY(editor.saveFile());
+    QCOMPARE(TestUtils::readFile(utf16BePath),
+             QByteArray::fromHex("feff") + utf16BeEncoder.encode(QStringLiteral("Gamma\n")));
+
+    const QString utf8BomPath = temp.filePath("utf8bom.txt");
+    QVERIFY(TestUtils::writeFile(utf8BomPath, QByteArray::fromHex("efbbbf") + QByteArray("one\r\ntwo\r\n")));
+    QVERIFY(editor.loadFile(utf8BomPath));
+    editor.replaceContentUnsaved(QStringLiteral("three\nfour\n"));
+    QVERIFY(editor.saveFile());
+    QCOMPARE(TestUtils::readFile(utf8BomPath), QByteArray::fromHex("efbbbf") + QByteArray("three\r\nfour\r\n"));
+
+    const QString latin1Path = temp.filePath("latin1.txt");
+    QVERIFY(TestUtils::writeFile(latin1Path, QByteArray("caf\xe9\n")));
+    QVERIFY(editor.loadFile(latin1Path));
+    QCOMPARE(editor.toPlainText(), QString::fromLatin1("caf\xe9\n"));
+    editor.replaceContentUnsaved(QString::fromLatin1("ol\xe9\n"));
+    QVERIFY(editor.saveFile());
+    QCOMPARE(TestUtils::readFile(latin1Path), QByteArray("ol\xe9\n"));
+
+    QVERIFY(!editor.hasExternalModifications());
+    QVERIFY(TestUtils::writeFile(latin1Path, QByteArray("external")));
+    QVERIFY(editor.hasExternalModifications());
+
+    const QString binaryPath = temp.filePath("binary.dat");
+    QVERIFY(TestUtils::writeFile(binaryPath, QByteArray("text\0binary", 11)));
+    QVERIFY(!editor.loadFile(binaryPath));
+    QVERIFY(editor.lastError().contains(QStringLiteral("binary")));
+
+    const QString invalidUnicodePath = temp.filePath("invalid.txt");
+    QVERIFY(TestUtils::writeFile(invalidUnicodePath, QByteArray::fromHex("efbbbfff")));
+    QVERIFY(!editor.loadFile(invalidUnicodePath));
+    QVERIFY(editor.lastError().contains(QStringLiteral("invalid text")));
+}
+
+void TestCodeEditor::stableAiRangesAndIncrementalStreaming() {
+    CodeEditor editor;
+    editor.setPlainText(QStringLiteral("alpha beta gamma"));
+    QTextCursor selection = editor.textCursor();
+    selection.setPosition(6);
+    selection.setPosition(10, QTextCursor::KeepAnchor);
+    editor.setTextCursor(selection);
+    const int revision = editor.document()->revision();
+
+    QTextCursor currentSelection(editor.document());
+    currentSelection.setPosition(0);
+    currentSelection.setPosition(5, QTextCursor::KeepAnchor);
+    editor.setTextCursor(currentSelection);
+    QVERIFY(editor.beginAiStreamEdit(6, 10, revision));
+    editor.setAiBusy(true);
+    editor.appendAiStreamChunk(QStringLiteral("first "));
+    editor.appendAiStreamChunk(QStringLiteral("replacement"));
+    editor.finishAiStreamEdit(QStringLiteral("first replacement"));
+    QCOMPARE(editor.toPlainText(), QStringLiteral("alpha first replacement gamma"));
+    QVERIFY(editor.toPlainText().count(QStringLiteral("replacement")) == 1);
+
+    editor.setPlainText(QStringLiteral("current"));
+    QVERIFY(!editor.beginAiStreamEdit(0, 4, revision));
+    QVERIFY(editor.lastError().contains(QStringLiteral("document changed")));
+    QCOMPARE(editor.toPlainText(), QStringLiteral("current"));
 }
 
 QTEST_MAIN(TestCodeEditor)

@@ -1,6 +1,7 @@
 // src/ui/AiTaskQueueDock.cpp
 #include "AiTaskQueueDock.h"
 #include "../ai/AiTaskQueue.h"
+#include "../syntax/ColorScheme.h"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QTableWidget>
@@ -12,6 +13,16 @@
 
 namespace {
 constexpr int kMaxDisplayedQueuedRows = 250;
+
+QString taskStatusText(const AiTask& task) {
+    if (task.isPromptEvaluating) {
+        return task.isReviewing ? QStringLiteral("Review Prompt Eval...") : QStringLiteral("Prompt Eval...");
+    }
+    if (task.isThinking) {
+        return task.isReviewing ? QStringLiteral("Review Thinking...") : QStringLiteral("Thinking...");
+    }
+    return task.isReviewing ? QStringLiteral("Reviewing...") : QStringLiteral("Running...");
+}
 } // namespace
 
 AiTaskQueueDock::AiTaskQueueDock(AiTaskQueue* taskQueue, QWidget* parent)
@@ -25,7 +36,7 @@ AiTaskQueueDock::AiTaskQueueDock(AiTaskQueue* taskQueue, QWidget* parent)
     m_summaryLabel->setStyleSheet("font-weight: bold;");
 
     m_timeStatsLabel = new QLabel("Total Elapsed: 0.0s", container);
-    m_timeStatsLabel->setStyleSheet("color: #8be9fd; font-weight: bold; margin-left: 8px;");
+    m_timeStatsLabel->setStyleSheet("color: palette(link); font-weight: bold; margin-left: 8px;");
 
     m_overallProgressBar = new QProgressBar(container);
     m_overallProgressBar->setMinimumWidth(180);
@@ -36,8 +47,8 @@ AiTaskQueueDock::AiTaskQueueDock(AiTaskQueue* taskQueue, QWidget* parent)
     m_overallProgressBar->setTextVisible(true);
     m_overallProgressBar->setFormat("Batch: %p%");
     m_overallProgressBar->setStyleSheet(
-        "QProgressBar { border: 1px solid #44475a; border-radius: 4px; background: #191a22; text-align: center; color: #f8f8f2; font-size: 11px; }"
-        "QProgressBar::chunk { background-color: #bd93f9; border-radius: 3px; }");
+        "QProgressBar { border: 1px solid palette(mid); border-radius: 4px; background: palette(base); text-align: center; color: palette(text); font-size: 11px; }"
+        "QProgressBar::chunk { background-color: palette(highlight); border-radius: 3px; }");
 
     m_cancelSelectedBtn = new QPushButton("Cancel Selected", container);
     m_cancelBgBtn = new QPushButton("Cancel All Background", container);
@@ -136,6 +147,7 @@ QString AiTaskQueueDock::targetTypeToString(const AiTask& task) {
     case TaskTargetType::ModifyEditorCode:    return "Code Edit (User)";
     case TaskTargetType::ExplainToDialog:     return "Explain Code (User)";
     case TaskTargetType::ProjectCustomPrompt: return "Project Prompt (User)";
+    case TaskTargetType::PromptEnhancement:   return "Prompt Enhance (User)";
     case TaskTargetType::AgentStep:           return "Agent Step (Agent)";
     case TaskTargetType::FileSummary:         return task.priority == TaskPriority::Low_BackgroundSummary
                                                        ? "File Summary (Bg)" : "File Summary (User)";
@@ -148,17 +160,33 @@ QString AiTaskQueueDock::targetTypeToString(const AiTask& task) {
 void AiTaskQueueDock::updateActiveRowWidgets(const AiTask& cur) {
     if (m_table->rowCount() == 0) return;
     if (auto* statusItem = m_table->item(0, 0)) {
-        statusItem->setText(cur.isThinking ? "Thinking" : "Running...");
-        statusItem->setForeground(cur.isThinking ? QColor("#8be9fd") : QColor("#50fa7b"));
+        statusItem->setText(taskStatusText(cur));
+        statusItem->setForeground(cur.isThinking || cur.isReviewing ? ColorScheme::semanticColor(SemanticColor::Info) : ColorScheme::semanticColor(SemanticColor::Success));
     }
     if (auto* elapsedItem = m_table->item(0, 2)) {
         elapsedItem->setText(formatDurationMs(cur.elapsedMs));
     }
     if (m_activeTaskProgressBar) {
-        int totalTok = cur.generatedTokens + cur.thinkingTokens;
-        if (totalTok == 0) {
-            m_activeTaskProgressBar->setRange(0, 0);
-            m_activeTaskProgressBar->setFormat("Prompt Eval...");
+        const int totalTok = cur.generatedTokens + cur.thinkingTokens;
+        if (cur.isPromptEvaluating) {
+            m_activeTaskProgressBar->setRange(0, 1);
+            m_activeTaskProgressBar->setValue(0);
+            const QString stage = cur.isReviewing ? QStringLiteral("Review prompt") : QStringLiteral("Prompt eval");
+            if (cur.promptTokensPerSec > 0.1) {
+                m_activeTaskProgressBar->setFormat(QString("%1: %2 tok (%3 tok/s)")
+                                                       .arg(stage)
+                                                       .arg(cur.promptTokens)
+                                                       .arg(cur.promptTokensPerSec, 0, 'f', 1));
+            } else {
+                m_activeTaskProgressBar->setFormat(QString("%1: ~%2 tok | %3")
+                                                       .arg(stage)
+                                                       .arg(cur.promptTokens)
+                                                       .arg(formatDurationMs(cur.elapsedMs)));
+            }
+        } else if (totalTok == 0) {
+            m_activeTaskProgressBar->setRange(0, 1);
+            m_activeTaskProgressBar->setValue(0);
+            m_activeTaskProgressBar->setFormat(cur.isReviewing ? QStringLiteral("Reviewing...") : QStringLiteral("Running..."));
         } else {
             int targetMax = qMax(cur.expectedTokens, totalTok + 32);
             if (cur.maxOutputTokens > 0) targetMax = qMin(targetMax, cur.maxOutputTokens);
@@ -167,11 +195,14 @@ void AiTaskQueueDock::updateActiveRowWidgets(const AiTask& cur) {
             m_activeTaskProgressBar->setRange(0, targetMax);
             m_activeTaskProgressBar->setValue(totalTok);
 
-            QString speedStr = cur.tokensPerSec > 0.1
-                                   ? QString(" (%1 tok/s)").arg(cur.tokensPerSec, 0, 'f', 1)
-                                   : QString();
+            const QString speedStr = cur.tokensPerSec > 0.1
+                                         ? QString(" (%1 tok/s)").arg(cur.tokensPerSec, 0, 'f', 1)
+                                         : QString();
             if (cur.isThinking) {
-                m_activeTaskProgressBar->setFormat(QString("Think: %1 tok%2").arg(cur.thinkingTokens).arg(speedStr));
+                const QString stage = cur.isReviewing ? QStringLiteral("Review think") : QStringLiteral("Think");
+                m_activeTaskProgressBar->setFormat(QString("%1: %2 tok%3").arg(stage).arg(cur.thinkingTokens).arg(speedStr));
+            } else if (cur.isReviewing) {
+                m_activeTaskProgressBar->setFormat(QString("Review: %1 tok%2").arg(cur.generatedTokens).arg(speedStr));
             } else {
                 m_activeTaskProgressBar->setFormat(QString("%1 tok%2").arg(cur.generatedTokens).arg(speedStr));
             }
@@ -228,15 +259,15 @@ void AiTaskQueueDock::appendTaskRow(const AiTask& task, const QString& statusTex
     auto* statusItem = new QTableWidgetItem(statusText);
     statusItem->setData(Qt::UserRole, task.taskId);
     if (isRunning) {
-        statusItem->setForeground(task.isThinking ? QColor("#8be9fd") : QColor("#50fa7b"));
+        statusItem->setForeground(task.isThinking ? ColorScheme::semanticColor(SemanticColor::Info) : ColorScheme::semanticColor(SemanticColor::Success));
         QFont f = statusItem->font();
         f.setBold(true);
         statusItem->setFont(f);
     } else {
         statusItem->setForeground(task.priority == TaskPriority::Low_BackgroundSummary
-                                      ? QColor("#ffb86c")
-                                      : (task.priority == TaskPriority::Medium_AgentStep ? QColor("#8be9fd")
-                                                                                         : QColor("#bd93f9")));
+                                      ? ColorScheme::semanticColor(SemanticColor::Warning)
+                                      : (task.priority == TaskPriority::Medium_AgentStep ? ColorScheme::semanticColor(SemanticColor::Info)
+                                                                                         : ColorScheme::semanticColor(SemanticColor::Accent)));
     }
 
     auto* elapsedItem = new QTableWidgetItem(isRunning ? formatDurationMs(task.elapsedMs) : "-");
@@ -254,22 +285,23 @@ void AiTaskQueueDock::appendTaskRow(const AiTask& task, const QString& statusTex
 
     if (isRunning) {
         m_activeTaskProgressBar = new QProgressBar(m_table);
+        m_activeTaskProgressBar->setObjectName(QStringLiteral("activeTaskProgressBar"));
         m_activeTaskProgressBar->setTextVisible(true);
         m_activeTaskProgressBar->setStyleSheet(
-            "QProgressBar { border: 1px solid #44475a; border-radius: 3px; background: #191a22; text-align: center; color: #f8f8f2; font-size: 11px; margin: 2px; }"
-            "QProgressBar::chunk { background-color: #50fa7b; border-radius: 2px; }");
+            "QProgressBar { border: 1px solid palette(mid); border-radius: 3px; background: palette(base); text-align: center; color: palette(text); font-size: 11px; margin: 2px; }"
+            "QProgressBar::chunk { background-color: palette(highlight); border-radius: 2px; }");
         m_table->setCellWidget(row, 1, m_activeTaskProgressBar);
         updateActiveRowWidgets(task);
     } else {
         auto* waitItem = new QTableWidgetItem("Waiting...");
-        waitItem->setForeground(QColor("#888899"));
+        waitItem->setForeground(ColorScheme::semanticColor(SemanticColor::Muted));
         m_table->setItem(row, 1, waitItem);
     }
 
     // Легковесная ячейка отмены вместо создания тысяч QPushButton с индивидуальным QSS
     auto* cancelItem = new QTableWidgetItem("✕ Cancel");
     cancelItem->setTextAlignment(Qt::AlignCenter);
-    cancelItem->setForeground(QColor("#ff5555"));
+    cancelItem->setForeground(ColorScheme::semanticColor(SemanticColor::Error));
     QFont cf = cancelItem->font();
     cf.setBold(true);
     cancelItem->setFont(cf);
@@ -283,7 +315,7 @@ void AiTaskQueueDock::appendOverflowRow(int hiddenTasksCount) {
     auto* infoItem = new QTableWidgetItem(
         QString("... +%1 more queued tasks (use 'Cancel All Background' or 'Cancel All' above)")
             .arg(hiddenTasksCount));
-    infoItem->setForeground(QColor("#888899"));
+    infoItem->setForeground(ColorScheme::semanticColor(SemanticColor::Muted));
     QFont f = infoItem->font();
     f.setItalic(true);
     infoItem->setFont(f);
@@ -303,7 +335,7 @@ void AiTaskQueueDock::refreshQueueView() {
 
     if (running) {
         const AiTask cur = m_taskQueue->currentTask();
-        appendTaskRow(cur, cur.isThinking ? "Thinking" : "Running...", true);
+        appendTaskRow(cur, taskStatusText(cur), true);
         if (!m_liveTickTimer.isActive()) m_liveTickTimer.start();
     } else {
         m_liveTickTimer.stop();
@@ -348,7 +380,7 @@ void AiTaskQueueDock::refreshQueueView() {
         m_summaryLabel->setStyleSheet("font-weight: bold;");
         m_summaryLabel->setText("Idle (0 tasks in queue)");
     } else if (!m_taskQueue->isLlmConnected() && !running) {
-        m_summaryLabel->setStyleSheet("font-weight: bold; color: #ffb86c;");
+        m_summaryLabel->setStyleSheet("font-weight: bold; color: palette(link-visited);");
         m_summaryLabel->setText(QString("Paused — Waiting for LLM Connection (User: %1 | Agent: %2 | Bg: %3)")
                                     .arg(userTotal)
                                     .arg(agentTotal)

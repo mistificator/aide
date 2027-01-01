@@ -20,6 +20,7 @@ enum class TaskTargetType {
     ModifyEditorCode,
     ExplainToDialog,
     ProjectCustomPrompt,
+    PromptEnhancement,
     AgentStep,
     FileSummary,
     ProjectSummary
@@ -30,6 +31,9 @@ struct AiTask {
     TaskPriority priority = TaskPriority::High_UserAction;
     TaskTargetType targetType = TaskTargetType::ModifyEditorCode;
     QPointer<CodeEditor> targetEditor;
+    int editorSelectionStart = -1;
+    int editorSelectionEnd = -1;
+    int editorDocumentRevision = -1;
     QString filePath;
     QString fileSha256;
     QString llmModel;
@@ -51,11 +55,16 @@ struct AiTask {
 
     // Метрики выполнения в реальном времени
     bool isThinking = false;
+    bool isReviewing = false;
+    bool isPromptEvaluating = false;
+    bool wasAutoReviewed = false;
     int generatedTokens = 0;
     int thinkingTokens = 0;
     int expectedTokens = 512;
+    int promptTokens = 0;
     qint64 elapsedMs = 0;
     double tokensPerSec = 0.0;
+    double promptTokensPerSec = 0.0;
 };
 
 class AiTaskQueue : public QObject {
@@ -68,6 +77,7 @@ public:
     void setBackgroundTasksPaused(bool paused);
 
     QString enqueueTask(const AiTask& inputTask);
+    QString enqueueTaskNext(const AiTask& inputTask);
     void enqueueTasksBatch(const QVector<AiTask>& inputTasks);
 
     void cancelTaskForEditor(CodeEditor* editor);
@@ -94,6 +104,8 @@ signals:
     void taskStreamChunk(const AiTask& task, const QString& chunk);
     void taskProgressChanged(const AiTask& task);
     void taskCompleted(const AiTask& task, const QString& resultText);
+    void autoReviewStarted(const AiTask& task);
+    void autoReviewFailed(const AiTask& task, const QString& errorText);
     void taskFailed(const AiTask& task, const QString& errorText);
     void taskCancelled(const AiTask& task);
     void queueStatusChanged(int highCount, int lowCount, bool busy);
@@ -102,7 +114,8 @@ signals:
 private slots:
     void processNext();
     void onProviderChunk(const QString& taskId, const QString& chunk);
-    void onProviderProgress(const QString& taskId, int outputChunks, int thinkingChunks, qint64 elapsedMs, double tokPerSec);
+    void onProviderProgress(const QString& taskId, int outputChunks, int thinkingChunks, qint64 elapsedMs,
+                            double tokPerSec, int promptTokens, double promptTokensPerSec);
     void onProviderThinkingState(const QString& taskId, bool isThinking);
     void onProviderTimedOut(const QString& taskId);
     void onProviderFinished(const QString& taskId, const QString& fullText,
@@ -111,11 +124,23 @@ private slots:
 
 private:
     static int estimateExpectedTokens(const AiTask& task);
+    QString enqueueTaskInternal(const AiTask& inputTask, bool placeNext);
     void prepareTaskDefaults(AiTask& task) const;
     void insertForegroundTask(const AiTask& task);
     void startBatchTimerIfNeeded();
     void finalizeBatchTimerIfIdle();
     void emitStatus();
+    bool shouldAutoReview(const AiTask& task) const;
+    void startAutoReview();
+    void finishWithOriginalAfterReviewError(const QString& error);
+    void finishCurrentTask(const QString& fullText, bool responseTruncated, const QString& finishReason,
+                           bool autoReviewed = false);
+
+    enum class ReviewStage {
+        Disabled,
+        InitialResponse,
+        ReviewResponse
+    };
 
     AiProvider* m_provider = nullptr;
     QQueue<AiTask> m_highQueue;
@@ -124,6 +149,11 @@ private:
     bool m_isLlmConnected = false;
     bool m_backgroundTasksPaused = false;
     AiTask m_currentTask;
+    AiConnectionConfig m_activeAiConfig;
+    ReviewStage m_reviewStage = ReviewStage::Disabled;
+    QString m_reviewRawResponse;
+    bool m_reviewRawTruncated = false;
+    QString m_reviewRawFinishReason;
 
     QElapsedTimer m_batchTimer;
     qint64 m_lastBatchElapsedMs = 0;

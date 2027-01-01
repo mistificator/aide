@@ -38,7 +38,7 @@ public:
     bool openProjectFolder(const QString& folderPath,
                            const ProgressCallback& progressCb = nullptr,
                            QString* outError = nullptr);
-    void closeProject();
+    bool closeProject();
     bool saveProjectFile();
 
     bool hasOpenProject() const { return !m_rootPath.isEmpty(); }

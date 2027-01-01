@@ -10,6 +10,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
+#include <QPushButton>
 #include <QWidget>
 #include <QEvent>
 #include <QFile>
@@ -155,6 +156,7 @@ QPalette createDarkPalette() {
     pal.setColor(QPalette::ButtonText, textFg);
     pal.setColor(QPalette::BrightText, QColor("#ff5555"));
     pal.setColor(QPalette::Link, QColor("#8be9fd"));
+    pal.setColor(QPalette::LinkVisited, QColor("#ffb86c"));
     pal.setColor(QPalette::Highlight, highlightBg);
     pal.setColor(QPalette::HighlightedText, QColor("#ffffff"));
     pal.setColor(QPalette::PlaceholderText, disabledFg);
@@ -197,6 +199,7 @@ QPalette createLightPalette() {
     pal.setColor(QPalette::ButtonText, textFg);
     pal.setColor(QPalette::BrightText, QColor("#cf222e"));
     pal.setColor(QPalette::Link, highlightBg);
+    pal.setColor(QPalette::LinkVisited, QColor("#9a6700"));
     pal.setColor(QPalette::Highlight, highlightBg);
     pal.setColor(QPalette::HighlightedText, QColor("#ffffff"));
     pal.setColor(QPalette::PlaceholderText, disabledFg);
@@ -328,6 +331,107 @@ void ColorScheme::installWindowThemeFilter(QApplication* app) {
     if (installed) return;
     installed = true;
     app->installEventFilter(new WindowDarkTitleBarFilter(app));
+}
+
+QColor ColorScheme::semanticColor(SemanticColor role) {
+    QPalette::ColorRole paletteRole = QPalette::WindowText;
+    switch (role) {
+    case SemanticColor::Accent:
+    case SemanticColor::Info:
+        paletteRole = QPalette::Link;
+        break;
+    case SemanticColor::Success:
+        return qApp && qApp->palette().color(QPalette::Window).lightness() < 128
+                   ? QColor(QStringLiteral("#50fa7b"))
+                   : QColor(QStringLiteral("#1a7f37"));
+    case SemanticColor::Warning:
+        paletteRole = QPalette::LinkVisited;
+        break;
+    case SemanticColor::Error:
+        paletteRole = QPalette::BrightText;
+        break;
+    case SemanticColor::Muted:
+        paletteRole = QPalette::PlaceholderText;
+        break;
+    }
+    if (qApp) {
+        const QColor color = qApp->palette().color(paletteRole);
+        if (color.isValid()) return color;
+    }
+    return role == SemanticColor::Error ? QColor(QStringLiteral("#cf222e"))
+                                        : QColor(QStringLiteral("#1f2328"));
+}
+
+void ColorScheme::applyActionButtonStyle(QPushButton* button, SemanticColor role,
+                                         int verticalPadding, int horizontalPadding) {
+    if (!button) return;
+    verticalPadding = qMax(0, verticalPadding);
+    horizontalPadding = qMax(0, horizontalPadding);
+    button->setProperty("aideActionColorRole", static_cast<int>(role));
+    button->setProperty("aideActionVerticalPadding", verticalPadding);
+    button->setProperty("aideActionHorizontalPadding", horizontalPadding);
+
+    if (!ConfigManager::instance().colorCodedButtons()) {
+        button->setStyleSheet(QStringLiteral(
+            "QPushButton { font-weight: bold; padding: %1px %2px; }")
+                                  .arg(verticalPadding).arg(horizontalPadding));
+        return;
+    }
+
+    QString background;
+    QString hover;
+    QString foreground = QStringLiteral("#191a24");
+    switch (role) {
+    case SemanticColor::Accent:
+        background = QStringLiteral("#bd93f9");
+        hover = QStringLiteral("#caa6ff");
+        break;
+    case SemanticColor::Success:
+        background = QStringLiteral("#50fa7b");
+        hover = QStringLiteral("#69ff94");
+        break;
+    case SemanticColor::Warning:
+        background = QStringLiteral("#ffb86c");
+        hover = QStringLiteral("#ffc98a");
+        break;
+    case SemanticColor::Error:
+        background = QStringLiteral("#ff5555");
+        hover = QStringLiteral("#ff6e6e");
+        foreground = QStringLiteral("#ffffff");
+        break;
+    case SemanticColor::Info:
+        background = QStringLiteral("#8be9fd");
+        hover = QStringLiteral("#a4f0ff");
+        break;
+    case SemanticColor::Muted:
+        background = QStringLiteral("#6272a4");
+        hover = QStringLiteral("#7284b8");
+        foreground = QStringLiteral("#ffffff");
+        break;
+    }
+    button->setStyleSheet(QStringLiteral(
+        "QPushButton { background-color: %1; color: %2; border: none; border-radius: 4px; "
+        "padding: %4px %5px; font-weight: bold; } "
+        "QPushButton:hover { background-color: %3; } "
+        "QPushButton:disabled { background-color: palette(midlight); color: palette(placeholder-text); }")
+                              .arg(background, foreground, hover)
+                              .arg(verticalPadding).arg(horizontalPadding));
+}
+
+void ColorScheme::refreshActionButtons() {
+    const auto restyle = [](QPushButton* button) {
+        const QVariant role = button->property("aideActionColorRole");
+        if (!role.isValid()) return;
+        applyActionButtonStyle(button, static_cast<SemanticColor>(role.toInt()),
+                               button->property("aideActionVerticalPadding").toInt(),
+                               button->property("aideActionHorizontalPadding").toInt());
+    };
+    const auto topWidgets = QApplication::topLevelWidgets();
+    for (QWidget* widget : topWidgets) {
+        if (auto* button = qobject_cast<QPushButton*>(widget)) restyle(button);
+        const auto buttons = widget->findChildren<QPushButton*>();
+        for (QPushButton* button : buttons) restyle(button);
+    }
 }
 
 void ColorScheme::applyApplicationTheme(const QString& themeName) {

@@ -1,6 +1,7 @@
 // src/ui/AgentTaskWizard.cpp
 #include "AgentTaskWizard.h"
 #include "SkillSelectionComboBox.h"
+#include "PromptEnhancer.h"
 #include "../core/ConfigManager.h"
 #include "../core/SkillRegistry.h"
 #include <QAbstractItemModel>
@@ -326,6 +327,9 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     m_goalEdit->setMaximumHeight(105);
     taskLayout->addWidget(new QLabel(QStringLiteral("Goal / requested outcome:"), taskGroup));
     taskLayout->addWidget(m_goalEdit);
+    m_goalButtonRow = new QHBoxLayout();
+    m_goalButtonRow->addStretch();
+    taskLayout->addLayout(m_goalButtonRow);
 
     m_advancedToggle = new QToolButton(taskGroup);
     m_advancedToggle->setObjectName(QStringLiteral("advancedDetailsToggle"));
@@ -442,8 +446,8 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     m_missingSkillsWarningLabel->setObjectName(QStringLiteral("missingSkillsWarningLabel"));
     m_missingSkillsWarningLabel->setWordWrap(true);
     m_missingSkillsWarningLabel->setStyleSheet(
-        QStringLiteral("QLabel { color: #ffb86c; background-color: rgba(255, 184, 108, 28); "
-                       "border: 1px solid #ffb86c; border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
+        QStringLiteral("QLabel { color: palette(link-visited); background-color: palette(alternate-base); "
+                       "border: 1px solid palette(link-visited); border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
     m_missingSkillsWarningLabel->setVisible(false);
     skillsFieldLay->addWidget(m_skillCombo);
     skillsFieldLay->addWidget(m_missingSkillsWarningLabel);
@@ -458,8 +462,8 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     layout->addWidget(m_previewEdit);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, this);
-    auto* startButton = buttons->addButton(QStringLiteral("Start Task"), QDialogButtonBox::AcceptRole);
-    startButton->setDefault(true);
+    m_startButton = buttons->addButton(QStringLiteral("Start Task"), QDialogButtonBox::AcceptRole);
+    m_startButton->setDefault(true);
     outerLayout->addWidget(buttons);
 
     connect(m_advancedToggle, &QToolButton::toggled, this, [this](bool expanded) {
@@ -533,6 +537,14 @@ AgentTaskWizard::AgentTaskWizard(const QString& initialGoal,
     updateMissingSkillsWarning();
     updatePreview();
     m_goalEdit->setFocus();
+}
+
+void AgentTaskWizard::setPromptEnhancer(PromptEnhancer* promptEnhancer) {
+    if (!promptEnhancer || m_enhanceButton) return;
+    m_enhanceButton = promptEnhancer->createAgentButton(
+        this, m_goalEdit, m_startButton, [this]() { return buildRequest(); });
+    m_enhanceButton->setToolTip(QStringLiteral("Improve only the primary goal for the selected workflow and task settings. The task will not start automatically."));
+    m_goalButtonRow->addWidget(m_enhanceButton);
 }
 
 void AgentTaskWizard::setProjectRootPath(const QString& projectRootPath) {
@@ -701,19 +713,19 @@ void AgentTaskWizard::updateTargetFileStatus() {
                  : QStringLiteral("New file: %1 does not exist yet. Run-to-completion mode will open it in an unsaved editor tab without a diff prompt; nothing is written to disk automatically."))
                 .arg(normalizedTarget));
         m_targetFileStatusLabel->setStyleSheet(
-            QStringLiteral("QLabel { color: #ffb86c; background-color: rgba(255, 184, 108, 24); "
-                           "border: 1px solid #ffb86c; border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
+            QStringLiteral("QLabel { color: palette(link-visited); background-color: palette(alternate-base); "
+                           "border: 1px solid palette(link-visited); border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
         m_targetFileEdit->setStyleSheet(
-            QStringLiteral("QLineEdit { border: 1px solid #ffb86c; background-color: rgba(255, 184, 108, 18); }"));
+            QStringLiteral("QLineEdit { border: 1px solid palette(link-visited); background-color: palette(base); }"));
     } else {
         m_targetFileStatusLabel->setText(
             QStringLiteral("Cannot create %1: its parent directory must already exist and symbolic links must be allowed.")
                 .arg(normalizedTarget));
         m_targetFileStatusLabel->setStyleSheet(
-            QStringLiteral("QLabel { color: #ff7777; background-color: rgba(255, 85, 85, 24); "
-                           "border: 1px solid #ff5555; border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
+            QStringLiteral("QLabel { color: palette(bright-text); background-color: palette(alternate-base); "
+                           "border: 1px solid palette(bright-text); border-radius: 4px; padding: 4px 8px; font-weight: bold; }"));
         m_targetFileEdit->setStyleSheet(
-            QStringLiteral("QLineEdit { border: 1px solid #ff5555; background-color: rgba(255, 85, 85, 18); }"));
+            QStringLiteral("QLineEdit { border: 1px solid palette(bright-text); background-color: palette(base); }"));
     }
     m_targetFileStatusLabel->setVisible(true);
 }

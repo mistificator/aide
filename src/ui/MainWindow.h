@@ -31,9 +31,14 @@ class SkillRegistry;
 class ThemeAndSyntaxDownloader;
 class PromptHistoryDock;
 class ProjectPromptResultDialog;
+class PromptEnhancer;
 class AgentDock;
 class AgentSession;
 class WorkspaceTools;
+class WebSearchManager;
+class WebPageFetcher;
+class WebSearchTool;
+class WebPromptCoordinator;
 struct AiTask;
 class QMenuCompat;
 
@@ -89,6 +94,7 @@ private slots:
     void onEditorAiAction(CodeEditor* editor, AiEditAction action, const QString& selectedText, const QString& customInstruction, const QStringList& selectedSkillNames);
     void onEditorAiContinue(CodeEditor* editor, const QString& followUpInstruction, bool seamlessAppend);
     void onTaskStreamChunk(const AiTask& task, const QString& chunk);
+    void onAutoReviewStarted(const AiTask& task);
     void onTaskCompleted(const AiTask& task, const QString& resultText);
     void onTaskFailed(const AiTask& task, const QString& errorText);
     void onTaskCancelled(const AiTask& task);
@@ -97,6 +103,8 @@ private slots:
     void onModelsFetchedForStatus(quint64 requestId, const QStringList& models);
     void onModelContextDetected(quint64 requestId, const QString& modelName, int contextWindow);
     void onLocalLlmProcessStateChanged();
+    void onWebPromptEnriched(const QString& requestId, const AiTask& task, const QString& webContext);
+    void onWebPromptEnrichmentFailed(const QString& requestId, const QString& error);
 
     void populateRecentProjectsMenu();
     void populateWindowMenu();
@@ -161,9 +169,15 @@ private:
     SkillRegistry* m_skillRegistry = nullptr;
     AiProvider* m_aiProvider = nullptr;
     AiTaskQueue* m_taskQueue = nullptr;
+    PromptEnhancer* m_promptEnhancer = nullptr;
     SummaryWorker* m_summaryWorker = nullptr;
     AgentSession* m_agentSession = nullptr;
     WorkspaceTools* m_workspaceTools = nullptr;
+    WebSearchManager* m_webSearchManager = nullptr;
+    WebPageFetcher* m_webPageFetcher = nullptr;
+    WebSearchTool* m_webSearchTool = nullptr;
+    WebPromptCoordinator* m_webPromptCoordinator = nullptr;
+    QMap<QString, QPair<QString, bool>> m_pendingWebPrompts;
     ThemeAndSyntaxDownloader* m_downloader = nullptr;
 
     QStackedWidget* m_centralStack = nullptr;
@@ -226,4 +240,5 @@ private:
     quint64 m_llmProbeRequestId = 0;
     bool m_updatingProfileCombos = false;
     bool m_gitRepositoryAvailable = false;
+    quint64 m_gitAvailabilityGeneration = 0;
 };

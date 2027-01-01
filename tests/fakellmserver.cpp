@@ -128,8 +128,11 @@ void FakeLlmServer::writeResponse(QTcpSocket* socket, const FakeHttpResponse& re
     QByteArray header = "HTTP/1.1 " + QByteArray::number(response.status) + ' ' +
                         reasons.value(response.status, "OK") + "\r\n" +
                         "Content-Type: " + response.contentType + "\r\n" +
-                        "Content-Length: " + QByteArray::number(bodySize) + "\r\n" +
-                        "Connection: close\r\n\r\n";
+                        "Content-Length: " + QByteArray::number(bodySize) + "\r\n";
+    for (const auto& additionalHeader : response.additionalHeaders) {
+        header += additionalHeader.first + ": " + additionalHeader.second + "\r\n";
+    }
+    header += "Connection: close\r\n\r\n";
     socket->write(header);
     socket->flush();
     writeChunks(socket, chunks, 0, response.chunkIntervalMs, true);
